@@ -1,6 +1,7 @@
-//! Adaptive balancer: a bit-for-bit port of ceracoder `bitrate_control.c` +
+//! Adaptive balancer: a port of ceracoder `bitrate_control.c` +
 //! `balancer_adaptive.c`. Every arithmetic step mirrors the C, including the
-//! `int`/`double` truncation points, so output matches the original controller.
+//! `int`/`double` truncation points, with one exception: the previous RTT sample
+//! keeps its fraction (see "Deliberate semantic deviations" in the crate README).
 
 use crate::balancer::{Balancer, BalancerInput, BalancerOutput};
 use crate::config::BalancerConfig;
@@ -29,7 +30,7 @@ pub struct Adaptive {
     rtt_min: f64,
     rtt_jitter: f64,
     rtt_avg_delta: f64,
-    prev_rtt: i32,
+    prev_rtt: f64,
 
     throughput: f64,
 
@@ -66,7 +67,7 @@ impl Adaptive {
             rtt_min: RTT_MIN_INITIAL,
             rtt_jitter: 0.0,
             rtt_avg_delta: 0.0,
-            prev_rtt: RTT_INITIAL,
+            prev_rtt: f64::from(RTT_INITIAL),
 
             throughput: 0.0,
 
@@ -90,7 +91,8 @@ fn pick(configured: i32, default: i32) -> i32 {
 
 impl Balancer for Adaptive {
     // Parity port of `bitrate_update`. `f64 == 0.0` sentinels and the int/double
-    // truncations below are intentional: they reproduce the C controller exactly.
+    // truncations below are intentional: they reproduce the C controller. The one
+    // deviation is `prev_rtt`, which is not truncated.
     #[allow(clippy::float_cmp)]
     #[allow(
         clippy::suspicious_operation_groupings,
@@ -131,9 +133,12 @@ impl Balancer for Adaptive {
             self.rtt_avg = self.rtt_avg * EMA_SLOW + EMA_FAST * rtt;
         }
 
-        let delta_rtt = rtt - f64::from(self.prev_rtt);
+        // Both samples must have the same precision: subtracting a truncated previous
+        // sample leaves the fraction of a steady RTT behind as a constant rise, which
+        // keeps `rtt_avg_delta` above `RTT_STABLE_DELTA` and blocks every increase.
+        let delta_rtt = rtt - self.prev_rtt;
         self.rtt_avg_delta = self.rtt_avg_delta * EMA_RTT_DELTA + delta_rtt * EMA_RTT_DELTA_NEW;
-        self.prev_rtt = rtt_int;
+        self.prev_rtt = rtt;
 
         self.rtt_min *= RTT_MIN_DRIFT;
         if rtt_int != RTT_IGNORE_VALUE && rtt < self.rtt_min && self.rtt_avg_delta < 1.0 {
