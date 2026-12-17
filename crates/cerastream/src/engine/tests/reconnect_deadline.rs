@@ -344,3 +344,57 @@ fn the_worker_resumes_soon_after_a_short_stall_on_the_same_socket() {
     assert!(held < Duration::from_millis(500), "held for {held:?}");
     assert_eq!(h.link.stops(), 0);
 }
+
+#[test]
+fn a_later_waiting_poll_releases_the_egress_after_a_stall_and_a_failed_read() {
+    // Given: one detector-armed episode whose first two polls prove nothing.
+    let spy = Arc::new(DeadlineTransport {
+        snapshot: Mutex::new(Ok(TransportStats {
+            send_buf_pkts: Some(264),
+            ..Default::default()
+        })),
+        reads: AtomicUsize::new(0),
+        starts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    let transport: Arc<dyn Transport> = spy.clone();
+    let cfg = TransportConfig::loopback(9000);
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    let mut alarm_depth = Some(264);
+    let observations = [
+        Ok(TransportStats {
+            send_buf_pkts: Some(264),
+            ..Default::default()
+        }),
+        Err(TransportError::Stats(-1)),
+        Ok(TransportStats {
+            send_buf_pkts: Some(263),
+            ..Default::default()
+        }),
+    ];
+    let mut outcomes = Vec::new();
+    // When: the backlog stays put at 0 ms, the read fails at 20 ms and the peer
+    // acknowledges one packet by 40 ms.
+    for (now_ms, observation) in [0, 20, 40].into_iter().zip(observations) {
+        *spy.snapshot.lock().unwrap() = observation;
+        outcomes.push(
+            ReconnectArm {
+                transport: &transport,
+                cfg: &cfg,
+                episode: &mut episode,
+            }
+            .poll(now_ms, &mut alarm_depth),
+        );
+    }
+    // Then: the 40 ms poll releases it, on the same socket, and nothing earlier does.
+    assert_eq!(
+        outcomes,
+        [None, None, Some(EgressReconnectOutcome::Recovered)]
+    );
+    assert_eq!(spy.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(alarm_depth, None);
+    assert!(!episode.is_active());
+    assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
+}

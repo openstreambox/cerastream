@@ -40,6 +40,17 @@ rest of that second although the peer had already acknowledged the backlog. SRT
 stamps a packet when it is submitted, so the hold moved the timestamps and receiver
 latency could not hide it: viewers saw a gap of about one second.
 
+A cut that ends close to the deadline is a race, not a decision. The deadline is
+absolute, but each poll's stats read is followed by a relative 20 ms worker sleep,
+and lock and sampling time shift the last read before the deadline. A cut that ends
+about one second after the alarm can therefore fall on either side of it. In one
+bench series, three of twelve 1.3 s cuts were replaced instead of released early and
+took about one second longer. That is attributed to this race in the unchanged
+deadline path, but those runs did not record cut end, first returning ACK, final
+read and handshake times, so the attribution is plausible, not proven. Neither the
+replacement counts nor the aggregate gaps show whether the early release makes the
+race more or less likely; repeated boundary runs with those four timestamps would.
+
 The alarm-depth candidate is consumed by that cancellation or at the deadline, even
 if the subsequent start fails. It cannot leak into a replacement socket's retry window. There is no
 extra timer, busy-wait, deadline extension or unbounded deferral. Existing attempt
@@ -115,7 +126,10 @@ stalled/growing/invalid/absent depth, failed stats and a non-detector send failu
 they assert no close at 999 ms and one decision at 1000 ms. Three later tests cover
 the early release: the next poll after the backlog drops cancels the episode, a
 silent, unknown or broken socket still waits for the deadline, and the production
-worker sends again within 500 ms of a short stall.
+worker sends again within 500 ms of a short stall. A fourth drives one episode through
+an unchanged depth at 0 ms, a failed read at 20 ms and a reduced depth at 40 ms, and
+asserts the release at 40 ms, so a regression that probes less often than every poll
+fails it.
 
 ```bash
 cargo test -p cerastream engine::transport_survivability_tests -- --nocapture
