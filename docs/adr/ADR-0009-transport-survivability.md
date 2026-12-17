@@ -509,12 +509,14 @@ production already reads.** It requires no new sockopt, no new thread, and — p
 
 **Recovery-policy amendment (2026-09-13, host-tested).** That threshold is a
 backlog heuristic, not proof of allocated-buffer saturation or a permanently dead
-socket. A detector-armed reconnect now rechecks fresh SRT stats at its existing
-1000 ms deadline: a still-connected socket whose backlog reduced is retained,
-without rewinding already-sent media; otherwise the existing bounded replacement
-path runs. Hard-send-failure episodes are unchanged. The threshold itself is not
+socket. A detector-armed reconnect now rechecks fresh SRT stats on every poll up to
+its existing 1000 ms deadline: a still-connected socket whose backlog reduced is
+retained at once, without rewinding already-sent media; otherwise the existing
+bounded replacement path runs at the deadline. (As first landed the recheck ran only
+at the deadline, which held the stream for a full second after a stall of a few
+hundred milliseconds.) Hard-send-failure episodes are unchanged. The threshold itself is not
 retuned. The [regression record](../notes/egress-reconnect-recovery.md) describes
-the one-shot decision, signal limitations and separate tuning proposal. This fixes
+the decision, signal limitations and separate tuning proposal. This fixes
 engine amplification of an interruption; it does not explain the initial Orange Pi
 interruption, and item 28 remains blocked on measuring that trigger.
 

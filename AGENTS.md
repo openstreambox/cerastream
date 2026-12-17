@@ -3586,9 +3586,9 @@ H.265 hour on that same candidate had a separate 17-packet late-drop/decoder gap
 it remains recorded, not relabelled as a pass. The original board build was restored.
 
 The egress detector is a suspicion, not permission to close a socket later without
-checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats at
-the existing first reconnect deadline (1000 ms). Successful stats plus a known,
-non-negative `send_buf_pkts` below the alarm depth cancels the episode. The worker
+checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats on
+every poll up to the existing first reconnect deadline (1000 ms). Successful stats plus a known,
+non-negative `send_buf_pkts` below the alarm depth cancels the episode at once. The worker
 resumes only its unsent tail, without stop/start or the replacement-socket rewind.
 It pauses socket feeding during that backoff even when a disk spool is configured;
 an already-engaged spool can still absorb the ring. Hard send failures, unreadable
@@ -3765,7 +3765,7 @@ Four things about it are deliberate:
   absorbing past the latch: pre-existing, deliberately unchanged. Locked by
   `a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`.
 - **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
-  rechecks the original socket at the 1000 ms deadline, and the ring window is
+  rechecks the original socket up to the 1000 ms deadline, and the ring window is
   clamped to 2–8 s, so a recovered socket is back long before the age check
   engages anything. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
   is byte-unaffected.

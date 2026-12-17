@@ -323,9 +323,9 @@ sites so it can never be set to 0. See `AGENTS.md §ROBUSTNESS FIXES` and
 **Egress reconnect recovery (host and OPi tested):** the early detector treats advancing
 peer ACK/NAK counters as live feedback, even when loss recovery freezes RTT and
 cumulative ACK progress. The queue threshold remains unchanged. A detector alarm rechecks the
-original socket at the existing 1000 ms reconnect deadline. If fresh SRT stats
-succeed and the send backlog has reduced, streaming resumes on that socket without
-closing it or replaying already-sent media. Dead links retain bounded reconnection.
+original socket on every poll up to the existing 1000 ms reconnect deadline. As soon
+as fresh SRT stats succeed and the send backlog has reduced, streaming resumes on
+that socket without closing it or replaying already-sent media. Dead links retain bounded reconnection.
 The 200-packet alarm threshold is unchanged; it is a backlog heuristic, not proof
 that libsrt's allocated buffer is full. This fixes the engine amplifying a transient
 interruption into a fatal disconnect, not the unmeasured initial Orange Pi

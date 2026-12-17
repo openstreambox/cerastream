@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::engine::egress_signals::{SendBufferDetector, RTT_STALE_SAMPLES};
 use crate::engine::transport::{EgressReconnectOutcome, ReconnectArm};
@@ -76,7 +76,7 @@ fn missing_or_reset_feedback_does_not_count_as_peer_progress() {
 }
 
 struct DeadlineTransport {
-    snapshot: Result<TransportStats, TransportError>,
+    snapshot: Mutex<Result<TransportStats, TransportError>>,
     reads: AtomicUsize,
     starts: AtomicUsize,
     stops: AtomicUsize,
@@ -85,7 +85,7 @@ struct DeadlineTransport {
 impl Transport for DeadlineTransport {
     fn stats(&self) -> Result<TransportStats, TransportError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.snapshot.clone()
+        self.snapshot.lock().unwrap().clone()
     }
 
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
@@ -105,7 +105,7 @@ impl Transport for DeadlineTransport {
 fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: bool) {
     // Given: an episode armed by the real detector, driven on a virtual clock.
     let spy = Arc::new(DeadlineTransport {
-        snapshot,
+        snapshot: Mutex::new(snapshot),
         reads: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
         stops: AtomicUsize::new(0),
@@ -122,6 +122,14 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
         }
     }
     assert_eq!(alarm_depth, Some(264));
+    // A peer that stays silent keeps the socket in place until the deadline.
+    let at_deadline = std::mem::replace(
+        &mut *spy.snapshot.lock().unwrap(),
+        Ok(TransportStats {
+            send_buf_pkts: Some(264),
+            ..Default::default()
+        }),
+    );
     for now_ms in [0, 999] {
         assert_eq!(
             (ReconnectArm {
@@ -133,8 +141,9 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
             None
         );
     }
-    assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    let reads_before_deadline = spy.reads.load(Ordering::SeqCst);
+    *spy.snapshot.lock().unwrap() = at_deadline;
 
     // When: the original 1000 ms deadline arrives, not one poll later.
     let outcome = ReconnectArm {
@@ -151,7 +160,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: b
         EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected { attempts: 1 })
     };
     assert_eq!(outcome, Some(expected));
-    assert_eq!(spy.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.reads.load(Ordering::SeqCst), reads_before_deadline + 1);
     assert_eq!(spy.stops.load(Ordering::SeqCst), usize::from(!recovered));
     assert_eq!(spy.starts.load(Ordering::SeqCst), usize::from(!recovered));
     assert_eq!(alarm_depth, None);
@@ -195,10 +204,10 @@ fn broken_or_unreadable_at_deadline_replaces_the_socket() {
 fn send_failure_without_detector_evidence_still_replaces_the_socket() {
     // Given: a hard send failure, even if a later stats read would look empty.
     let spy = Arc::new(DeadlineTransport {
-        snapshot: Ok(TransportStats {
+        snapshot: Mutex::new(Ok(TransportStats {
             send_buf_pkts: Some(0),
             ..Default::default()
-        }),
+        })),
         reads: AtomicUsize::new(0),
         starts: AtomicUsize::new(0),
         stops: AtomicUsize::new(0),
@@ -208,6 +217,15 @@ fn send_failure_without_detector_evidence_still_replaces_the_socket() {
     let mut episode = ReconnectEpisode::default();
     episode.begin();
     assert_eq!(episode.poll(0), ReconnectStep::Wait);
+    assert_eq!(
+        (ReconnectArm {
+            transport: &transport,
+            cfg: &cfg,
+            episode: &mut episode,
+        })
+        .poll(500, &mut None),
+        None
+    );
 
     // When: its unchanged retry deadline is due.
     let outcome = ReconnectArm {
@@ -227,4 +245,102 @@ fn send_failure_without_detector_evidence_still_replaces_the_socket() {
     assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 1);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 1);
+}
+
+/// Drive one armed episode against a fixed observation, up to `until_ms`, and
+/// return the first outcome with the time it came.
+fn first_outcome(
+    snapshot: Result<TransportStats, TransportError>,
+    until_ms: u64,
+) -> (Option<(u64, EgressReconnectOutcome)>, usize) {
+    let spy = Arc::new(DeadlineTransport {
+        snapshot: Mutex::new(snapshot),
+        reads: AtomicUsize::new(0),
+        starts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    let transport: Arc<dyn Transport> = spy.clone();
+    let cfg = TransportConfig::loopback(9000);
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    let mut alarm_depth = Some(264);
+    let outcome = (0..=until_ms).step_by(20).find_map(|now_ms| {
+        ReconnectArm {
+            transport: &transport,
+            cfg: &cfg,
+            episode: &mut episode,
+        }
+        .poll(now_ms, &mut alarm_depth)
+        .map(|outcome| (now_ms, outcome))
+    });
+    (outcome, spy.stops.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_peer_that_acknowledges_again_releases_the_egress_before_the_deadline() {
+    // Given: a short stall. Nothing is queued while the egress is blocked, so a
+    // backlog below the alarm depth means the peer is acknowledging again.
+    for depth in [0, 263] {
+        let (outcome, stops) = first_outcome(
+            Ok(TransportStats {
+                send_buf_pkts: Some(depth),
+                ..Default::default()
+            }),
+            100,
+        );
+        // Then: the very next poll releases it, on the same socket.
+        assert_eq!(outcome, Some((0, EgressReconnectOutcome::Recovered)));
+        assert_eq!(stops, 0);
+    }
+}
+
+#[test]
+fn a_silent_unknown_or_broken_socket_still_waits_for_the_deadline() {
+    let depth = |send_buf_pkts| {
+        Ok(TransportStats {
+            send_buf_pkts,
+            ..Default::default()
+        })
+    };
+    for snapshot in [
+        depth(Some(264)),
+        depth(Some(300)),
+        depth(Some(-1)),
+        depth(None),
+        Err(TransportError::NotConnected),
+    ] {
+        assert_eq!(first_outcome(snapshot.clone(), 980), (None, 0));
+        assert_eq!(
+            first_outcome(snapshot, 1000),
+            (
+                Some((
+                    1000,
+                    EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected { attempts: 1 })
+                )),
+                1
+            )
+        );
+    }
+}
+
+#[test]
+fn the_worker_resumes_soon_after_a_short_stall_on_the_same_socket() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    // Given: the production worker, blocked by the backlog alarm.
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // When: the peer acknowledges the backlog and media is waiting.
+    h.link.set_snd_buf_pkts(0);
+    let released = Instant::now();
+    h.ring.push(&super::ts_chunk(1), 0);
+    let resumed = super::wait_until(Duration::from_secs(3), || h.link.sent_len() > 0);
+    let held = released.elapsed();
+    let joined = h.shutdown(handle);
+    // Then: it sends again well before the 1 s reconnect deadline.
+    assert!(alarmed && resumed && joined);
+    assert!(held < Duration::from_millis(500), "held for {held:?}");
+    assert_eq!(h.link.stops(), 0);
 }

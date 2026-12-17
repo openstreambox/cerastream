@@ -24,17 +24,24 @@ to the original socket during backoff, whether or not an optional disk spool is
 configured. Already-engaged spooling can continue absorbing the ring's tail.
 
 `engine/transport.rs::ReconnectArm::poll` shares the production reconnect schedule
-and makes one decision at the existing first deadline, before `stop()`:
+and reads fresh stats on every worker poll up to and including the existing first
+deadline, before `stop()`:
 
-| Fresh deadline observation | Decision |
-|---|---|
-| SRT stats succeed, depth is known and `0 <= depth < alarm_depth` | Cancel the episode and retain the socket |
-| Connected but depth is unchanged or growing | Stop/start as before |
-| Stats fail, depth is absent or negative | Recovery unproven; stop/start as before |
-| Episode came from a hard send failure, not a detector alarm | Unchanged reconnect policy |
+| Fresh observation | Before the deadline | At the deadline |
+|---|---|---|
+| SRT stats succeed, depth is known and `0 <= depth < alarm_depth` | Cancel the episode and retain the socket | Same |
+| Connected but depth is unchanged or growing | Keep waiting | Stop/start as before |
+| Stats fail, depth is absent or negative | Keep waiting | Recovery unproven; stop/start as before |
+| Episode came from a hard send failure, not a detector alarm | Keep waiting | Unchanged reconnect policy |
 
-The alarm-depth candidate is consumed at that decision, even if the subsequent
-start fails. It cannot leak into a replacement socket's retry window. There is no
+The first version read the stats only at the deadline. A stall of a few hundred
+milliseconds, just long enough to trip the detector, then held the stream for the
+rest of that second although the peer had already acknowledged the backlog. SRT
+stamps a packet when it is submitted, so the hold moved the timestamps and receiver
+latency could not hide it: viewers saw a gap of about one second.
+
+The alarm-depth candidate is consumed by that cancellation or at the deadline, even
+if the subsequent start fails. It cannot leak into a replacement socket's retry window. There is no
 extra timer, busy-wait, deadline extension or unbounded deferral. Existing attempt
 limits, exponential backoff and terminal/watchdog escalation remain intact.
 
@@ -51,9 +58,11 @@ The SRT adapter's `stats()` calls `srt_bstats()` before reading `SRTO_SNDDATA`.
 CeraLive libsrt rejects `bstats` on a disconnected, broken or closing socket
 ([source](https://github.com/CERALIVE/srt/blob/2b9443dd5481e5bc009b52c15d084a61b2f774b5/srtcore/core.cpp#L7746-L7751)).
 Consequently success plus lower depth establishes an internally connected socket
-and reduced backlog at the deadline. It does not prove receiver delivery or future
+and reduced backlog at that moment. It does not prove receiver delivery or future
 reachability. SRT can also remove queued packets through too-late packet drop
 ([statistics contract](https://github.com/CERALIVE/srt/blob/2b9443dd5481e5bc009b52c15d084a61b2f774b5/docs/API/statistics.md#L600-L614)).
+It does that inside a send call, and the worker makes none while it is blocked, so a
+drop during the backoff itself is not expected to lower the depth.
 The worker therefore resumes ordinary monitoring and sending; a subsequent real
 failure still reconnects. This is not an ACK-confirmed delivery guarantee.
 
@@ -103,7 +112,10 @@ and four virtual-clock deadline tests. The recovered worker tests assert zero
 stop/start calls, resumed sending, a closed episode and byte-exact unsent-tail
 delivery with no duplicate replay. The deadline tests exercise partial/full drain,
 stalled/growing/invalid/absent depth, failed stats and a non-detector send failure;
-they assert no probe/close at 999 ms and exactly one decision at 1000 ms.
+they assert no close at 999 ms and one decision at 1000 ms. Three later tests cover
+the early release: the next poll after the backlog drops cancels the episode, a
+silent, unknown or broken socket still waits for the deadline, and the production
+worker sends again within 500 ms of a short stall.
 
 ```bash
 cargo test -p cerastream engine::transport_survivability_tests -- --nocapture

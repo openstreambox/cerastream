@@ -51,12 +51,12 @@ pub(crate) enum EgressReconnectOutcome {
 
 impl ReconnectArm<'_> {
     pub(crate) fn poll(
-        self,
+        mut self,
         now_ms: u64,
         alarm_depth: &mut Option<i32>,
     ) -> Option<EgressReconnectOutcome> {
         match self.episode.poll(now_ms) {
-            ReconnectStep::Wait => None,
+            ReconnectStep::Wait => self.recovered(alarm_depth),
             ReconnectStep::Exhausted { attempts } => {
                 alarm_depth.take();
                 Some(EgressReconnectOutcome::Finished(
@@ -64,29 +64,39 @@ impl ReconnectArm<'_> {
                 ))
             }
             ReconnectStep::Attempt => {
-                // Only the detector's original socket gets this one deadline check.
-                // SRT bstats rejects disconnected/broken sockets; an absent depth
-                // is unknown, never an empty buffer. Reduction is not proof of ACKs.
-                if let Some(depth_at_alarm) = alarm_depth.take() {
-                    if let Ok(stats) = self.transport.stats() {
-                        if stats
-                            .send_buf_pkts
-                            .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
-                        {
-                            self.episode.succeeded();
-                            eprintln!(
-                                "egress reconnect cancelled: original socket connected and \
-                                 backlog reduced; alarm_depth={depth_at_alarm} \
-                                 deadline_depth={:?}",
-                                stats.send_buf_pkts
-                            );
-                            return Some(EgressReconnectOutcome::Recovered);
-                        }
-                    }
+                let recovered = self.recovered(alarm_depth);
+                // Replacing the socket ends the original one's chance to recover.
+                alarm_depth.take();
+                if recovered.is_some() {
+                    return recovered;
                 }
                 self.attempt().map(EgressReconnectOutcome::Finished)
             }
         }
+    }
+
+    /// Whether the detector's original socket is draining again.
+    ///
+    /// Checked on every poll up to the first deadline: a short stall ends long
+    /// before the 1 s backoff, and waiting it out would hold the stream for the
+    /// rest of that second. The worker queues nothing while it is blocked, so a
+    /// backlog below the alarm depth means the peer acknowledged some of it. SRT
+    /// bstats rejects disconnected/broken sockets; an absent depth is unknown,
+    /// never an empty buffer. A hard send failure carries no alarm depth and is
+    /// never cancelled.
+    fn recovered(&mut self, alarm_depth: &mut Option<i32>) -> Option<EgressReconnectOutcome> {
+        let depth_at_alarm = (*alarm_depth)?;
+        let depth = self.transport.stats().ok()?.send_buf_pkts?;
+        if !(0..depth_at_alarm).contains(&depth) {
+            return None;
+        }
+        alarm_depth.take();
+        self.episode.succeeded();
+        eprintln!(
+            "egress reconnect cancelled: original socket connected and backlog reduced; \
+             alarm_depth={depth_at_alarm} current_depth={depth}"
+        );
+        Some(EgressReconnectOutcome::Recovered)
     }
 
     /// Run exactly ONE `stop`→`start` connect attempt. Returns `Some` when the
