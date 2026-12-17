@@ -24,14 +24,15 @@ to the original socket during backoff, whether or not an optional disk spool is
 configured. Already-engaged spooling can continue absorbing the ring's tail.
 
 `engine/transport.rs::ReconnectArm::poll` shares the production reconnect schedule
-and reads fresh stats on every worker poll up to and including the existing first
-deadline, before `stop()`:
+and reads fresh stats on every worker poll of a detector-armed episode, before any
+`stop()`:
 
-| Fresh observation | Before the deadline | At the deadline |
+| Fresh observation | Before the deadline | At or after the deadline |
 |---|---|---|
-| SRT stats succeed, depth is known and `0 <= depth < alarm_depth` | Cancel the episode and retain the socket | Same |
-| Connected but depth is unchanged or growing | Keep waiting | Stop/start as before |
-| Stats fail, depth is absent or negative | Keep waiting | Recovery unproven; stop/start as before |
+| SRT stats succeed, depth is known and `0 <= depth < alarm depth` | Cancel the episode and retain the socket | Same |
+| SRT stats succeed and the peer's ACK+NAK count moved past its value at the alarm | Cancel the episode and retain the socket | Same |
+| Connected, but neither signal moved (or one is absent or reset) | Keep waiting | Hold the socket, up to 5000 ms after the alarm; then stop/start |
+| Stats fail (broken, closing or unreadable socket) | Keep waiting | Stop/start at that poll |
 | Episode came from a hard send failure, not a detector alarm | Keep waiting | Unchanged reconnect policy |
 
 The first version read the stats only at the deadline. A stall of a few hundred
@@ -51,10 +52,49 @@ read and handshake times, so the attribution is plausible, not proven. Neither t
 replacement counts nor the aggregate gaps show whether the early release makes the
 race more or less likely; repeated boundary runs with those four timestamps would.
 
-The alarm-depth candidate is consumed by that cancellation or at the deadline, even
-if the subsequent start fails. It cannot leak into a replacement socket's retry window. There is no
-extra timer, busy-wait, deadline extension or unbounded deferral. Existing attempt
-limits, exponential backoff and terminal/watchdog escalation remain intact.
+### Holding a connected socket through a cut
+
+Replacing the socket at the first deadline made a 2 s cut cost about 6 s of
+picture. On a bench line (8 Mbit/s, 20 ms each way, SRTLA feed, `srt-live-transmit`
+receiver, 2 s latency) a cut of 2.0 s starting at 30.0 s stopped data at 30.8 s; the
+detector alarmed at about 30.7 s and the deadline at about 31.7 s still fell inside
+the cut. `stop()` lost its SHUTDOWN to the cut, and the new connect's handshakes went
+unanswered from 31.8 s to 34.7 s, while the receiver kept repeating its last ACK to
+the closed socket from 32.06 s on, about 20 per second. The receiver serves one
+caller and accepts the next only after the old session times out on its side
+(`SRTO_PEERIDLETIMEO`, 5000 ms after the last data): the handshake was answered at
+35.8 s, data resumed at 35.9 s and the decoder resynchronised on a new stream around
+37.9 s. The old socket was still connected throughout and would have carried the
+stream again from about 32.1 s.
+
+Two changes follow. A detector-armed episode does not replace a socket that libsrt
+still reports connected when the deadline comes: it holds the due attempt without
+spending a backoff step and decides again on every poll. And the release no longer
+waits for the depth to fall. After a cut the depth cannot fall while the worker is
+blocked: the receiver reports no loss for packets it never saw, and nothing new is
+sent that would reveal the gap. The receiver does repeat its last unanswered ACK
+about every RTT once the line is back, so a cumulative ACK+NAK count above its value
+at the alarm releases the egress, on the same socket. The detector alarm only fires
+after ten 20 ms samples without such feedback, so the count stands still at the
+alarm by construction.
+
+A dead link still ends the hold. libsrt breaks a socket that hears nothing from its
+peer for `SRTO_PEERIDLETIMEO` (5000 ms by default; cerastream does not set it), bstats
+then fails, and the next poll replaces it as the episode's first attempt. A peer that
+keeps the session alive with keepalives but never acknowledges anything is replaced
+5000 ms after the alarm (`DETECTOR_HOLD_CAP_MS`). Costs: on a link that really died,
+the first connect starts up to about four seconds later than before (at the peer
+idle timeout rather than one second after the alarm); behind an SRTLA feed the local
+`srtla_send` owns path changes, so an early replacement rarely helps there, while
+direct SRT after a local address change waits for the same timeout. A transient ACK
+on a failing link releases the egress into another detection cycle rather than a
+replacement. Hard send failures and the backoff, attempt limits and terminal/watchdog
+escalation after the first attempt are unchanged.
+
+The alarm is consumed by that cancellation or when the replacement runs, even if the
+subsequent start fails. It cannot leak into a replacement socket's retry window.
+There is no extra timer or busy-wait: the hold is decided on the worker's existing
+20 ms polls and is bounded by the cap.
 
 `Recovered` is an engine-local outcome, distinct from replacement success. It
 re-arms the detector and unblocks sending but does **not** rewind retained-sent
@@ -130,6 +170,16 @@ worker sends again within 500 ms of a short stall. A fourth drives one episode t
 an unchanged depth at 0 ms, a failed read at 20 ms and a reduced depth at 40 ms, and
 asserts the release at 40 ms, so a regression that probes less often than every poll
 fails it.
+
+The hold changed what the deadline tests expect of a connected socket that stays
+silent: it is held at 1000 ms and replaced at the 5000 ms cap. New tests cover a 2 s
+cut released by the first repeated ACK at 2000 ms with no stop or start, a held
+socket that breaks at 4300 ms and is replaced at that poll as the first attempt, a
+counter that resets or is absent (not an answer), an ACK-only release before the
+deadline, the schedule's hold spending no attempt, and the production worker keeping
+its socket through 1.5 s of silence after the alarm. Two worker tests whose fake
+socket was silent but connected now break it explicitly, as libsrt does after the
+peer idle timeout.
 
 ```bash
 cargo test -p cerastream engine::transport_survivability_tests -- --nocapture

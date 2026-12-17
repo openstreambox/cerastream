@@ -371,3 +371,27 @@ fn schedule_begin_is_idempotent_within_an_episode() {
     assert_eq!(rc.attempt_count(), 1, "budget preserved");
     assert!(schedule.is_active());
 }
+
+/// A due attempt held back stays due on later polls without spending another
+/// backoff step, and outside an episode the hold changes nothing.
+#[test]
+fn schedule_hold_keeps_the_due_attempt_without_spending_the_budget() {
+    let mut rc = ReconnectController::with_defaults();
+    let mut schedule = ReconnectSchedule::default();
+    schedule.hold_due(0);
+    assert_eq!(schedule.next_attempt_at_ms(), None);
+    schedule.begin(&mut rc);
+
+    assert_eq!(schedule.poll(&mut rc, 0), ReconnectStep::Wait);
+    assert_eq!(schedule.poll(&mut rc, 1_000), ReconnectStep::Attempt);
+    schedule.hold_due(1_000);
+    assert_eq!(schedule.poll(&mut rc, 1_020), ReconnectStep::Attempt);
+    schedule.hold_due(1_020);
+    assert_eq!(schedule.poll(&mut rc, 1_040), ReconnectStep::Attempt);
+
+    assert_eq!(rc.attempt_count(), 1, "holding spends no attempt");
+    // Once the held attempt is consumed, the schedule backs off as before.
+    assert_eq!(schedule.poll(&mut rc, 1_040), ReconnectStep::Wait);
+    assert_eq!(schedule.next_attempt_at_ms(), Some(3_040));
+    assert_eq!(rc.attempt_count(), 2);
+}

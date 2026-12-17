@@ -37,7 +37,7 @@ use super::egress_signals::{
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk, EgressOutcome};
-use super::transport::{reconnect_step, EgressReconnectOutcome};
+use super::transport::{reconnect_step, DetectorAlarm, EgressReconnectOutcome};
 use super::{mark_chunk_discontinuous, Engine, Inner};
 
 /// Upper bound on the shutdown join of the egress worker. It must clear ONE
@@ -181,7 +181,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     // one-shot edge that `reconnect_step` consumes, so the worker — not the flag —
     // is what remembers the episode still needs pumping.
     let mut reconnecting = false;
-    let mut alarm_depth = None;
+    let mut alarm = None;
     // Distinct from `down`: `down` is the reported FACT that nothing is reaching
     // the receiver; `blocked` is the decision to stop offering the socket bytes.
     // With a disk spool behind the ring the egress is down yet the worker must
@@ -267,7 +267,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         if reconnecting && (blocked || last_reconnect_poll.elapsed() >= reconnect_poll) {
             last_reconnect_poll = Instant::now();
-            match reconnect_step(&worker.ctx, &mut alarm_depth) {
+            match reconnect_step(&worker.ctx, &mut alarm) {
                 Some(EgressReconnectOutcome::Recovered) => {
                     // The original socket kept its queued data: only send the
                     // unsent tail, never rewind already-accepted media into it.
@@ -333,7 +333,11 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     // nobody opened — measured on the board as a 30 s outage that
                     // never recovered and died to the watchdog 73 s later.
                     worker.reconnect_request.store(true, Ordering::Release);
-                    alarm_depth = Some(depth);
+                    alarm = Some(DetectorAlarm::new(
+                        now_ms,
+                        depth,
+                        stats.peer_feedback_packets,
+                    ));
                     reconnecting = true;
                     blocked = true;
                     continue;
