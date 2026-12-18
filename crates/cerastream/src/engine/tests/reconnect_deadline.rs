@@ -134,6 +134,7 @@ const ALARM: DetectorAlarm = DetectorAlarm {
     depth: 264,
     feedback: Some(37),
     holding: false,
+    probed: false,
 };
 
 fn poll(
@@ -475,4 +476,75 @@ fn a_later_waiting_poll_releases_the_egress_after_a_stall_and_a_failed_read() {
     assert!(!episode.is_active());
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn after_a_probe_only_the_peer_answering_releases_the_hold() {
+    // Given: a held episode whose socket the worker has probed, so libsrt may
+    // have dropped expired packets from the backlog on its own.
+    let probed = DetectorAlarm {
+        probed: true,
+        ..ALARM
+    };
+    for (observation, expected) in [
+        (connected(Some(100), Some(37)), None),
+        (connected(Some(0), Some(37)), None),
+        (
+            connected(Some(100), Some(38)),
+            Some(EgressReconnectOutcome::Recovered),
+        ),
+    ] {
+        let spy = DeadlineTransport::new(observation);
+        let transport: Arc<dyn Transport> = spy.clone();
+        let mut episode = ReconnectEpisode::default();
+        episode.begin();
+        let mut alarm = Some(probed);
+        // When: the backlog shrinks, with or without an answer from the peer.
+        let outcome = poll(&transport, &mut episode, 20, &mut alarm);
+        // Then: only the answer counts; a smaller backlog alone keeps the hold.
+        assert_eq!(outcome, expected);
+        assert_eq!(alarm.is_none(), expected.is_some());
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_probe_reveals_an_uplink_that_came_back_without_waiting_for_the_cap() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    // Given: the production worker, blocked by the backlog alarm of a cut that
+    // took only the uplink: the receiver hears nothing, so it reports nothing.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // And: media keeps arriving through a cut that outlasts the 1 s deadline.
+    let cut = Instant::now();
+    let mut seed = 0u8;
+    while cut.elapsed() < Duration::from_millis(1_500) {
+        h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+        seed = seed.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let probes = h.link.sent_len();
+    let down_during_cut = h.down.load(Ordering::Acquire);
+    let replaced_during_cut = h.link.stops() + h.link.starts();
+    // When: the uplink comes back, so the next probe reaches the receiver.
+    h.link.sends_answered.store(true, Ordering::Release);
+    let back = Instant::now();
+    let resumed = super::wait_until(Duration::from_secs(2), || !h.down.load(Ordering::Acquire));
+    let held = back.elapsed();
+    let pushed = usize::from(seed);
+    let drained = super::wait_until(Duration::from_secs(1), || h.link.sent_len() >= pushed);
+    let joined = h.shutdown(handle);
+    // Then: the cut was probed a few times, never resumed or replaced, and the
+    // first answered probe resumed the original socket long before the 5 s cap.
+    assert!(alarmed && down_during_cut && resumed && drained && joined);
+    assert!((3..=8).contains(&probes), "{probes} probes in a 1.5 s cut");
+    assert_eq!(replaced_during_cut, 0);
+    assert!(held < Duration::from_millis(600), "held for {held:?}");
+    assert_eq!(h.link.stops(), 0);
+    assert_eq!(h.link.starts(), 0);
 }

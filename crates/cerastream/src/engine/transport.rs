@@ -69,6 +69,10 @@ pub(crate) struct DetectorAlarm {
     pub(crate) feedback: Option<u64>,
     /// Whether a due reconnect is already being held back (logged once).
     pub(crate) holding: bool,
+    /// Whether the worker has offered the held socket a probe chunk. A send
+    /// lets libsrt drop its own expired packets, so from then on a smaller
+    /// backlog no longer proves that the peer acknowledged anything.
+    pub(crate) probed: bool,
 }
 
 impl DetectorAlarm {
@@ -78,6 +82,7 @@ impl DetectorAlarm {
             depth,
             feedback,
             holding: false,
+            probed: false,
         }
     }
 }
@@ -118,7 +123,8 @@ impl ReconnectArm<'_> {
     ///
     /// A cut longer than the 1 s backoff is still running at the deadline, but
     /// the socket survives it: libsrt keeps the session for `SRTO_PEERIDLETIMEO`
-    /// and the peer acknowledges again within one RTT of the line coming back.
+    /// and the peer answers the first probe chunk (see `HOLD_PROBE_MS` in the
+    /// egress worker) that reaches it after the line comes back.
     /// Replacing it there costs more than the cut: the receiver may hold the old
     /// session until its own idle timeout before it accepts the new one (5 s on
     /// `srt-live-transmit`), and the decoder resynchronises on a new stream.
@@ -160,14 +166,16 @@ impl ReconnectArm<'_> {
     /// the rest of that second. Two signals count, both read from a connected
     /// socket (SRT bstats rejects disconnected/broken ones):
     ///
-    /// * the backlog fell below the alarm depth. The worker queues nothing while
-    ///   it is blocked, so the peer acknowledged some of it;
+    /// * the backlog fell below the alarm depth, until the worker probes. The
+    ///   worker queues nothing else while it is blocked, so the peer
+    ///   acknowledged some of it. A probe send lets libsrt drop packets older
+    ///   than its drop threshold from the same buffer, which lowers the depth
+    ///   with no peer involved, so after a probe only the second signal counts;
     /// * the peer's ACK/NAK count moved past its value at the alarm. After a
     ///   cut the backlog cannot fall on its own: the receiver never saw the
-    ///   packets lost in the cut, so it reports no loss, and the blocked worker
-    ///   sends nothing that would reveal the gap. The receiver does repeat its
-    ///   last unanswered ACK every RTT or so, and that is the first sign the
-    ///   line is back.
+    ///   packets lost in the cut, so it reports no loss, and a repeated ACK
+    ///   does not move the count. The worker's probe chunks reveal the gap:
+    ///   the first one to arrive makes the receiver report the loss at once.
     ///
     /// An absent depth or counter is unknown, never progress, and a counter
     /// below its baseline (a reset) is not progress either.
@@ -177,9 +185,10 @@ impl ReconnectArm<'_> {
         stats: &TransportStats,
     ) -> Option<EgressReconnectOutcome> {
         let at_alarm = (*alarm)?;
-        let drained = stats
-            .send_buf_pkts
-            .is_some_and(|depth| (0..at_alarm.depth).contains(&depth));
+        let drained = !at_alarm.probed
+            && stats
+                .send_buf_pkts
+                .is_some_and(|depth| (0..at_alarm.depth).contains(&depth));
         let answered = matches!(
             (at_alarm.feedback, stats.peer_feedback_packets),
             (Some(before), Some(now)) if now > before

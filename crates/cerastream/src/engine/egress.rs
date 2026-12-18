@@ -51,6 +51,14 @@ pub(crate) const EGRESS_JOIN_DEADLINE_MS: u64 = 2_500;
 /// advance, or the episode is waiting out its backoff.
 const WORKER_IDLE_MS: u64 = 20;
 
+/// How often a worker blocked by the §3.5 detector offers the original socket
+/// one pending chunk. Without a send nothing tells the receiver that packets
+/// went missing, so after a cut that took only the uplink it stays silent and
+/// the hold runs to its cap. Arriving behind the gap, a probe makes the receiver
+/// report the loss at once, and that answer releases the hold. The probe is
+/// media the worker would send next anyway, so nothing is sent twice.
+const HOLD_PROBE_MS: u64 = 250;
+
 /// How long ONE disk-spool replay pass runs before the worker hands the ring's
 /// accumulated tail over to it. NOT a chunk budget — nothing inside a slice caps
 /// throughput — purely the interleave granularity (see [`drain_spool`]).
@@ -192,6 +200,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     let mut blocked = false;
     let idle = Duration::from_millis(WORKER_IDLE_MS);
     let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
+    let probe_every = Duration::from_millis(HOLD_PROBE_MS);
+    let mut last_probe = Instant::now();
 
     while !worker.handles.stop.load(Ordering::Acquire) {
         let now_ms = worker.ctx.now_ms();
@@ -310,6 +320,12 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             }
         }
         if blocked {
+            if let Some(alarm) = alarm.as_mut() {
+                if !spool_absorbing && last_probe.elapsed() >= probe_every {
+                    last_probe = Instant::now();
+                    probe_held_socket(&worker, alarm, &mut buf);
+                }
+            }
             thread::sleep(idle);
             continue;
         }
@@ -338,6 +354,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                         depth,
                         stats.peer_feedback_packets,
                     ));
+                    last_probe = Instant::now();
                     reconnecting = true;
                     blocked = true;
                     continue;
@@ -395,6 +412,33 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
     }
     worker.handles.finished.store(true, Ordering::Release);
+}
+
+/// Offer the socket a detector alarm is holding ONE pending chunk (see
+/// [`HOLD_PROBE_MS`]).
+///
+/// A probe is not a resume: it records no liveness, leaves the egress reported
+/// down and the worker blocked, and a failed send is left to the hold, which
+/// replaces a socket libsrt has broken. The chunk counts as sent so the ring's
+/// cursor stays in step with libsrt, and the rewind depth grows by its packets
+/// so a later replacement replays it with the rest of the backlog.
+fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut Vec<u8>) {
+    let Some(pending) = worker.handles.ring.next_unsent(buf, Duration::ZERO) else {
+        return;
+    };
+    if pending.discontinuous {
+        mark_chunk_discontinuous(buf);
+    }
+    if worker.transport.send(buf).is_err() {
+        return;
+    }
+    worker.handles.ring.commit_sent(pending.seq);
+    alarm.probed = true;
+    let packets = buf.len().div_ceil(worker.payload_size.max(1));
+    worker.handles.snd_buf_pkts.fetch_add(
+        i32::try_from(packets).unwrap_or(i32::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// Replay the engaged disk spool on the worker thread, interleaved with moving
