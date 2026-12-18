@@ -23,9 +23,12 @@ struct Link {
 
 impl Link {
     fn new(rtt: f64) -> Self {
-        let cfg = Config::default();
+        Self::with_config(&Config::default(), rtt)
+    }
+
+    fn with_config(cfg: &Config, rtt: f64) -> Self {
         Self {
-            runner: BalancerRunner::new(&cfg, Some("adaptive"), 2000, 1316).expect("adaptive"),
+            runner: BalancerRunner::new(cfg, Some("adaptive"), 2000, 1316).expect("adaptive"),
             input: BalancerInput {
                 buffer_size: 10,
                 rtt,
@@ -156,11 +159,37 @@ fn a_light_cut_does_not_hold_back_a_heavy_cut() {
     // two steps. The C controller would cut to 5300 here if it had not just made the light cut.
     link.input.pkt_loss_total += 6;
     bitrate = link.step();
-    assert!(bitrate <= 5_300_000, "heavy cut held back: {bitrate}");
+    // 5900 - (100 + 590) = 5210, rounded to 5200: one heavy cut, not a plunge to the floor.
+    assert_eq!(bitrate, 5_200_000, "heavy cut held back or overshot");
 
     for _ in 0..20 {
         let next = link.step();
         assert!(next <= bitrate, "rose from {bitrate} to {next}");
         bitrate = next;
     }
+}
+
+/// The fix-check case: at the floor the emergency queue threshold (`bs_th3`) can be crossed
+/// while both ordinary thresholds are clear, and that must still veto an increase.
+#[test]
+fn does_not_increase_from_the_floor_while_the_queue_is_above_the_emergency_threshold() {
+    let cfg = Config {
+        min_bitrate: 3000,
+        ..Config::default()
+    };
+    let mut link = Link::with_config(&cfg, 47.5);
+    // An empty queue through 10,300 ms.
+    while link.input.timestamp < 10_300 {
+        assert_eq!(link.step_with(0, 47.5), MAX_BPS);
+    }
+    // 10,320 to 10,380 ms: depths 1 to 4, at or below every threshold.
+    for depth in 1..=4 {
+        assert_eq!(link.step_with(depth, 47.5), MAX_BPS, "depth {depth}");
+    }
+    // 10,400 ms: depth 5 is above the emergency threshold (4); straight to the floor.
+    assert_eq!(link.step_with(5, 47.5), 3_000_000);
+    // 10,420 ms: depth 6 is still above it, the increase deadline has passed and the RTT is
+    // flat. The ordinary thresholds (50) are clear, so only the emergency one stops a rise.
+    assert_eq!(link.input.timestamp, 10_400);
+    assert_eq!(link.step_with(6, 47.5), 3_000_000);
 }

@@ -210,6 +210,7 @@ impl Balancer for Adaptive {
         } else if input.timestamp > self.next_bitrate_incr
             // The C controller only reaches this branch when the decrease deadline is
             // closed, so it can raise the rate while a decrease condition still holds.
+            && !floor_congestion
             && !heavy_congestion
             && !light_congestion
             && rtt_int < rtt_th_min
