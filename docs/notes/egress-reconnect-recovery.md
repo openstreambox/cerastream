@@ -39,7 +39,8 @@ The first version read the stats only at the deadline. A stall of a few hundred
 milliseconds, just long enough to trip the detector, then held the stream for the
 rest of that second although the peer had already acknowledged the backlog. SRT
 stamps a packet when it is submitted, so the hold moved the timestamps and receiver
-latency could not hide it: viewers saw a gap of about one second.
+latency could not hide it: viewers saw a gap of about one second. (Packets now carry
+their production time, see [below](#after-the-hold-production-time-and-a-paced-release).)
 
 A cut that ends close to the deadline is a race, not a decision. The deadline is
 absolute, but each poll's stats read is followed by a relative 20 ms worker sleep,
@@ -124,6 +125,51 @@ after a local address change waits for the same cap. A transient ACK on a failin
 link releases the egress into another detection cycle rather than a replacement.
 Hard send failures and the backoff, attempt limits and terminal/watchdog escalation
 after the first attempt are unchanged.
+
+### After the hold: production time and a paced release
+
+Holding the socket kept the session, but the cut still showed at the receiver in two
+ways, and both came from how the backlog was handed over.
+
+**The time stamp.** libsrt stamps a packet when it is submitted, and the receiver
+plays it one latency after that. A chunk that had waited 2 s in the ring was therefore
+played 2 s late, so the gap was as long as the hold even when every packet arrived.
+The worker now passes each chunk's age to `Transport::send_at`, and the SRT transport
+gives `srt_sendmsg2` the production time as `srctime`. Three limits apply: the time
+never goes back, never lies in the future, and never lies before the connection, which
+is the oldest time libsrt accepts. Media that waited less than the latency then plays
+on time. A replacement socket starts its clock when it connects, so a replay into it
+is stamped from there.
+
+**The order.** libsrt retransmits a lost packet only when no new packet waits. A 2 s
+backlog submitted at once postponed every repair of what the cut had swallowed until
+the backlog was out, and by then the receiver had skipped the holes. After a hold the
+worker now keeps the socket shallow (`Release` in `engine/egress_signals.rs`): one
+lowest round trip plus 250 ms of the encoder's current target may wait in it, and the
+rest stays in the ring. Chunks older than the latency minus half a round trip can no
+longer arrive in time and are dropped there (`CatchUpRing::drop_late`); skip-to-live
+no longer discards the younger chunks with them. That happens before the first chunk
+goes out. The latency here is the requested one after the engine's own limit. A receiver
+that asks for more doesn't change it.
+
+A chunk only goes when the socket has room for all its packets: two where the payload is
+reduced or error correction takes part of it. The release ends when fewer than eight
+chunks wait, after the latency (at least 4 s), when the socket had no room for 4 s, or
+at a new alarm. After one latency everything the hold kept is sent or too old. A backlog
+kept in the ring never gets deep enough for the detector, which is why the release has
+an end. A missing depth doesn't end it: one chunk goes every 5 ms until the depth is
+known again.
+
+There is no release after a replacement, because a new socket has nothing to repair,
+and none with a disk spool, whose purpose is completeness and not liveness.
+
+**The pacing.** With `SRTO_MAXBW` 0 libsrt paces by the input rate it measured, about
+once a second, so after a rate step the encoder is ahead of it for up to a second. The
+bitrate loop now sets `SRTO_MININPUTBW` to 110 % of its target. It is a lower limit for
+the estimate: lowering it doesn't slow the socket at once.
+
+What the bitrate control makes of an interruption is in
+[`crates/cerastream-bitrate/README.md`](../../crates/cerastream-bitrate/README.md#aimd).
 
 The alarm is consumed by that cancellation or when the replacement runs, even if the
 subsequent start fails. It cannot leak into a replacement socket's retry window.

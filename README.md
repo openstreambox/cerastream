@@ -44,12 +44,13 @@ policy. The engine advertises the `capture-standby` and `failover-rate-policy`
 feature tokens at runtime, but the binding is not yet published; publish it
 before any consumer reads these fields.
 
-Session status exposes `active_encode.skip_to_live`, the existing count of aged
-RAM backlogs discarded to return to live. It remains available after missed
-heartbeats without counting journal lines; it is not a count of outages or lost
-frames. Missing means unknown, and session replacement resets it. This is an
-additive diagnostics improvement, not an ADR-0009 recovery fix. See
-[the counter contract](docs/notes/skip-to-live-observability.md).
+Session status exposes `active_encode.skip_to_live`, the existing count of RAM
+backlogs that lost media because it was too old to arrive in time. It remains
+available after missed heartbeats without counting journal lines; it is not a
+count of outages or lost frames. Missing means unknown, and session replacement
+resets it. This is an additive diagnostics improvement, not an ADR-0009
+recovery fix. See [the counter
+contract](docs/notes/skip-to-live-observability.md).
 
 Raw-only capture nodes are no longer assumed to be Elgato hardware. The additive
 `raw_video` classification remains visible without promising a capture pipeline;
