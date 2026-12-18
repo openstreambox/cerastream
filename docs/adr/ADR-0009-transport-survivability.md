@@ -531,7 +531,10 @@ falls. While it holds, the worker offers the socket one pending ring chunk every
 250 ms: after a cut that took only the uplink the receiver saw no gap and has nothing
 new to report, and the probe that reaches it makes it NAK the loss. After a probe,
 a smaller backlog no longer counts as an answer, because the send lets libsrt drop
-its own expired packets. A broken socket is replaced at the next poll; a connected
+its own expired packets. A probe goes out only while the send buffer stays within
+4096 packets, so it cannot wait inside libsrt, and never with a disk spool
+configured, where a probed chunk would fall outside what the spool keeps. A broken
+socket is replaced at the next poll; a connected
 but silent one at 3000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
 has the timeline and the costs on a dead link.
 
