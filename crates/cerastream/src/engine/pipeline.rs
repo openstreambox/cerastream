@@ -31,6 +31,7 @@ use crate::spool::DiskSpool;
 use super::bitrate_bounds::LiveBitrateBounds;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::catchup::CatchUpRing;
+use super::egress::EgressHandles;
 use super::encode::{floor_bitrate_kbps, link, make_from_spec};
 use super::meter_bridge::StreamingLevelTap;
 use super::platform_plan::PlatformPlan;
@@ -368,6 +369,19 @@ fn note_standby_entry(since_ms: &mut Option<u64>, standby: bool, now_ms: u64) {
         since_ms.get_or_insert(now_ms);
     }
 }
+/// The input rate the transport may count on, in percent of the encoder's target.
+/// The other 10 % are audio and the MPEG-TS packaging. libsrt adds its overhead
+/// for retransmissions on top.
+///
+/// Without this floor libsrt paces by the input of the last second. After a cut
+/// or a rate step the encoder is ahead of that for a while, and the difference
+/// waits in the send buffer.
+const PACING_FLOOR_PERCENT: u64 = 110;
+
+pub(crate) fn pacing_floor_kbps(target_kbps: u32) -> u32 {
+    let kbps = u64::from(target_kbps) * PACING_FLOOR_PERCENT / 100;
+    u32::try_from(kbps).unwrap_or(u32::MAX)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
@@ -375,6 +389,7 @@ pub(crate) fn bitrate_loop(
     mut apply_bitrate: impl FnMut(u32) -> Result<(), EngineError>,
     mut runner: BalancerRunner,
     bounds: Arc<LiveBitrateBounds>,
+    egress: EgressHandles,
     bus: Option<EventBus>,
     origin: Instant,
     stop: Arc<AtomicBool>,
@@ -480,9 +495,12 @@ pub(crate) fn bitrate_loop(
             }
         }
         drop(writer);
+        egress
+            .target_bps
+            .store(u64::from(target_kbps) * 1_000, Ordering::Relaxed);
         // SRT paces at 1.2 x max(floor, measured input). Following the target down
         // keeps a weak bond's retransmissions within what the controller allows.
-        transport.set_input_rate_floor(target_kbps);
+        transport.set_input_rate_floor(pacing_floor_kbps(target_kbps));
     }
 }
 

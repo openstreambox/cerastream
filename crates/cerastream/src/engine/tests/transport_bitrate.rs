@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::bitrate_bounds::{BitrateBounds, STANDBY_BITRATE_FLOOR_KBPS};
+use crate::engine::egress::EgressHandles;
 use crate::engine::encode::set_encoder_bitrate;
 use cerastream_hal::BitrateUnit;
 use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYLOAD_FULL};
@@ -56,6 +57,12 @@ impl Transport for SimulatedTransport {
     }
 
     fn stop(&self) {}
+}
+
+/// The floor each applied rate asks for: the encoder's target plus 10 % for audio
+/// and the MPEG-TS packaging.
+fn pacing_floors(applied: &[u32]) -> Vec<u32> {
+    applied.iter().map(|kbps| kbps * 11 / 10).collect()
 }
 
 /// The distinct consecutive values.
@@ -181,7 +188,7 @@ fn srt_pacing_floor_follows_the_adaptive_target_down() {
     // at 1.2 x the Start's ceiling with the difference left to retransmission
     // bursts.
     let floors = transport.floors.lock().clone();
-    assert_eq!(floors, applied);
+    assert_eq!(floors, pacing_floors(&applied));
     assert!(
         *floors.last().unwrap() < 6_000,
         "the floor never followed the controller's cut: {floors:?}"
@@ -211,9 +218,33 @@ fn srt_pacing_floor_tracks_the_ceiling_and_standby_with_adaptive_off() {
         },
     );
 
-    // Then: the floor is the ceiling at Live and moves only with the target.
+    // Then: the floor starts from the ceiling at Live and moves only with the target.
     assert_eq!(changes(&applied), [6_000, 4_000, 300, 6_000]);
-    assert_eq!(*transport.floors.lock(), applied);
+    assert_eq!(*transport.floors.lock(), pacing_floors(&applied));
+}
+
+#[test]
+fn the_egress_worker_follows_the_encoder_target() {
+    let transport = Arc::new(SimulatedTransport::new(pressure()));
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000)));
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+
+    let applied = run_loop_with(
+        BalancerAlgorithm::Adaptive,
+        transport,
+        bounds,
+        egress.clone(),
+        |values| values.len() == 100,
+    );
+
+    assert!(
+        changes(&applied).len() > 1,
+        "the pressure must move the target"
+    );
+    assert_eq!(
+        egress.target_bps.load(Ordering::Relaxed),
+        u64::from(*applied.last().unwrap()) * 1_000
+    );
 }
 
 /// Production's loop with the real runner and an `x264enc`, both started at the
@@ -222,6 +253,17 @@ fn run_loop(
     algorithm: BalancerAlgorithm,
     transport: Arc<SimulatedTransport>,
     bounds: Arc<LiveBitrateBounds>,
+    finished: impl FnMut(&[u32]) -> bool,
+) -> Vec<u32> {
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+    run_loop_with(algorithm, transport, bounds, egress, finished)
+}
+
+fn run_loop_with(
+    algorithm: BalancerAlgorithm,
+    transport: Arc<SimulatedTransport>,
+    bounds: Arc<LiveBitrateBounds>,
+    egress: EgressHandles,
     mut finished: impl FnMut(&[u32]) -> bool,
 ) -> Vec<u32> {
     gst::init().unwrap();
@@ -252,6 +294,7 @@ fn run_loop(
         },
         runner,
         bounds,
+        egress,
         None,
         Instant::now(),
         Arc::clone(&stop),
@@ -287,7 +330,7 @@ fn live_ceiling_edits_preserve_backoff() {
             },
         );
         assert_eq!(applied, [300, 300, 300, 1_250], "{algorithm:?}");
-        assert_eq!(*transport.floors.lock(), applied);
+        assert_eq!(*transport.floors.lock(), pacing_floors(&applied));
     }
 }
 
@@ -405,6 +448,7 @@ fn check_published_ceiling(standby: bool) {
             |_| Ok(()),
             runner,
             bounds,
+            EgressHandles::for_session(2_000, 6_000_000),
             Some(bus),
             Instant::now(),
             stopping,

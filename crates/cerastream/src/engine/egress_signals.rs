@@ -20,6 +20,69 @@ pub(crate) const RTT_STALE_SAMPLES: u32 = 10;
 /// measured.
 pub(crate) const STATS_POLL_MS: u64 = 20;
 
+/// How long after a hold the backlog is released in steps. Media older than the
+/// latency is of no use by then, so the backlog is normally gone much sooner. A
+/// line that stays too slow for the target must not be throttled for ever, as a
+/// backlog kept in the ring never gets deep enough for the detector.
+pub(crate) const RELEASE_MAX_MS: u64 = 4_000;
+
+/// How much media, beyond one round trip, may wait in the socket during a release.
+pub(crate) const RELEASE_AHEAD_MS: f64 = 250.0;
+
+/// A backlog of fewer chunks than this is ordinary sending, not a backlog.
+const RELEASE_DONE_CHUNKS: u64 = 8;
+
+/// The release of a backlog into the socket that a hold kept.
+///
+/// libsrt retransmits a lost packet only when it has no new packet to send. A
+/// backlog handed over at once therefore postpones every repair of what the cut
+/// swallowed until the backlog is out, and by then the receiver has skipped it.
+/// Keeping the socket shallow lets repairs through and leaves the backlog in the
+/// ring, where the part that became too old can still be dropped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Release {
+    until_ms: u64,
+}
+
+impl Release {
+    pub(crate) fn starting_at(now_ms: u64) -> Self {
+        Self {
+            until_ms: now_ms + RELEASE_MAX_MS,
+        }
+    }
+
+    pub(crate) fn is_over(self, now_ms: u64, backlog_chunks: u64) -> bool {
+        now_ms >= self.until_ms || backlog_chunks < RELEASE_DONE_CHUNKS
+    }
+
+    /// The oldest unsent media still worth sending: it needs half a round trip to
+    /// reach the receiver inside the latency.
+    pub(crate) fn age_limit_ms(latency_ms: u32, rtt_ms: f64) -> u64 {
+        let one_way = if rtt_ms.is_finite() {
+            (rtt_ms.max(0.0) / 2.0) as u64
+        } else {
+            0
+        };
+        u64::from(latency_ms).saturating_sub(one_way)
+    }
+
+    /// How many more packets the socket may take now. Zero or less is none.
+    pub(crate) fn room_pkts(
+        target_bps: u64,
+        min_rtt_ms: f64,
+        snd_buf_pkts: i32,
+        payload_size: usize,
+    ) -> i64 {
+        let rtt_ms = if min_rtt_ms.is_finite() {
+            min_rtt_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let bytes = target_bps as f64 / 8_000.0 * (rtt_ms + RELEASE_AHEAD_MS);
+        (bytes / payload_size.max(1) as f64) as i64 - i64::from(snd_buf_pkts.max(0))
+    }
+}
+
 /// How often an OPEN reconnect episode is pumped while the worker still has
 /// productive work to do (a disk spool absorbing behind the ring). Bounding it
 /// keeps the per-chunk `inner` lock traffic off the IPC's back; a blocked worker

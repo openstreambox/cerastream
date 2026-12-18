@@ -14,7 +14,7 @@
 //!   something again (§9.1);
 //! * shutdown joins egress on the retained native worker, not on the control plane.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 #[cfg(test)]
@@ -35,7 +35,8 @@ use crate::spool::DiskSpool;
 use super::buffering::drain_step;
 use super::catchup::{CatchUpRing, Pending};
 use super::egress_signals::{
-    resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
+    resume_rewind_chunks, LinkEdgeLog, Release, SendBufferDetector, RECONNECT_POLL_MS,
+    STATS_POLL_MS,
 };
 use super::encode::streaming_status;
 use super::pipeline::{egress_chunk_guarded, EgressOutcome};
@@ -53,6 +54,9 @@ pub(crate) const EGRESS_JOIN_DEADLINE_MS: u64 = 2_500;
 /// How long the worker parks when there is nothing to send, no reconnect to
 /// advance, or the episode is waiting out its backoff.
 const WORKER_IDLE_MS: u64 = 20;
+
+/// How long a release waits before it looks again whether the socket has room.
+const RELEASE_WAIT_MS: u64 = 5;
 
 /// How often a worker blocked by the §3.5 detector offers the original socket
 /// one pending chunk. Without a send nothing tells the receiver that packets
@@ -254,6 +258,9 @@ pub(crate) struct EgressHandles {
     /// Last `SRTO_SNDDATA` depth the worker observed — the resume point a replay
     /// rewinds to after a reconnect (§6.4).
     pub(crate) snd_buf_pkts: Arc<AtomicI32>,
+    /// The bitrate the encoder is set to, in bit/s. A release sizes its steps by
+    /// it. The ceiling until a bitrate control sets it.
+    pub(crate) target_bps: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
@@ -282,6 +289,7 @@ impl EgressHandles {
             sends_closed: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
             snd_buf_pkts: Arc::new(AtomicI32::new(0)),
+            target_bps: Arc::new(AtomicU64::new(max_bitrate_bps)),
         }
     }
 
@@ -374,6 +382,94 @@ impl EgressWorker {
     }
 }
 
+/// The worker's side of a [`Release`]: what it knows about the path, and how much
+/// the socket may still take in the current step.
+struct Releasing {
+    release: Option<Release>,
+    room: i64,
+    rtt_ms: f64,
+    min_rtt_ms: f64,
+}
+
+impl Default for Releasing {
+    fn default() -> Self {
+        Self {
+            release: None,
+            room: 0,
+            rtt_ms: 0.0,
+            min_rtt_ms: f64::INFINITY,
+        }
+    }
+}
+
+impl Releasing {
+    fn begin(&mut self, worker: &EgressWorker, now_ms: u64) {
+        // A disk spool means completeness over liveness, so its backlog isn't
+        // thinned out by a release.
+        if worker.spool.is_some() {
+            return;
+        }
+        self.release = Some(Release::starting_at(now_ms));
+        // The socket is back, and only a delivered chunk says so (§9.3): one goes
+        // out however full the socket is.
+        self.room = 1;
+    }
+
+    fn end(&mut self) {
+        self.release = None;
+    }
+
+    fn note_rtt(&mut self, rtt_ms: f64) {
+        self.rtt_ms = rtt_ms;
+        if rtt_ms > 0.0 {
+            self.min_rtt_ms = self.min_rtt_ms.min(rtt_ms);
+        }
+    }
+
+    /// Drop what can't arrive in time: by the latency during a release, by the
+    /// catch-up window otherwise, and nothing while a disk spool takes the backlog.
+    fn drop_late(&self, worker: &EgressWorker, now_ms: u64, spool_absorbing: bool) -> bool {
+        if self.release.is_some() {
+            let limit_ms = Release::age_limit_ms(worker.latency_ms, self.rtt_ms);
+            worker.handles.ring.drop_late(now_ms, limit_ms)
+        } else {
+            !spool_absorbing && worker.handles.ring.skip_to_live(now_ms)
+        }
+    }
+
+    /// Whether the next chunk has to wait until the socket has room for it.
+    fn must_wait(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
+        let Some(release) = self.release else {
+            return false;
+        };
+        let backlog = worker.handles.ring.stats().backlog_chunks as u64;
+        if release.is_over(now_ms, backlog) {
+            self.release = None;
+        } else if self.room <= 0 {
+            match worker.transport.stats().map(|stats| stats.send_buf_pkts) {
+                Ok(Some(depth)) => {
+                    self.room = Release::room_pkts(
+                        worker.handles.target_bps.load(Ordering::Relaxed),
+                        self.min_rtt_ms,
+                        depth,
+                        worker.payload_size,
+                    );
+                    return self.room <= 0;
+                }
+                // Without a depth there's nothing to size the steps by.
+                _ => self.release = None,
+            }
+        }
+        false
+    }
+
+    fn spend(&mut self, bytes: usize, payload_size: usize) {
+        if self.release.is_some() {
+            self.room -= bytes.div_ceil(payload_size.max(1)) as i64;
+        }
+    }
+}
+
 /// The worker body. Event-driven throughout: there is deliberately NO per-tick
 /// chunk budget anywhere on this path — the 13.47 Mbps replay ceiling the old
 /// tick-bound drain imposed is removed by construction, not retuned (§6.3).
@@ -401,6 +497,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
     let probe_every = Duration::from_millis(HOLD_PROBE_MS);
     let mut last_probe = Instant::now();
+    let mut releasing = Releasing::default();
 
     while !worker.handles.stop.load(Ordering::Acquire)
         && !worker.handles.sends_closed.load(Ordering::Acquire)
@@ -463,7 +560,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
 
         // §6.5 — evaluated on EVERY iteration, never on a timer.
-        if !spool_absorbing && worker.handles.ring.skip_to_live(now_ms) {
+        if releasing.drop_late(&worker, now_ms, spool_absorbing) {
             cerastream_core::jlog!(
                 Info,
                 "egress backlog aged past the catch-up window; resuming at live"
@@ -501,6 +598,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     blocked = false;
                     worker.handles.down.store(false, Ordering::Release);
                     resume_pending = true;
+                    releasing.begin(&worker, now_ms);
                     drain_spool(&worker, &mut buf);
                 }
                 Some(EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected {
@@ -508,6 +606,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 })) => {
                     worker.rewind_after_replacement();
                     detector.rearm();
+                    // A new socket has nothing to repair, and its clock starts
+                    // now: the replay is on time whatever its age.
+                    releasing = Releasing::default();
                     reconnecting = false;
                     blocked = false;
                     worker.handles.down.store(false, Ordering::Release);
@@ -564,6 +665,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 let depth = stats.send_buf_pkts.unwrap_or(0);
                 worker.handles.snd_buf_pkts.store(depth, Ordering::Relaxed);
                 detector.observe_peer_feedback(stats.peer_feedback_packets);
+                releasing.note_rtt(stats.rtt_ms);
                 if !reconnecting && detector.observe(depth, stats.rtt_ms) {
                     log.note_down(
                         now_ms,
@@ -586,6 +688,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                         stats.peer_feedback_packets,
                     ));
                     last_probe = Instant::now();
+                    releasing.end();
                     reconnecting = true;
                     blocked = true;
                     continue;
@@ -593,9 +696,15 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             }
         }
 
+        if releasing.must_wait(&worker, now_ms) {
+            thread::sleep(Duration::from_millis(RELEASE_WAIT_MS));
+            continue;
+        }
+
         let Some(pending) = worker.handles.ring.next_unsent(&mut buf, idle) else {
             continue;
         };
+        releasing.spend(buf.len(), worker.payload_size);
         let marker = if pending.discontinuous {
             mark_chunk_discontinuous(&mut buf)
         } else {
