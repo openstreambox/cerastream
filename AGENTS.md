@@ -3597,8 +3597,12 @@ rewind. At the deadline a socket libsrt still reports connected is held, not rep
 (3000 ms) after the alarm. While held, the worker offers the original socket one
 pending ring chunk every `HOLD_PROBE_MS` (250 ms) so a receiver whose uplink came back
 sees the gap and NAKs it; a probe records no liveness and adds its packets to the
-rewind depth. It pauses ordinary socket feeding during that backoff even when a disk
-spool is configured, and sends no probe while an engaged spool absorbs the ring.
+rewind depth. A probe goes out only while the socket's send buffer, read fresh, stays
+within `HOLD_PROBE_MAX_SND_BUF_PKTS` (4096 packets, half of libsrt's default), so it
+cannot wait inside libsrt past the cap, and never when a disk spool is configured: the
+spool takes only the unsent tail, so a probed chunk would be lost if the spool engaged.
+It pauses ordinary socket feeding during that backoff even when a disk spool is
+configured.
 Hard send failures, unreadable or failed stats and a hold that reaches the cap keep
 the existing bounded reconnect path.
 No start-RPC phase, typed failure, retry budget, IPC schema or wire protocol changes.
@@ -3776,9 +3780,10 @@ Four things about it are deliberate:
   rechecks the original socket on every poll, and a socket released before the
   1000 ms deadline is back long before the 2–8 s age check engages anything. A
   hold can last up to 3000 ms after the alarm, longer than a short ring window, so
-  the age check may engage the spool during a hold; the worker then sends no probe
-  chunk, and the hold ends on the peer's own ACK/NAK, a failed stats read or the
-  cap. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
+  the age check may engage the spool during a hold. A worker with a spool
+  configured sends no probe chunk at all, so the hold ends on the peer's own
+  ACK/NAK, a failed stats read or the cap, and no probed chunk can fall between
+  the ring and the spool. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
   is byte-unaffected.
 - **The anti-zombie property is untouched.** Absorbed bytes still record no
   liveness, so the `WatchdogSec = 90` backstop still fires and the engine still

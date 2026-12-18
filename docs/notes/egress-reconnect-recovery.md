@@ -84,7 +84,7 @@ it was blocked, so the count stood still after the line came back. On the bench
 line a 1 s uplink-only cut held the socket to the 5000 ms cap and then replaced it:
 6.5 s without picture, against 3.1 s when the socket was replaced at the first
 deadline. So the worker now probes a held socket: while a detector alarm blocks
-it and no spool is absorbing, it sends one pending ring chunk every 250 ms
+it and no disk spool is configured, it sends one pending ring chunk every 250 ms
 (`HOLD_PROBE_MS` in `engine/egress.rs`). A probe that reaches the receiver shows it
 the gap, the receiver NAKs the loss at once, and the moved count releases the
 egress on the same socket. A probe records no liveness and keeps the egress down;
@@ -92,6 +92,23 @@ it is marked sent in the ring and its packets are added to the rewind depth, so 
 later replacement still replays it. Once a probe went out, a smaller backlog no
 longer counts as an answer: a send lets libsrt drop its own packets older than the
 drop threshold from the same buffer, which lowers the depth with no peer involved.
+
+Two limits keep a probe from costing more than it helps. A probe is a plain send,
+and a send that does not fit the socket's send buffer waits inside libsrt, where
+the worker would never reach the cap. So the worker reads `SRTO_SNDDATA` before
+each probe and skips it unless the depth plus the chunk stays within 4096 packets
+(`HOLD_PROBE_MAX_SND_BUF_PKTS`, half of libsrt's default 8192; cerastream does not
+set `SRTO_SNDBUF`). Only the worker adds to that buffer, so the depth can only fall
+between the read and the send; an unknown depth skips the probe. libsrt drops its
+own expired packets on every send, so at the shipped bitrates a cut's backlog
+stays far below the bound and keeps its probes. And a worker with a disk spool
+configured sends no probe: a probe marks its chunk sent, and when the cut outlasts
+the catch-up window the spool takes only the unsent tail and its resume floor keeps
+a replacement from replaying the probed chunks. Rewinding to the first probe when
+the spool engages does not help, because those chunks are older than the aged
+backlog and the ring evicts them as stale sent chunks. With a spool configured, an
+uplink-only cut is held until the receiver answers on its own or the cap, as before
+probes existed.
 
 A dead link still ends the hold. A socket still silent 3000 ms after the alarm
 (`DETECTOR_HOLD_CAP_MS`) is replaced as the episode's first attempt, before libsrt
@@ -207,7 +224,11 @@ counter that resets or is absent (not an answer), an ACK-only release before the
 deadline, the schedule's hold spending no attempt, and the production worker keeping
 its socket through 1.5 s of silence after the alarm. Two worker tests whose fake
 socket was silent but connected now break it explicitly, as libsrt does after the
-peer idle timeout.
+peer idle timeout. Two more cover the probe limits: a held socket one packet under
+the bound is probed and one at the bound is not, and a held socket with a disk
+spool configured sends nothing before the spool engages and loses no chunk to it.
+Both fail on the earlier probe code (five probes at the bound; seven chunks sent
+before the engage).
 
 ```bash
 cargo test -p cerastream engine::transport_survivability_tests -- --nocapture
