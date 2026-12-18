@@ -1,8 +1,10 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::egress_signals::{SendBufferDetector, RTT_STALE_SAMPLES};
-use crate::engine::transport::{EgressReconnectOutcome, ReconnectArm};
+use crate::engine::transport::{
+    DetectorAlarm, EgressReconnectOutcome, ReconnectArm, DETECTOR_HOLD_CAP_MS,
+};
 use cerastream_transport::reconnect::{ReconnectEpisode, ReconnectOutcome, ReconnectStep};
 use cerastream_transport::{
     ReconnectCancel, Transport, TransportConfig, TransportError, TransportStats,
@@ -78,20 +80,42 @@ fn missing_or_reset_feedback_does_not_count_as_peer_progress() {
 }
 
 struct DeadlineTransport {
-    snapshot: Result<TransportStats, TransportError>,
+    snapshot: Mutex<Result<TransportStats, TransportError>>,
+    /// Whether a connect attempt fails with a retryable rejection.
+    refuse_connect: AtomicBool,
     reads: AtomicUsize,
     starts: AtomicUsize,
     stops: AtomicUsize,
 }
 
+impl DeadlineTransport {
+    fn new(snapshot: Result<TransportStats, TransportError>) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(snapshot),
+            refuse_connect: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, snapshot: Result<TransportStats, TransportError>) {
+        *self.snapshot.lock().unwrap() = snapshot;
+    }
+}
+
 impl Transport for DeadlineTransport {
     fn stats(&self) -> Result<TransportStats, TransportError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        self.snapshot.clone()
+        self.snapshot.lock().unwrap().clone()
     }
 
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_connect.load(Ordering::SeqCst) {
+            // -1: no SRT rejection reason, so the episode retries.
+            return Err(TransportError::Connect(-1));
+        }
         Ok(())
     }
 
@@ -104,159 +128,468 @@ impl Transport for DeadlineTransport {
     }
 }
 
-fn check_deadline(snapshot: Result<TransportStats, TransportError>, recovered: bool) {
+/// A connected socket's read with this backlog and peer ACK/NAK count.
+fn connected(depth: Option<i32>, feedback: Option<u64>) -> Result<TransportStats, TransportError> {
+    Ok(TransportStats {
+        send_buf_pkts: depth,
+        peer_feedback_packets: feedback,
+        ..Default::default()
+    })
+}
+
+/// Engine clock at the detector's alarm. Not zero, so a check that compared
+/// the clock itself with the hold cap, rather than the time since the alarm,
+/// would fail here.
+const T0: u64 = 30_000;
+
+/// The detector's alarm at `T0`: 264 packets queued, 37 peer reports so far.
+const ALARM: DetectorAlarm = DetectorAlarm {
+    at_ms: T0,
+    depth: 264,
+    feedback: Some(37),
+    holding: false,
+};
+
+fn poll(
+    transport: &Arc<dyn Transport>,
+    episode: &mut ReconnectEpisode,
+    now_ms: u64,
+    alarm: &mut Option<DetectorAlarm>,
+) -> Option<EgressReconnectOutcome> {
+    ReconnectArm {
+        transport,
+        cfg: &TransportConfig::loopback(9000),
+        episode,
+    }
+    .poll(now_ms, alarm, &ReconnectCancel::default())
+}
+
+const REPLACED: EgressReconnectOutcome =
+    EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected { attempts: 1 });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtDeadline {
+    Retained,
+    Held,
+    Replaced,
+}
+
+fn check_deadline(snapshot: Result<TransportStats, TransportError>, expected: AtDeadline) {
     // Given: an episode armed by the real detector, driven on a virtual clock.
-    let spy = Arc::new(DeadlineTransport {
-        snapshot,
-        reads: AtomicUsize::new(0),
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-    });
+    let spy = DeadlineTransport::new(connected(Some(264), Some(37)));
     let transport: Arc<dyn Transport> = spy.clone();
-    let cfg = TransportConfig::loopback(9000);
     let mut episode = ReconnectEpisode::default();
     let mut detector = SendBufferDetector::default();
-    let mut alarm_depth = None;
-    let cancel = ReconnectCancel::default();
+    let mut alarm = None;
     for _ in 0..=RTT_STALE_SAMPLES {
         if detector.observe(264, 5.0) {
-            alarm_depth = Some(264);
+            alarm = Some(ALARM);
             episode.begin();
         }
     }
-    assert_eq!(alarm_depth, Some(264));
-    for now_ms in [0, 999] {
-        assert_eq!(
-            (ReconnectArm {
-                transport: &transport,
-                cfg: &cfg,
-                episode: &mut episode
-            })
-            .poll(now_ms, &mut alarm_depth, &cancel),
-            None
-        );
+    assert_eq!(alarm, Some(ALARM));
+    // A peer that stays silent keeps the socket in place until the deadline.
+    for now_ms in [T0, T0 + 999] {
+        assert_eq!(poll(&transport, &mut episode, now_ms, &mut alarm), None);
     }
-    assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    let reads_before_deadline = spy.reads.load(Ordering::SeqCst);
+    spy.set(snapshot);
 
     // When: the original 1000 ms deadline arrives, not one poll later.
-    let outcome = ReconnectArm {
-        transport: &transport,
-        cfg: &cfg,
-        episode: &mut episode,
-    }
-    .poll(1000, &mut alarm_depth, &cancel);
+    let outcome = poll(&transport, &mut episode, T0 + 1000, &mut alarm);
 
-    // Then: one fresh observation either retains the socket or replaces it now.
-    let expected = if recovered {
-        EgressReconnectOutcome::Recovered
-    } else {
-        EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected { attempts: 1 })
-    };
-    assert_eq!(outcome, Some(expected));
-    assert_eq!(spy.reads.load(Ordering::SeqCst), 1);
-    assert_eq!(spy.stops.load(Ordering::SeqCst), usize::from(!recovered));
-    assert_eq!(spy.starts.load(Ordering::SeqCst), usize::from(!recovered));
-    assert_eq!(alarm_depth, None);
-    assert!(!episode.is_active());
+    // Then: one fresh observation retains, holds or replaces the socket now.
+    assert_eq!(spy.reads.load(Ordering::SeqCst), reads_before_deadline + 1);
+    let replaced = usize::from(expected == AtDeadline::Replaced);
+    assert_eq!(spy.stops.load(Ordering::SeqCst), replaced);
+    assert_eq!(spy.starts.load(Ordering::SeqCst), replaced);
+    match expected {
+        AtDeadline::Retained => {
+            assert_eq!(outcome, Some(EgressReconnectOutcome::Recovered));
+            assert_eq!(alarm, None);
+            assert!(!episode.is_active());
+        }
+        AtDeadline::Held => {
+            assert_eq!(outcome, None);
+            assert!(alarm.is_some_and(|alarm| alarm.holding));
+            assert!(episode.is_active());
+            assert_eq!(episode.attempt_count(), 1);
+        }
+        AtDeadline::Replaced => {
+            assert_eq!(outcome, Some(REPLACED));
+            assert_eq!(alarm, None);
+            assert!(!episode.is_active());
+        }
+    }
 }
 
 #[test]
 fn connected_and_draining_at_deadline_retains_the_socket() {
     for depth in [0, 100, 263] {
-        check_deadline(
-            Ok(TransportStats {
-                send_buf_pkts: Some(depth),
-                ..Default::default()
-            }),
-            true,
-        );
+        check_deadline(connected(Some(depth), Some(37)), AtDeadline::Retained);
     }
 }
 
 #[test]
-fn connected_but_stalled_or_unknown_at_deadline_replaces_the_socket() {
+fn connected_and_answered_at_deadline_retains_the_socket() {
+    check_deadline(connected(Some(264), Some(38)), AtDeadline::Retained);
+}
+
+#[test]
+fn connected_but_silent_or_unknown_at_deadline_holds_the_socket() {
     for depth in [Some(264), Some(300), Some(-1), None] {
-        check_deadline(
-            Ok(TransportStats {
-                send_buf_pkts: depth,
-                ..Default::default()
-            }),
-            false,
-        );
+        for feedback in [Some(37), Some(0), None] {
+            check_deadline(connected(depth, feedback), AtDeadline::Held);
+        }
     }
 }
 
 #[test]
 fn broken_or_unreadable_at_deadline_replaces_the_socket() {
     for error in [TransportError::NotConnected, TransportError::Stats(-1)] {
-        check_deadline(Err(error), false);
+        check_deadline(Err(error), AtDeadline::Replaced);
     }
 }
 
 #[test]
 fn send_failure_without_detector_evidence_still_replaces_the_socket() {
-    // Given: a hard send failure, even if a later stats read would look empty.
-    let spy = Arc::new(DeadlineTransport {
-        snapshot: Ok(TransportStats {
-            send_buf_pkts: Some(0),
-            ..Default::default()
-        }),
-        reads: AtomicUsize::new(0),
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-    });
+    // Given: a hard send failure, even if a later stats read would look empty
+    // and the peer were still answering.
+    let spy = DeadlineTransport::new(connected(Some(0), Some(1_000)));
     let transport: Arc<dyn Transport> = spy.clone();
-    let cfg = TransportConfig::loopback(9000);
     let mut episode = ReconnectEpisode::default();
     episode.begin();
     assert_eq!(episode.poll(0), ReconnectStep::Wait);
+    assert_eq!(poll(&transport, &mut episode, 500, &mut None), None);
 
     // When: its unchanged retry deadline is due.
-    let outcome = ReconnectArm {
-        transport: &transport,
-        cfg: &cfg,
-        episode: &mut episode,
-    }
-    .poll(1000, &mut None, &ReconnectCancel::default());
+    let outcome = poll(&transport, &mut episode, 1000, &mut None);
 
-    // Then: detector-only cancellation cannot suppress a hard-failure reconnect.
-    assert_eq!(
-        outcome,
-        Some(EgressReconnectOutcome::Finished(
-            ReconnectOutcome::Reconnected { attempts: 1 }
-        ))
-    );
+    // Then: detector-only cancellation or hold cannot suppress a hard-failure
+    // reconnect.
+    assert_eq!(outcome, Some(REPLACED));
     assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 1);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn retirement_cancels_backoff_without_touching_the_original_socket() {
-    let spy = Arc::new(DeadlineTransport {
-        snapshot: Err(TransportError::NotConnected),
-        reads: AtomicUsize::new(0),
-        starts: AtomicUsize::new(0),
-        stops: AtomicUsize::new(0),
-    });
+fn retirement_cancels_backoff_and_hold_without_touching_the_original_socket() {
+    // Given: an episode whose next poll is a waiting one, a due one, or one that
+    // is already being held past the deadline.
+    for (due_ms, holding) in [(500, false), (1000, false), (2000, true)] {
+        let spy = DeadlineTransport::new(connected(Some(0), Some(38)));
+        let transport: Arc<dyn Transport> = spy.clone();
+        let mut episode = ReconnectEpisode::default();
+        episode.begin();
+        assert_eq!(episode.poll(T0), ReconnectStep::Wait);
+        if holding {
+            assert_eq!(episode.poll(T0 + 1000), ReconnectStep::Attempt);
+            episode.hold_due(T0 + 1000);
+        }
+        // When: Stop cancels the reconnect lane first.
+        let cancel = ReconnectCancel::default();
+        cancel.cancel();
+        let outcome = ReconnectArm {
+            transport: &transport,
+            cfg: &TransportConfig::loopback(9000),
+            episode: &mut episode,
+        }
+        .poll(
+            T0 + due_ms,
+            &mut Some(DetectorAlarm { holding, ..ALARM }),
+            &cancel,
+        );
+        // Then: the episode ends there, even with a peer that answers again.
+        assert_eq!(outcome, None);
+        assert!(!episode.is_active());
+        assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// What one detector-armed episode did, polled every 20 ms like the blocked
+/// worker.
+#[derive(Debug, PartialEq, Eq)]
+struct Run {
+    first: Option<(u64, EgressReconnectOutcome)>,
+    stops: usize,
+    starts: usize,
+}
+
+/// Drive one armed episode against the observation `script` gives for each
+/// poll time, up to `until_ms` after the alarm, and return the first outcome
+/// with its time since the alarm. An outcome must have closed the episode and
+/// dropped the alarm; without one, both must still stand.
+fn drive(script: impl Fn(u64) -> Result<TransportStats, TransportError>, until_ms: u64) -> Run {
+    let spy = DeadlineTransport::new(script(0));
     let transport: Arc<dyn Transport> = spy.clone();
-    let cfg = TransportConfig::loopback(9000);
     let mut episode = ReconnectEpisode::default();
     episode.begin();
-    assert_eq!(episode.poll(0), ReconnectStep::Wait);
-
-    let cancel = ReconnectCancel::default();
-    cancel.cancel();
-    let outcome = ReconnectArm {
-        transport: &transport,
-        cfg: &cfg,
-        episode: &mut episode,
+    let mut alarm = Some(ALARM);
+    let first = (0..=until_ms).step_by(20).find_map(|since_ms| {
+        spy.set(script(since_ms));
+        poll(&transport, &mut episode, T0 + since_ms, &mut alarm).map(|outcome| (since_ms, outcome))
+    });
+    assert_eq!(alarm.is_none(), first.is_some(), "alarm after {first:?}");
+    assert_eq!(
+        episode.is_active(),
+        first.is_none(),
+        "episode after {first:?}"
+    );
+    Run {
+        first,
+        stops: spy.stops.load(Ordering::SeqCst),
+        starts: spy.starts.load(Ordering::SeqCst),
     }
-    .poll(1000, &mut Some(264), &cancel);
-    assert_eq!(outcome, None);
+}
+
+fn first_outcome(
+    snapshot: Result<TransportStats, TransportError>,
+    until_ms: u64,
+) -> (Option<(u64, EgressReconnectOutcome)>, usize) {
+    let run = drive(|_| snapshot.clone(), until_ms);
+    (run.first, run.stops)
+}
+
+#[test]
+fn a_peer_that_acknowledges_again_releases_the_egress_before_the_deadline() {
+    // Given: a short stall. Nothing is queued while the egress is blocked, so a
+    // backlog below the alarm depth, or a new ACK or NAK, means the peer is
+    // answering again.
+    for snapshot in [
+        connected(Some(0), Some(37)),
+        connected(Some(263), Some(37)),
+        connected(Some(264), Some(38)),
+        connected(None, Some(38)),
+    ] {
+        let (outcome, stops) = first_outcome(snapshot, 100);
+        // Then: the very next poll releases it, on the same socket.
+        assert_eq!(outcome, Some((0, EgressReconnectOutcome::Recovered)));
+        assert_eq!(stops, 0);
+    }
+}
+
+#[test]
+fn a_silent_or_unknown_connected_socket_is_held_up_to_the_cap() {
+    for snapshot in [
+        connected(Some(264), Some(37)),
+        connected(Some(300), Some(37)),
+        connected(Some(-1), Some(37)),
+        connected(None, None),
+        // A counter below its baseline is a reset, not an answer.
+        connected(Some(264), Some(0)),
+    ] {
+        // Past the 1 s deadline, the socket libsrt still calls connected stays.
+        assert_eq!(
+            first_outcome(snapshot.clone(), DETECTOR_HOLD_CAP_MS - 20),
+            (None, 0)
+        );
+        // At the cap it is replaced, as the first attempt of the episode.
+        assert_eq!(
+            first_outcome(snapshot, DETECTOR_HOLD_CAP_MS),
+            (Some((DETECTOR_HOLD_CAP_MS, REPLACED)), 1)
+        );
+    }
+}
+
+#[test]
+fn a_broken_socket_still_waits_for_the_deadline_and_is_replaced_there() {
+    for error in [TransportError::NotConnected, TransportError::Stats(-1)] {
+        assert_eq!(first_outcome(Err(error.clone()), 980), (None, 0));
+        assert_eq!(first_outcome(Err(error), 1000), (Some((1000, REPLACED)), 1));
+    }
+}
+
+#[test]
+fn a_cut_that_ends_after_the_deadline_keeps_the_socket() {
+    // Given: a 2 s cut. The peer is silent past the 1 s deadline; libsrt keeps
+    // the session, and the receiver repeats its last ACK once the line is back.
+    let run = drive(
+        |now_ms| {
+            if now_ms < 2_000 {
+                connected(Some(264), Some(37))
+            } else {
+                connected(Some(264), Some(38))
+            }
+        },
+        DETECTOR_HOLD_CAP_MS,
+    );
+    // Then: the first answer releases the egress on the same socket.
+    assert_eq!(
+        run,
+        Run {
+            first: Some((2_000, EgressReconnectOutcome::Recovered)),
+            stops: 0,
+            starts: 0,
+        }
+    );
+}
+
+#[test]
+fn a_held_socket_that_breaks_is_replaced_at_the_next_poll() {
+    // Given: a held socket that libsrt or the receiver closes before the cap,
+    // so bstats fails on it.
+    let run = drive(
+        |now_ms| {
+            if now_ms < 2_300 {
+                connected(Some(264), Some(37))
+            } else {
+                Err(TransportError::NotConnected)
+            }
+        },
+        DETECTOR_HOLD_CAP_MS,
+    );
+    // Then: it is replaced at that poll, still as the episode's first attempt.
+    assert_eq!(
+        run,
+        Run {
+            first: Some((2_300, REPLACED)),
+            stops: 1,
+            starts: 1,
+        }
+    );
+}
+
+#[test]
+fn a_backlog_that_falls_while_held_releases_the_socket() {
+    // Given: a held socket past the 1 s deadline whose peer stays silent until
+    // 2.4 s, then acknowledges part of the backlog without a new report.
+    let run = drive(
+        |since_ms| {
+            if since_ms < 2_400 {
+                connected(Some(264), Some(37))
+            } else {
+                connected(Some(120), Some(37))
+            }
+        },
+        DETECTOR_HOLD_CAP_MS,
+    );
+    // Then: the smaller backlog releases it on the same socket.
+    assert_eq!(
+        run,
+        Run {
+            first: Some((2_400, EgressReconnectOutcome::Recovered)),
+            stops: 0,
+            starts: 0,
+        }
+    );
+}
+
+#[test]
+fn a_replacement_that_fails_after_a_hold_resumes_the_backoff() {
+    // Given: a socket held to the cap, and a relay that refuses the new
+    // connection at the cap with a retryable reason.
+    let spy = DeadlineTransport::new(connected(Some(264), Some(37)));
+    spy.refuse_connect.store(true, Ordering::SeqCst);
+    let transport: Arc<dyn Transport> = spy.clone();
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    let mut alarm = Some(ALARM);
+    let mut attempts_at = Vec::new();
+    // When: the worker keeps polling every 20 ms for 6 s past the cap.
+    for since_ms in (0..=DETECTOR_HOLD_CAP_MS + 6_000).step_by(20) {
+        let starts = spy.starts.load(Ordering::SeqCst);
+        assert_eq!(
+            poll(&transport, &mut episode, T0 + since_ms, &mut alarm),
+            None
+        );
+        if spy.starts.load(Ordering::SeqCst) > starts {
+            attempts_at.push(since_ms);
+        }
+    }
+    // Then: the failed attempt drops the alarm, the hold does not come back,
+    // and the episode retries on its own backoff (2 s, then 4 s, from the
+    // poll after each failure).
+    assert_eq!(alarm, None);
+    assert!(episode.is_active());
+    assert_eq!(
+        attempts_at,
+        [DETECTOR_HOLD_CAP_MS, DETECTOR_HOLD_CAP_MS + 20 + 2_000,]
+    );
+    assert_eq!(episode.attempt_count(), 3);
+}
+
+#[test]
+fn the_worker_resumes_soon_after_a_short_stall_on_the_same_socket() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    // Given: the production worker, blocked by the backlog alarm.
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // When: the peer acknowledges the backlog and media is waiting.
+    h.link.set_snd_buf_pkts(0);
+    let released = Instant::now();
+    h.ring.push(&super::ts_chunk(1), 0);
+    let resumed = super::wait_until(Duration::from_secs(3), || h.link.sent_len() > 0);
+    let held = released.elapsed();
+    let joined = h.shutdown(handle);
+    // Then: it sends again well before the 1 s reconnect deadline.
+    assert!(alarmed && resumed && joined);
+    assert!(held < Duration::from_millis(500), "held for {held:?}");
+    assert_eq!(h.link.stops(), 0);
+}
+
+#[test]
+fn the_worker_keeps_the_socket_through_a_cut_longer_than_the_deadline() {
+    use std::time::Duration;
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    // Given: the production worker, blocked by the backlog alarm of a cut: the
+    // peer's ACK/NAK count stands still and the backlog cannot drain.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // When: the cut outlasts the 1 s reconnect deadline.
+    std::thread::sleep(Duration::from_millis(1_500));
+    let replaced_during_cut = h.link.stops() + h.link.starts();
+    let down_during_cut = h.down.load(Ordering::Acquire);
+    // And: the line comes back and the receiver repeats its last ACK.
+    h.link.feedback_moving.store(true, Ordering::Relaxed);
+    h.ring.push(&super::ts_chunk(1), h.engine.now_ms());
+    let resumed = super::wait_until(Duration::from_secs(3), || h.link.sent_len() > 0);
+    let joined = h.shutdown(handle);
+    // Then: the original socket carries the stream again; nothing replaced it.
+    assert!(alarmed && down_during_cut && resumed && joined);
+    assert_eq!(replaced_during_cut, 0);
+    assert_eq!(h.link.stops(), 0);
+    assert_eq!(h.link.starts(), 0);
+}
+
+#[test]
+fn a_later_waiting_poll_releases_the_egress_after_a_stall_and_a_failed_read() {
+    // Given: one detector-armed episode whose first two polls prove nothing.
+    let spy = DeadlineTransport::new(connected(Some(264), Some(37)));
+    let transport: Arc<dyn Transport> = spy.clone();
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    let mut alarm = Some(ALARM);
+    let observations = [
+        connected(Some(264), Some(37)),
+        Err(TransportError::Stats(-1)),
+        connected(Some(263), Some(37)),
+    ];
+    let mut outcomes = Vec::new();
+    // When: the backlog stays put at 0 ms, the read fails at 20 ms and the peer
+    // acknowledges one packet by 40 ms.
+    for (now_ms, observation) in [T0, T0 + 20, T0 + 40].into_iter().zip(observations) {
+        spy.set(observation);
+        outcomes.push(poll(&transport, &mut episode, now_ms, &mut alarm));
+    }
+    // Then: the 40 ms poll releases it, on the same socket, and nothing earlier does.
+    assert_eq!(
+        outcomes,
+        [None, None, Some(EgressReconnectOutcome::Recovered)]
+    );
+    assert_eq!(spy.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(alarm, None);
     assert!(!episode.is_active());
-    assert_eq!(spy.reads.load(Ordering::SeqCst), 0);
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
 }

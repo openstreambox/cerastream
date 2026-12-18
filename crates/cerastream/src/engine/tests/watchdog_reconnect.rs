@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::reconnect_watchdog::RECONNECT_IO_PROGRESS_MS;
-use crate::engine::transport::EgressReconnectOutcome;
+use crate::engine::transport::{DetectorAlarm, EgressReconnectOutcome, DETECTOR_HOLD_CAP_MS};
 use crate::notify::{Notifier, State};
 use crate::watchdog::{WatchdogSchedule, DEFAULT_PING_INTERVAL_MS};
 use cerastream_transport::reconnect::ReconnectOutcome;
@@ -214,6 +214,80 @@ fn stale_backoff_and_link_down_flag_do_not_keep_the_watchdog_eligible() {
     h.ring.push(&ts_chunk(9), stale_at);
     assert!(!h.engine.watchdog_healthy_at(stale_at));
     assert_eq!(h.link.starts(), 0);
+}
+
+#[test]
+fn a_detector_hold_feeds_the_watchdog_up_to_its_cap_and_then_replaces_the_socket() {
+    gst::init().expect("host GStreamer initialization");
+    let h = Harness::new(true, None, None);
+    let ctx = h.engine.egress_ctx();
+    // Given: a producing session whose detector alarmed on a connected socket
+    // that accepts sends while its peer stays silent.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    h.reconnect_request.store(true, Ordering::Release);
+    let mut alarm = Some(DetectorAlarm::new(CUT_MS, 264, Some(0)));
+    // When: the episode is polled from the alarm to just before the hold cap.
+    for now in (CUT_MS..CUT_MS + DETECTOR_HOLD_CAP_MS).step_by(20) {
+        h.ring.push(&ts_chunk(7), now);
+        assert_eq!(
+            ctx.reconnect_step(&h.reconnect_cancel, &mut alarm, || now),
+            None
+        );
+        assert!(h.engine.watchdog_healthy_at(now), "at {}", now - CUT_MS);
+    }
+    // Then: the socket is held, and the watchdog evidence is the fixed cap plus
+    // one stall window, however often the hold was polled.
+    assert!(alarm.is_some_and(|alarm| alarm.holding));
+    assert_eq!(h.link.starts(), 0);
+    let expires = CUT_MS + DETECTOR_HOLD_CAP_MS + DEFAULT_STALL_MS;
+    h.ring.push(&ts_chunk(7), expires);
+    assert!(h.engine.watchdog_healthy_at(expires - 1));
+    assert!(!h.engine.watchdog_healthy_at(expires));
+    // And: the poll at the cap replaces the socket as the first attempt.
+    assert_eq!(
+        ctx.reconnect_step(&h.reconnect_cancel, &mut alarm, || CUT_MS
+            + DETECTOR_HOLD_CAP_MS),
+        Some(EgressReconnectOutcome::Finished(
+            ReconnectOutcome::Reconnected { attempts: 1 }
+        ))
+    );
+    assert_eq!(alarm, None);
+    assert_eq!(h.link.starts(), 1);
+}
+
+#[test]
+fn a_waiting_poll_that_hears_the_peer_closes_the_session_episode() {
+    gst::init().expect("host GStreamer initialization");
+    let h = Harness::new(true, None, None);
+    let ctx = h.engine.egress_ctx();
+    h.link.set_snd_buf_pkts(264);
+    h.reconnect_request.store(true, Ordering::Release);
+    let mut alarm = Some(DetectorAlarm::new(CUT_MS, 264, None));
+    h.ring.push(&ts_chunk(7), CUT_MS);
+    assert_eq!(
+        ctx.reconnect_step(&h.reconnect_cancel, &mut alarm, || CUT_MS),
+        None
+    );
+    // When: the backlog falls on the next poll, long before the 1 s deadline.
+    h.link.set_snd_buf_pkts(100);
+    assert_eq!(
+        ctx.reconnect_step(&h.reconnect_cancel, &mut alarm, || CUT_MS + 20),
+        Some(EgressReconnectOutcome::Recovered)
+    );
+    // Then: the session's own episode is closed, so no later poll replaces the
+    // socket, and keeping it buys only the finite first-send allowance.
+    assert_eq!(alarm, None);
+    assert_eq!(
+        ctx.reconnect_step(&h.reconnect_cancel, &mut alarm, || CUT_MS + 2_000),
+        None
+    );
+    assert_eq!(h.link.starts(), 0);
+    let expires = CUT_MS + 20 + DEFAULT_STALL_MS;
+    h.ring.push(&ts_chunk(7), expires);
+    assert!(h.engine.watchdog_healthy_at(expires - 1));
+    assert!(!h.engine.watchdog_healthy_at(expires));
 }
 
 #[test]

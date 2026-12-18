@@ -99,6 +99,16 @@ impl ReconnectSchedule {
         ReconnectStep::Attempt
     }
 
+    /// Keep an attempt that just came due pending without spending another
+    /// backoff step: the next poll returns [`ReconnectStep::Attempt`] again.
+    /// For a caller that holds a due attempt back while the old connection may
+    /// still recover. Does nothing outside an episode.
+    pub fn hold_due(&mut self, now_ms: u64) {
+        if self.active {
+            self.next_attempt_at_ms = Some(now_ms);
+        }
+    }
+
     /// Record a successful connect: closes the episode and re-arms the controller.
     pub fn succeeded(&mut self, controller: &mut ReconnectController) {
         controller.succeeded();
@@ -158,6 +168,12 @@ impl ReconnectEpisode {
     /// Decide what this tick should do. NEVER sleeps.
     pub fn poll(&mut self, now_ms: u64) -> ReconnectStep {
         self.schedule.poll(&mut self.controller, now_ms)
+    }
+
+    /// Keep the attempt that just came due pending; see
+    /// [`ReconnectSchedule::hold_due`].
+    pub fn hold_due(&mut self, now_ms: u64) {
+        self.schedule.hold_due(now_ms);
     }
 
     /// Record a successful connect and close the episode.

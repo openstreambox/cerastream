@@ -18,7 +18,7 @@ use cerastream_transport::reconnect::{
 };
 use cerastream_transport::{
     make_transport, ReconnectCancel, RelayProtocol as TransportProtocol, Transport,
-    TransportConfig, TransportError,
+    TransportConfig, TransportError, TransportStats,
 };
 
 use super::egress::EgressCtx;
@@ -52,61 +52,187 @@ pub(crate) enum EgressReconnectOutcome {
     Finished(ReconnectOutcome),
 }
 
+/// How long a detector-armed episode may keep the original socket past its
+/// reconnect deadline while libsrt still reports it connected. A live receiver
+/// answers soon after the line comes back; a socket still silent 3000 ms after
+/// the alarm is replaced, before libsrt's own `SRTO_PEERIDLETIMEO` (5000 ms by
+/// default, not set by cerastream) would break it. That bounds a dead link, a
+/// restarted receiver and a peer that keeps the session alive without
+/// acknowledging anything to the same replacement point.
+pub(crate) const DETECTOR_HOLD_CAP_MS: u64 = 3_000;
+
+/// What the §3.5 detector saw on the original socket when it declared the
+/// egress down. Only a detector alarm carries one; a hard send failure does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DetectorAlarm {
+    /// Engine clock at the alarm.
+    pub(crate) at_ms: u64,
+    /// `SRTO_SNDDATA` at the alarm.
+    pub(crate) depth: i32,
+    /// The peer's cumulative ACK+NAK count at the alarm, when known.
+    pub(crate) feedback: Option<u64>,
+    /// Whether a due reconnect is already being held back (logged once).
+    pub(crate) holding: bool,
+}
+
+impl DetectorAlarm {
+    pub(crate) fn new(at_ms: u64, depth: i32, feedback: Option<u64>) -> Self {
+        Self {
+            at_ms,
+            depth,
+            feedback,
+            holding: false,
+        }
+    }
+}
+
+/// What one fresh look at the detector's original socket decided.
+enum Held {
+    /// The peer answered: keep the socket and resume on it.
+    Recovered,
+    /// Still connected and silent, inside the cap: the due attempt stays pending.
+    Waiting,
+    /// No detector evidence, an unreadable socket or a spent cap: replace it.
+    Replace,
+}
+
 impl ReconnectArm<'_> {
     #[cfg(test)]
     pub(crate) fn poll(
         self,
         now_ms: u64,
-        alarm_depth: &mut Option<i32>,
+        alarm: &mut Option<DetectorAlarm>,
         cancel: &ReconnectCancel,
     ) -> Option<EgressReconnectOutcome> {
         if cancel.check().is_err() {
             self.episode.end();
             return None;
         }
-        match self.episode.poll(now_ms) {
-            ReconnectStep::Wait => None,
+        let step = self.episode.poll(now_ms);
+        self.advance(step, now_ms, alarm, cancel)
+    }
+
+    /// Act on a schedule step that was already polled.
+    fn advance(
+        mut self,
+        step: ReconnectStep,
+        now_ms: u64,
+        alarm: &mut Option<DetectorAlarm>,
+        cancel: &ReconnectCancel,
+    ) -> Option<EgressReconnectOutcome> {
+        if cancel.check().is_err() {
+            self.episode.end();
+            return None;
+        }
+        match step {
+            ReconnectStep::Wait => {
+                // An absent or failed read is unknown, never a recovery.
+                alarm.as_ref()?;
+                let stats = self.transport.stats().ok()?;
+                self.recovered(alarm, &stats)
+                    .then_some(EgressReconnectOutcome::Recovered)
+            }
             ReconnectStep::Exhausted { attempts } => {
-                alarm_depth.take();
+                alarm.take();
                 Some(EgressReconnectOutcome::Finished(
                     ReconnectOutcome::Exhausted { attempts },
                 ))
             }
-            ReconnectStep::Attempt => self.recheck_or_attempt(alarm_depth, cancel),
+            ReconnectStep::Attempt => match self.hold(now_ms, alarm) {
+                Held::Recovered => Some(EgressReconnectOutcome::Recovered),
+                Held::Waiting => None,
+                Held::Replace => {
+                    // Replacing the socket ends the original one's chance to recover.
+                    alarm.take();
+                    self.attempt(cancel).map(EgressReconnectOutcome::Finished)
+                }
+            },
         }
     }
 
-    fn recheck_or_attempt(
-        self,
-        alarm_depth: &mut Option<i32>,
-        cancel: &ReconnectCancel,
-    ) -> Option<EgressReconnectOutcome> {
-        if cancel.check().is_err() {
-            self.episode.end();
-            return None;
+    /// Decide a due attempt of a detector-armed episode on one fresh read of
+    /// the original socket.
+    ///
+    /// A cut longer than the 1 s backoff is still running at the deadline, but
+    /// the socket survives it: libsrt keeps the session for `SRTO_PEERIDLETIMEO`.
+    /// Replacing it there costs more than the cut: the receiver may hold the old
+    /// session until its own idle timeout before it accepts the new one (5 s on
+    /// `srt-live-transmit`), and the decoder resynchronises on a new stream.
+    /// SRT bstats fails on a broken or closing socket, so a dead link is still
+    /// replaced at the first poll after libsrt gives up on it.
+    fn hold(&mut self, now_ms: u64, alarm: &mut Option<DetectorAlarm>) -> Held {
+        let Some(at_ms) = alarm.as_ref().map(|alarm| alarm.at_ms) else {
+            return Held::Replace;
+        };
+        let Ok(stats) = self.transport.stats() else {
+            return Held::Replace;
+        };
+        if self.recovered(alarm, &stats) {
+            return Held::Recovered;
         }
-        // Only the detector's original socket gets this one deadline check.
-        // SRT bstats rejects disconnected/broken sockets; an absent depth
-        // is unknown, never an empty buffer. Reduction is not proof of ACKs.
-        if let Some(depth_at_alarm) = alarm_depth.take() {
-            if let Ok(stats) = self.transport.stats() {
-                if stats
-                    .send_buf_pkts
-                    .is_some_and(|depth| depth >= 0 && depth < depth_at_alarm)
-                {
-                    self.episode.succeeded();
-                    cerastream_core::jlog!(
-                        Info,
-                        "egress reconnect cancelled: original socket connected and \
-                         backlog reduced; alarm_depth={depth_at_alarm} \
-                         deadline_depth={:?}",
-                        stats.send_buf_pkts
-                    );
-                    return Some(EgressReconnectOutcome::Recovered);
-                }
-            }
+        if now_ms.saturating_sub(at_ms) >= DETECTOR_HOLD_CAP_MS {
+            cerastream_core::jlog!(
+                Info,
+                "egress reconnect: original socket still silent after \
+                 {DETECTOR_HOLD_CAP_MS} ms; replacing it"
+            );
+            return Held::Replace;
         }
-        self.attempt(cancel).map(EgressReconnectOutcome::Finished)
+        if let Some(alarm) = alarm.as_mut().filter(|alarm| !alarm.holding) {
+            alarm.holding = true;
+            cerastream_core::jlog!(
+                Info,
+                "egress reconnect held: original socket still connected; \
+                 waiting for the peer to answer"
+            );
+        }
+        self.episode.hold_due(now_ms);
+        Held::Waiting
+    }
+
+    /// Whether the detector's original socket hears from its peer again. Closes
+    /// the episode and drops the alarm when it does.
+    ///
+    /// Checked on every poll of a detector-armed episode: a short stall ends
+    /// long before the 1 s backoff, and waiting it out would hold the stream for
+    /// the rest of that second. Two signals count, both read from a connected
+    /// socket (SRT bstats rejects disconnected/broken ones):
+    ///
+    /// * the backlog fell below the alarm depth. The worker queues nothing while
+    ///   it is blocked, so the peer acknowledged some of it;
+    /// * the peer's ACK/NAK count moved past its value at the alarm.
+    ///
+    /// An absent depth or counter is unknown, never progress, and a counter
+    /// below its baseline (a reset) is not progress either.
+    fn recovered(&mut self, alarm: &mut Option<DetectorAlarm>, stats: &TransportStats) -> bool {
+        let Some(at_alarm) = *alarm else {
+            return false;
+        };
+        let drained = stats
+            .send_buf_pkts
+            .is_some_and(|depth| (0..at_alarm.depth).contains(&depth));
+        let answered = matches!(
+            (at_alarm.feedback, stats.peer_feedback_packets),
+            (Some(before), Some(now)) if now > before
+        );
+        if !(drained || answered) {
+            return false;
+        }
+        alarm.take();
+        self.episode.succeeded();
+        cerastream_core::jlog!(
+            Info,
+            "egress reconnect cancelled: original socket connected and {}; \
+             alarm_depth={} current_depth={:?}",
+            if drained {
+                "backlog reduced"
+            } else {
+                "peer answering again"
+            },
+            at_alarm.depth,
+            stats.send_buf_pkts
+        );
+        true
     }
 
     /// Run exactly ONE transport reconnect attempt. Returns `Some` when the
@@ -151,10 +277,10 @@ impl EgressCtx {
     pub(crate) fn reconnect_step(
         &self,
         cancel: &Arc<ReconnectCancel>,
-        alarm_depth: &mut Option<i32>,
+        alarm: &mut Option<DetectorAlarm>,
         now_ms: impl Fn() -> u64,
     ) -> Option<EgressReconnectOutcome> {
-        let (transport, cfg, mut episode, spool) = {
+        let (transport, cfg, mut episode, spool, step, polled_ms) = {
             let mut inner = self.inner.lock();
             let session = inner
                 .session
@@ -184,20 +310,16 @@ impl EgressCtx {
             let now_ms = now_ms();
             let step = session.reconnect.poll(now_ms);
             let until_ms = match step {
-                ReconnectStep::Wait => {
-                    // Repeated polls cannot extend an unchanged backoff.
-                    let due_ms = session.reconnect.next_attempt_at_ms()?;
-                    session.reconnect_watchdog.observe(
-                        session.liveness.count(),
-                        RetryProgress::RetryUntil(due_ms.saturating_add(DEFAULT_STALL_MS)),
-                    );
-                    return None;
-                }
+                // Repeated polls cannot extend an unchanged backoff.
+                ReconnectStep::Wait => session
+                    .reconnect
+                    .next_attempt_at_ms()?
+                    .saturating_add(DEFAULT_STALL_MS),
                 ReconnectStep::Attempt => now_ms.saturating_add(RECONNECT_IO_PROGRESS_MS),
                 ReconnectStep::Exhausted { attempts } => {
                     let outcome = ReconnectOutcome::Exhausted { attempts };
                     session.egress.terminal.store(true, Ordering::Release);
-                    alarm_depth.take();
+                    alarm.take();
                     self.publish_reconnect_terminal();
                     return Some(EgressReconnectOutcome::Finished(outcome));
                 }
@@ -206,11 +328,18 @@ impl EgressCtx {
                 session.liveness.count(),
                 RetryProgress::RetryUntil(until_ms),
             );
+            // Only a detector alarm has an original socket worth reading before
+            // the deadline.
+            if step == ReconnectStep::Wait && alarm.is_none() {
+                return None;
+            }
             (
                 Arc::clone(&session.transport),
                 session.transport_cfg.clone(),
                 session.reconnect,
                 session.spool.clone(),
+                step,
+                now_ms,
             )
         };
 
@@ -219,7 +348,7 @@ impl EgressCtx {
             cfg: &cfg,
             episode: &mut episode,
         }
-        .recheck_or_attempt(alarm_depth, cancel);
+        .advance(step, polled_ms, alarm, cancel);
 
         // A successful reconnect with a disk spool that engaged BEHIND the ring opens
         // a drain session: that tier holds the older content, so the worker replays it
@@ -249,6 +378,17 @@ impl EgressCtx {
             return outcome.filter(|_| sender_ready);
         }
         session.reconnect = episode;
+        if let Some(held) = alarm.as_ref().filter(|alarm| alarm.holding) {
+            // A hold runs no native I/O between polls. Its evidence is the cap,
+            // fixed at the alarm, so polling it cannot keep extending itself.
+            session.reconnect_watchdog.observe(
+                session.liveness.count(),
+                RetryProgress::RetryUntil(
+                    held.at_ms
+                        .saturating_add(DETECTOR_HOLD_CAP_MS + DEFAULT_STALL_MS),
+                ),
+            );
+        }
         if sender_ready {
             session.reconnect_watchdog.observe(
                 session.liveness.count(),
