@@ -330,7 +330,12 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         if blocked {
             if let Some(alarm) = alarm.as_mut() {
-                if !spool_absorbing && last_probe.elapsed() >= probe_every {
+                // No probe when a disk spool is configured: a probed chunk counts
+                // as sent, so if the cut outlasts the catch-up window the spool
+                // takes only the unsent tail and its floor keeps a replacement
+                // from replaying the probes. The hold then waits for the peer or
+                // the cap, as it did before probes existed.
+                if worker.spool.is_none() && last_probe.elapsed() >= probe_every {
                     last_probe = Instant::now();
                     probe_held_socket(&worker, alarm, &mut buf);
                 }
