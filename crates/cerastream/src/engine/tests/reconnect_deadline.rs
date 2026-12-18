@@ -666,3 +666,41 @@ fn a_probe_is_sent_only_while_it_fits_the_send_buffer_bound() {
         assert_eq!(probes > 0, probed, "{probes} probes at depth {depth}");
     }
 }
+
+#[test]
+fn a_held_socket_is_not_probed_when_a_disk_spool_is_configured() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let dir = super::temp_dir("held-spool-unprobed");
+    let spool = Arc::new(super::open_spool(dir.clone(), 1 << 20));
+    let h = super::Harness::new(true, Some(Arc::clone(&spool)), None);
+    // Given: the production worker with a disk spool, held by the alarm of a cut
+    // that took only the uplink: the socket accepts sends, the peer is silent.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // When: twenty chunks arrive during the cut and their backlog ages past the
+    // 2 s catch-up window, so the spool engages before the 3 s hold cap.
+    for seed in 0..20u8 {
+        h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+    }
+    let aged = Instant::now();
+    let engaged = super::wait_until(Duration::from_secs(3), || spool.is_engaged());
+    let to_engage = aged.elapsed();
+    let sent_before_engage = h.link.sent_len();
+    let replaced = h.link.stops() + h.link.starts();
+    let joined = h.shutdown(handle);
+    let mut spooled = 0;
+    while spool.read_chunk().expect("read the test spool").is_some() {
+        spooled += 1;
+    }
+    // Then: nothing went into the cut as a probe, so the spool holds every chunk
+    // and a later replacement or drain can deliver all of them.
+    assert!(alarmed && engaged && joined, "engaged after {to_engage:?}");
+    assert_eq!(replaced, 0, "the cap must not have replaced the socket yet");
+    assert_eq!(sent_before_engage, 0);
+    assert_eq!(spooled, 20);
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+}
