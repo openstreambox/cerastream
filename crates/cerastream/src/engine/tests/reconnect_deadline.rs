@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::egress_signals::{SendBufferDetector, RTT_STALE_SAMPLES};
@@ -79,6 +79,8 @@ fn missing_or_reset_feedback_does_not_count_as_peer_progress() {
 
 struct DeadlineTransport {
     snapshot: Mutex<Result<TransportStats, TransportError>>,
+    /// Whether a connect attempt fails with a retryable rejection.
+    refuse_connect: AtomicBool,
     reads: AtomicUsize,
     starts: AtomicUsize,
     stops: AtomicUsize,
@@ -88,6 +90,7 @@ impl DeadlineTransport {
     fn new(snapshot: Result<TransportStats, TransportError>) -> Arc<Self> {
         Arc::new(Self {
             snapshot: Mutex::new(snapshot),
+            refuse_connect: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
@@ -107,6 +110,10 @@ impl Transport for DeadlineTransport {
 
     fn start(&self, _: &TransportConfig) -> Result<(), TransportError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_connect.load(Ordering::SeqCst) {
+            // -1: no SRT rejection reason, so the episode retries.
+            return Err(TransportError::Connect(-1));
+        }
         Ok(())
     }
 
@@ -128,9 +135,14 @@ fn connected(depth: Option<i32>, feedback: Option<u64>) -> Result<TransportStats
     })
 }
 
-/// The detector's alarm at 0 ms: 264 packets queued, 37 peer reports so far.
+/// Engine clock at the detector's alarm. Not zero, so a check that compared
+/// the clock itself with the hold cap, rather than the time since the alarm,
+/// would fail here.
+const T0: u64 = 30_000;
+
+/// The detector's alarm at `T0`: 264 packets queued, 37 peer reports so far.
 const ALARM: DetectorAlarm = DetectorAlarm {
-    at_ms: 0,
+    at_ms: T0,
     depth: 264,
     feedback: Some(37),
     holding: false,
@@ -176,7 +188,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, expected: At
     }
     assert_eq!(alarm, Some(ALARM));
     // A peer that stays silent keeps the socket in place until the deadline.
-    for now_ms in [0, 999] {
+    for now_ms in [T0, T0 + 999] {
         assert_eq!(poll(&transport, &mut episode, now_ms, &mut alarm), None);
     }
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
@@ -184,7 +196,7 @@ fn check_deadline(snapshot: Result<TransportStats, TransportError>, expected: At
     spy.set(snapshot);
 
     // When: the original 1000 ms deadline arrives, not one poll later.
-    let outcome = poll(&transport, &mut episode, 1000, &mut alarm);
+    let outcome = poll(&transport, &mut episode, T0 + 1000, &mut alarm);
 
     // Then: one fresh observation retains, holds or replaces the socket now.
     assert_eq!(spy.reads.load(Ordering::SeqCst), reads_before_deadline + 1);
@@ -271,17 +283,25 @@ struct Run {
 }
 
 /// Drive one armed episode against the observation `script` gives for each
-/// poll time, up to `until_ms`, and return the first outcome with its time.
+/// poll time, up to `until_ms` after the alarm, and return the first outcome
+/// with its time since the alarm. An outcome must have closed the episode and
+/// dropped the alarm; without one, both must still stand.
 fn drive(script: impl Fn(u64) -> Result<TransportStats, TransportError>, until_ms: u64) -> Run {
     let spy = DeadlineTransport::new(script(0));
     let transport: Arc<dyn Transport> = spy.clone();
     let mut episode = ReconnectEpisode::default();
     episode.begin();
     let mut alarm = Some(ALARM);
-    let first = (0..=until_ms).step_by(20).find_map(|now_ms| {
-        spy.set(script(now_ms));
-        poll(&transport, &mut episode, now_ms, &mut alarm).map(|outcome| (now_ms, outcome))
+    let first = (0..=until_ms).step_by(20).find_map(|since_ms| {
+        spy.set(script(since_ms));
+        poll(&transport, &mut episode, T0 + since_ms, &mut alarm).map(|outcome| (since_ms, outcome))
     });
+    assert_eq!(alarm.is_none(), first.is_some(), "alarm after {first:?}");
+    assert_eq!(
+        episode.is_active(),
+        first.is_none(),
+        "episode after {first:?}"
+    );
     Run {
         first,
         stops: spy.stops.load(Ordering::SeqCst),
@@ -397,6 +417,65 @@ fn a_held_socket_that_breaks_is_replaced_at_the_next_poll() {
 }
 
 #[test]
+fn a_backlog_that_falls_while_held_releases_the_socket() {
+    // Given: a held socket past the 1 s deadline whose peer stays silent until
+    // 2.4 s, then acknowledges part of the backlog without a new report.
+    let run = drive(
+        |since_ms| {
+            if since_ms < 2_400 {
+                connected(Some(264), Some(37))
+            } else {
+                connected(Some(120), Some(37))
+            }
+        },
+        DETECTOR_HOLD_CAP_MS,
+    );
+    // Then: the smaller backlog releases it on the same socket.
+    assert_eq!(
+        run,
+        Run {
+            first: Some((2_400, EgressReconnectOutcome::Recovered)),
+            stops: 0,
+            starts: 0,
+        }
+    );
+}
+
+#[test]
+fn a_replacement_that_fails_after_a_hold_resumes_the_backoff() {
+    // Given: a socket held to the cap, and a relay that refuses the new
+    // connection at the cap with a retryable reason.
+    let spy = DeadlineTransport::new(connected(Some(264), Some(37)));
+    spy.refuse_connect.store(true, Ordering::SeqCst);
+    let transport: Arc<dyn Transport> = spy.clone();
+    let mut episode = ReconnectEpisode::default();
+    episode.begin();
+    let mut alarm = Some(ALARM);
+    let mut attempts_at = Vec::new();
+    // When: the worker keeps polling every 20 ms for 6 s past the cap.
+    for since_ms in (0..=DETECTOR_HOLD_CAP_MS + 6_000).step_by(20) {
+        let starts = spy.starts.load(Ordering::SeqCst);
+        assert_eq!(
+            poll(&transport, &mut episode, T0 + since_ms, &mut alarm),
+            None
+        );
+        if spy.starts.load(Ordering::SeqCst) > starts {
+            attempts_at.push(since_ms);
+        }
+    }
+    // Then: the failed attempt drops the alarm, the hold does not come back,
+    // and the episode retries on its own backoff (2 s, then 4 s, from the
+    // poll after each failure).
+    assert_eq!(alarm, None);
+    assert!(episode.is_active());
+    assert_eq!(
+        attempts_at,
+        [DETECTOR_HOLD_CAP_MS, DETECTOR_HOLD_CAP_MS + 20 + 2_000,]
+    );
+    assert_eq!(episode.attempt_count(), 3);
+}
+
+#[test]
 fn the_worker_resumes_soon_after_a_short_stall_on_the_same_socket() {
     use std::time::{Duration, Instant};
     gstreamer::init().expect("host GStreamer initialization");
@@ -462,7 +541,7 @@ fn a_later_waiting_poll_releases_the_egress_after_a_stall_and_a_failed_read() {
     let mut outcomes = Vec::new();
     // When: the backlog stays put at 0 ms, the read fails at 20 ms and the peer
     // acknowledges one packet by 40 ms.
-    for (now_ms, observation) in [0, 20, 40].into_iter().zip(observations) {
+    for (now_ms, observation) in [T0, T0 + 20, T0 + 40].into_iter().zip(observations) {
         spy.set(observation);
         outcomes.push(poll(&transport, &mut episode, now_ms, &mut alarm));
     }
@@ -500,7 +579,7 @@ fn after_a_probe_only_the_peer_answering_releases_the_hold() {
         episode.begin();
         let mut alarm = Some(probed);
         // When: the backlog shrinks, with or without an answer from the peer.
-        let outcome = poll(&transport, &mut episode, 20, &mut alarm);
+        let outcome = poll(&transport, &mut episode, T0 + 20, &mut alarm);
         // Then: only the answer counts; a smaller backlog alone keeps the hold.
         assert_eq!(outcome, expected);
         assert_eq!(alarm.is_none(), expected.is_some());
