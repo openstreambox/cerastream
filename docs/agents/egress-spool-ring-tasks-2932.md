@@ -27,8 +27,9 @@ coordination**, **Task 32 the buffering `Status` event + disk-usage telemetry**
   `egress_loop` also engages it
   when an unsent backlog ages out while down but not terminal. The early
   detector needs elevated `SRTO_SNDDATA` and stale RTT. A falling queue or
-  advancing peer feedback resets the stale run. At the first retry deadline a
-  smaller valid queue can allow recovery on the original socket without rewind.
+  advancing peer feedback resets the stale run. A smaller valid queue or a peer
+  that answers again allows recovery on the original socket without rewind, up to
+  3000 ms after the alarm. A worker with a spool sends no hold probes.
 - **FIFO replay**: `reconnect_step` opens a drain on recovery or replacement.
   `drain_spool` runs `drain_step` on the worker in 50 ms slices, not fixed
   batches. It transfers the RAM backlog to the disk tail between slices.

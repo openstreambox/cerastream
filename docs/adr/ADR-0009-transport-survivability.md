@@ -509,14 +509,34 @@ production already reads.** It requires no new sockopt, no new thread, and — p
 
 **Recovery-policy amendment (2026-09-13, host-tested).** That threshold is a
 backlog heuristic, not proof of allocated-buffer saturation or a permanently dead
-socket. A detector-armed reconnect now rechecks fresh SRT stats at its existing
-1000 ms deadline: a still-connected socket whose backlog reduced is retained,
-without rewinding already-sent media; otherwise the existing bounded replacement
-path runs. Hard-send-failure episodes are unchanged. The threshold itself is not
+socket. A detector-armed reconnect now rechecks fresh SRT stats on every poll up to
+its existing 1000 ms deadline: a still-connected socket whose backlog reduced is
+retained at once, without rewinding already-sent media; otherwise the existing
+bounded replacement path runs at the deadline. (As first landed the recheck ran only
+at the deadline, which held the stream for a full second after a stall of a few
+hundred milliseconds.) Hard-send-failure episodes are unchanged. The threshold itself is not
 retuned. The [regression record](../notes/egress-reconnect-recovery.md) describes
-the one-shot decision, signal limitations and separate tuning proposal. This fixes
+the decision, signal limitations and separate tuning proposal. This fixes
 engine amplification of an interruption; it does not explain the initial Orange Pi
 interruption, and item 28 remains blocked on measuring that trigger.
+
+**Hold amendment (2026-12-18, host- and board-tested).** A cut longer than the 1000 ms deadline was still
+replaced at the deadline, and the replacement cost more than the cut: a receiver
+that serves one caller accepts the new session only after the old one idles out on
+its side (5 s), so a 2 s cut lost about 6 s of picture. A detector-armed episode now
+holds a socket that libsrt still reports connected past the deadline, and releases
+it when the peer's cumulative ACK+NAK count moves past its value at the alarm (the
+receiver repeats its last unanswered ACK once the line is back) or the backlog
+falls. While it holds, the worker offers the socket one pending ring chunk every
+250 ms: after a cut that took only the uplink the receiver saw no gap and has nothing
+new to report, and the probe that reaches it makes it NAK the loss. After a probe,
+a smaller backlog no longer counts as an answer, because the send lets libsrt drop
+its own expired packets. A probe goes out only while the send buffer stays within
+4096 packets, so it cannot wait inside libsrt, and never with a disk spool
+configured, where a probed chunk would fall outside what the spool keeps. A broken
+socket is replaced at the next poll; a connected
+but silent one at 3000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
+has the timeline and the costs on a dead link.
 
 ---
 

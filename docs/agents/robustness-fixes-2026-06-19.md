@@ -18,13 +18,28 @@ H.265 hour on that same candidate had a separate 17-packet late-drop/decoder gap
 it remains recorded, not relabelled as a pass. The original board build was restored.
 
 The egress detector is a suspicion, not permission to close a socket later without
-checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats at
-the existing first reconnect deadline (1000 ms). Successful stats plus a known,
-non-negative `send_buf_pkts` below the alarm depth cancels the episode. The worker
-resumes only its unsent tail, without stop/start or the replacement-socket rewind.
-It pauses socket feeding during that backoff even when a disk spool is configured;
-an already-engaged spool can still absorb the ring. Hard send failures, unreadable
-stats and stalled/growing backlog keep the existing bounded reconnect path.
+checking it. `engine/transport.rs::ReconnectArm` checks fresh SRT stats on
+every poll of a detector-armed episode, before and after the first reconnect deadline
+(1000 ms). Successful stats plus either signal cancels the episode at once: a known,
+non-negative `send_buf_pkts` below the alarm depth (only until the worker has probed,
+see below), or the peer's cumulative ACK+NAK count above its value at the alarm. The
+worker resumes only its unsent tail, without stop/start or the replacement-socket
+rewind. At the deadline a socket libsrt still reports connected is held, not replaced
+(`ReconnectEpisode::hold_due`, no backoff step spent), up to `DETECTOR_HOLD_CAP_MS`
+(3000 ms) after the alarm. While held, the worker offers the original socket one
+pending ring chunk every `HOLD_PROBE_MS` (250 ms) so a receiver whose uplink came back
+sees the gap and NAKs it; a probe records no liveness and adds its packets to the
+rewind depth. A probe goes out only while the socket's send buffer, read fresh, stays
+within `HOLD_PROBE_MAX_SND_BUF_PKTS` (4096 packets, half of libsrt's default), so it
+cannot wait inside libsrt past the cap, and never when a disk spool is configured: the
+spool takes only the unsent tail, so a probed chunk would be lost if the spool engaged.
+It pauses ordinary socket feeding during that backoff even when a disk spool is
+configured.
+Hard send failures, unreadable or failed stats and a hold that reaches the cap keep
+the existing bounded reconnect path.
+A Stop cancels the reconnect lane before the next socket read, which ends the hold and
+its probes. The watchdog evidence of a hold is the cap fixed at the alarm plus one stall
+window, so polling a hold cannot extend it.
 No start-RPC phase, typed failure, retry budget, IPC schema or wire protocol changes.
 
 The 200-packet threshold is unchanged and is NOT allocated-buffer saturation.

@@ -55,10 +55,14 @@ Four things about it are deliberate:
   before `Ring::open` clears it at the restart. An already-engaged spool keeps
   absorbing past the latch: pre-existing, deliberately unchanged. Locked by
   `a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`.
-- **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
-  rechecks the original socket at the 1000 ms deadline, and the ring window is
-  clamped to 2–8 s, so a recovered socket is back long before the age check
-  engages anything. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
+- **It does not touch the detector's recovery path.** `ReconnectArm`
+  rechecks the original socket on every poll, and a socket released before the
+  1000 ms deadline is back long before the 2–8 s age check engages anything. A
+  hold can last up to 3000 ms after the alarm, longer than a short ring window, so
+  the age check may engage the spool during a hold. A worker with a spool
+  configured sends no probe chunk at all, so the hold ends on the peer's own
+  ACK/NAK, a failed stats read or the cap, and no probed chunk can fall between
+  the ring and the spool. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
   is byte-unaffected.
 - **The anti-zombie property is untouched.** Absorbed bytes still record no
   liveness, so the `WatchdogSec = 90` backstop still fires and the engine still

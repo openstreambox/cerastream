@@ -77,7 +77,9 @@ episode by **at most one attempt per poll**:
 
 1. Exponential backoff, carried as a *deadline* in `ReconnectSchedule` — the tick returns
    immediately until it comes due
-2. Recheck the original socket when the backlog detector triggered the episode.
+2. Recheck the original socket on every poll when the backlog detector triggered the
+   episode, and hold it up to 3000 ms after the alarm while libsrt reports it connected.
+   The watchdog evidence of a hold ends one stall window after that cap.
 3. If needed, call `transport.reconnect(cfg, cancel)` to replace it.
 
 On `ReconnectOutcome::Reconnected`, the same session resumes sending. Only an
