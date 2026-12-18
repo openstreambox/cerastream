@@ -5,8 +5,8 @@
 //!
 //! A port of ceracoder's C bitrate controller: the `adaptive`, `fixed`, and
 //! `aimd` balancers, the runner that selects between them, and the Kbps→bps config
-//! conversion. The math follows the original; the one deliberate deviation is listed in
-//! this crate's `README.md` with the parity contract.
+//! conversion. The math follows the original; the deliberate `adaptive` deviations are
+//! listed in this crate's `README.md` with the parity contract.
 //!
 //! The crate is decoupled from libsrt: [`LinkStats`] is the transport-facing input type,
 //! adapted to the parity [`BalancerInput`] via [`LinkStats::into_balancer_input`].
