@@ -35,6 +35,7 @@ use cerastream_core::sources::DeliverableModes;
 
 use crate::engine::audio::ResolvedAudioDevice;
 use crate::engine::devices::no_deliverable_verdict;
+use crate::engine::egress::EgressHandles;
 
 use super::{
     advertised_features, build_encode_tail_spec, caps_for, capture_intent_from_pipeline,
@@ -2787,7 +2788,17 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     let handle = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            super::bitrate_loop(transport, spy, runner, bounds, None, Instant::now(), stop);
+            let egress = EgressHandles::for_session(2_000, 6_000_000);
+            super::bitrate_loop(
+                transport,
+                spy,
+                runner,
+                bounds,
+                egress,
+                None,
+                Instant::now(),
+                stop,
+            );
         })
     };
 

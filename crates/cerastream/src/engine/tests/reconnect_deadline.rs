@@ -615,6 +615,8 @@ fn a_probe_reveals_an_uplink_that_came_back_without_waiting_for_the_cap() {
     let back = Instant::now();
     let resumed = super::wait_until(Duration::from_secs(2), || !h.down.load(Ordering::Acquire));
     let held = back.elapsed();
+    // An answering peer empties the send buffer, and the backlog follows.
+    h.link.set_snd_buf_pkts(0);
     let pushed = usize::from(seed);
     let drained = super::wait_until(Duration::from_secs(1), || h.link.sent_len() >= pushed);
     let joined = h.shutdown(handle);

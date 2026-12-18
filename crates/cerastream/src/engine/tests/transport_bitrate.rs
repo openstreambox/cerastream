@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::bitrate_bounds::BitrateBounds;
+use crate::engine::egress::EgressHandles;
 use crate::engine::encode::set_encoder_bitrate;
 use cerastream_hal::BitrateUnit;
 use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYLOAD_FULL};
@@ -103,9 +104,69 @@ fn encoder_bitrate_honors_live_bounds_under_transport_pressure() {
     assert_eq!(*applied.last().unwrap(), 2_550);
 }
 
+/// The same link, noting every rate it was told to expect.
+struct PacedTransport {
+    link: SimulatedTransport,
+    rates: Mutex<Vec<u64>>,
+}
+
+impl Transport for PacedTransport {
+    fn start(&self, cfg: &TransportConfig) -> Result<(), TransportError> {
+        self.link.start(cfg)
+    }
+    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        self.link.send(payload)
+    }
+    fn set_target_rate(&self, bits_per_second: u64) {
+        self.rates.lock().push(bits_per_second);
+    }
+    fn stats(&self) -> Result<TransportStats, TransportError> {
+        self.link.stats()
+    }
+    fn stop(&self) {}
+}
+
+#[test]
+fn the_transport_and_the_egress_worker_follow_the_encoder_target() {
+    let transport = Arc::new(PacedTransport {
+        link: SimulatedTransport(Mutex::new(pressure())),
+        rates: Mutex::new(Vec::new()),
+    });
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000)));
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+
+    let applied = run_loop_with(transport.clone(), bounds, egress.clone(), |values| {
+        values.len() == 100
+    });
+
+    let mut steps = applied.clone();
+    steps.dedup();
+    assert!(steps.len() > 1, "the pressure must move the target");
+    let expected: Vec<u64> = steps.iter().map(|kbps| u64::from(*kbps) * 1_100).collect();
+    assert_eq!(
+        *transport.rates.lock(),
+        expected,
+        "once per change, plus 10 %"
+    );
+    assert_eq!(
+        egress.target_bps.load(Ordering::Relaxed),
+        u64::from(*applied.last().unwrap()) * 1_000
+    );
+}
+
 fn run_loop(
     transport: Arc<SimulatedTransport>,
     bounds: Arc<LiveBitrateBounds>,
+    finished: impl FnMut(&[u32]) -> bool,
+) -> Vec<u32> {
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+    run_loop_with(transport, bounds, egress, finished)
+}
+
+fn run_loop_with(
+    transport: Arc<dyn Transport>,
+    bounds: Arc<LiveBitrateBounds>,
+    egress: EgressHandles,
     mut finished: impl FnMut(&[u32]) -> bool,
 ) -> Vec<u32> {
     gst::init().unwrap();
@@ -135,6 +196,7 @@ fn run_loop(
         },
         runner,
         bounds,
+        egress,
         None,
         Instant::now(),
         Arc::clone(&stop),

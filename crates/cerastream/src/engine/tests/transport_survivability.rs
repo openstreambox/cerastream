@@ -37,7 +37,8 @@ use super::catchup::{
 };
 use super::egress::{egress_loop, join_bounded, EgressCtx, EgressWorker, EGRESS_JOIN_DEADLINE_MS};
 use super::egress_signals::{
-    resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RTT_STALE_SAMPLES, SND_BUF_ALARM_PKTS,
+    resume_rewind_chunks, LinkEdgeLog, Release, SendBufferDetector, RELEASE_MAX_MS,
+    RTT_STALE_SAMPLES, SND_BUF_ALARM_PKTS,
 };
 use super::pipeline::attach_appsink;
 use super::{egress_chunk, EgressOutcome, Engine, Session};
@@ -75,6 +76,8 @@ struct LinkTransport {
     /// Whether a sent chunk reaches the peer, which then reports the loss in
     /// front of it: one more ACK/NAK on an active counter.
     sends_answered: AtomicBool,
+    /// Whether a sent chunk stays in the send buffer until a test empties it.
+    sends_buffered: AtomicBool,
     broken: AtomicBool,
     /// How old each chunk in `sent` was said to be.
     ages: Mutex<Vec<Duration>>,
@@ -95,6 +98,7 @@ impl LinkTransport {
             feedback_counter: AtomicU64::new(0),
             feedback_moving: AtomicBool::new(true),
             sends_answered: AtomicBool::new(false),
+            sends_buffered: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             ages: Mutex::new(Vec::new()),
         }
@@ -154,6 +158,10 @@ impl Transport for LinkTransport {
             self.sent.lock().push(payload.to_vec());
             if self.sends_answered.load(Ordering::Acquire) {
                 self.feedback_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.sends_buffered.load(Ordering::Acquire) {
+                let pkts = payload.len().div_ceil(PAYLOAD_FULL) as i32;
+                self.snd_buf_pkts.fetch_add(pkts, Ordering::AcqRel);
             }
             Ok(payload.len())
         } else {
@@ -1695,6 +1703,141 @@ fn a_full_session_teardown_is_bounded_even_with_a_blocked_send() {
         harness.link.stops() > 0,
         "and the transport is still closed afterwards"
     );
+}
+
+/// A worker whose socket the detector holds, with `chunks` waiting in the
+/// ring, and the peer heard again. The socket is `depth` packets deep
+/// and keeps what it's given until a test empties it.
+fn released_worker(
+    harness: &Harness,
+    chunks: usize,
+    depth: i32,
+) -> (thread::JoinHandle<()>, usize) {
+    harness.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    harness.link.feedback_active.store(true, Ordering::Release);
+    harness.link.feedback_moving.store(false, Ordering::Release);
+    let worker = harness.spawn_worker();
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.down.load(Ordering::Acquire)
+    }));
+    let produced_ms = harness.engine.egress_ctx().now_ms();
+    for _ in 0..chunks {
+        harness.ring.push(&ts_chunk(1), produced_ms);
+    }
+    let probes = harness.link.sent_len();
+    harness.link.set_snd_buf_pkts(depth);
+    harness.link.sends_buffered.store(true, Ordering::Release);
+    harness.link.feedback_moving.store(true, Ordering::Release);
+    (worker, probes)
+}
+
+/// What a release hands over at 6 Mbit/s and the 5 ms round trip of the tests.
+const RELEASE_STEP_PKTS: usize = 145;
+
+#[test]
+fn a_backlog_is_released_in_steps_the_line_can_carry() {
+    if !gst_ready("a_backlog_is_released_in_steps_the_line_can_carry") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let (worker, probes) = released_worker(&harness, 600, 0);
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+    thread::sleep(Duration::from_millis(200));
+    let first = harness.link.sent_len() - probes;
+    // One probe may go out between the count and the peer's answer.
+    // Another one says that the socket is back.
+    assert!(
+        (RELEASE_STEP_PKTS..=RELEASE_STEP_PKTS + 2).contains(&first),
+        "a full socket must get no more: {first}"
+    );
+
+    // The socket drains, so the next step follows.
+    harness.link.set_snd_buf_pkts(0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() - probes >= 2 * RELEASE_STEP_PKTS
+    }));
+    harness.shutdown(worker);
+}
+
+#[test]
+fn a_released_worker_reports_the_socket_back_before_it_has_room() {
+    if !gst_ready("a_released_worker_reports_the_socket_back_before_it_has_room") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    // Deep from before the cut: the peer answers, but there's no room yet.
+    let (worker, probes) = released_worker(&harness, 100, SND_BUF_ALARM_PKTS - 1);
+    assert!(wait_until(Duration::from_secs(5), || {
+        !harness.down.load(Ordering::Acquire)
+    }));
+    thread::sleep(Duration::from_millis(100));
+    let sent = harness.link.sent_len() - probes;
+    assert!(
+        (1..=2).contains(&sent),
+        "one chunk and maybe a probe: {sent}"
+    );
+    harness.shutdown(worker);
+}
+
+#[test]
+fn a_release_drops_what_can_no_longer_arrive_in_time() {
+    if !gst_ready("a_release_drops_what_can_no_longer_arrive_in_time") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let (worker, probes) = released_worker(&harness, 600, 0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+
+    // The socket stays full until the rest is older than the 2 s latency.
+    thread::sleep(Duration::from_millis(2_100));
+    let before = harness.link.sent_len();
+    harness.link.set_snd_buf_pkts(0);
+    let produced_ms = harness.engine.egress_ctx().now_ms();
+    harness.ring.push(&ts_chunk(2), produced_ms);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() > before
+    }));
+    harness.shutdown(worker);
+
+    let after = harness.link.sent().split_off(before);
+    assert_eq!(after.len(), 1, "the old backlog must not follow");
+    assert!(is_discontinuous(&after[0]), "the gap is marked");
+}
+
+#[test]
+fn a_release_ends_even_if_the_socket_never_drains() {
+    let release = Release::starting_at(1_000);
+    assert!(!release.is_over(1_000 + RELEASE_MAX_MS - 1, 100));
+    assert!(release.is_over(1_000 + RELEASE_MAX_MS, 100));
+    assert!(
+        release.is_over(1_001, 7),
+        "a short backlog needs no release"
+    );
+}
+
+#[test]
+fn a_release_sizes_its_steps_by_target_round_trip_and_depth() {
+    // 6 Mbit/s for 250 ms + 70 ms is 240 000 bytes.
+    assert_eq!(
+        Release::room_pkts(6_000_000, 70.0, 0, PAYLOAD_FULL),
+        240_000 / PAYLOAD_FULL as i64
+    );
+    assert_eq!(
+        Release::room_pkts(6_000_000, 70.0, 200, PAYLOAD_FULL),
+        240_000 / PAYLOAD_FULL as i64 - 200
+    );
+    // No round trip measured yet.
+    assert_eq!(
+        Release::room_pkts(6_000_000, f64::INFINITY, 0, PAYLOAD_FULL),
+        187_500 / PAYLOAD_FULL as i64
+    );
+    assert_eq!(Release::age_limit_ms(2_000, 300.0), 1_850);
+    assert_eq!(Release::age_limit_ms(100, 900.0), 0);
 }
 
 #[test]

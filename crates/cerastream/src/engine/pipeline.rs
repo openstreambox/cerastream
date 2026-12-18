@@ -31,6 +31,7 @@ use crate::spool::DiskSpool;
 use super::bitrate_bounds::LiveBitrateBounds;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::catchup::CatchUpRing;
+use super::egress::EgressHandles;
 use super::encode::{floor_bitrate_kbps, link, make};
 use super::meter_bridge::StreamingLevelTap;
 use super::SwitchMetrics;
@@ -298,12 +299,22 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
     }
 }
 
+/// The input rate the transport may count on, in percent of the encoder's target.
+/// The other 10 % are audio and the MPEG-TS packaging. libsrt adds its overhead
+/// for retransmissions on top.
+///
+/// Without this floor libsrt paces by the input of the last second. After a cut
+/// or a rate step the encoder is ahead of that for a while, and the difference
+/// waits in the send buffer.
+const PACING_FLOOR_PERCENT: u64 = 110;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
     mut apply_bitrate: impl FnMut(u32) -> Result<(), EngineError>,
     mut runner: BalancerRunner,
     bounds: Arc<LiveBitrateBounds>,
+    egress: EgressHandles,
     bus: Option<EventBus>,
     origin: Instant,
     stop: Arc<AtomicBool>,
@@ -315,6 +326,7 @@ pub(crate) fn bitrate_loop(
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
     let mut live = bounds.get();
+    let mut paced_kbps = 0;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -348,6 +360,12 @@ pub(crate) fn bitrate_loop(
         if let Err(error) = apply_bitrate(target_kbps) {
             eprintln!("bitrate control disabled: {error}");
             break;
+        }
+        if target_kbps != paced_kbps {
+            paced_kbps = target_kbps;
+            let target_bps = u64::from(target_kbps) * 1_000;
+            egress.target_bps.store(target_bps, Ordering::Relaxed);
+            transport.set_target_rate(target_bps * PACING_FLOOR_PERCENT / 100);
         }
 
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {

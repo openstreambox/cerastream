@@ -428,6 +428,7 @@ impl Engine {
             let unit = session.bitrate_unit;
             let property = session.bitrate_property;
             let bounds = Arc::clone(&session.bounds);
+            let egress = session.egress.clone();
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
@@ -437,6 +438,7 @@ impl Engine {
                     move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
                     runner,
                     bounds,
+                    egress,
                     bus,
                     origin,
                     stop,
