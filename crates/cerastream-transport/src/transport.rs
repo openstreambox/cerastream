@@ -4,6 +4,7 @@
 //! concrete transport.
 
 use std::fmt;
+use std::time::Duration;
 
 /// Full SRT payload: 7 MPEG-TS packets (188 × 7). ceracoder's default chunk.
 pub const PAYLOAD_FULL: usize = 1316;
@@ -48,6 +49,33 @@ pub struct TransportStats {
     pub pkt_send_loss: Option<i64>,
     /// Cumulative received SRT ACK + NAK packets; peer activity, not delivery proof.
     pub peer_feedback_packets: Option<u64>,
+    /// What became of the packets handed over so far. `None` when the transport
+    /// doesn't account for individual packets.
+    pub delivery: Option<DeliveryStats>,
+}
+
+/// Packet accounting of one socket. Every counter starts at 0 with the socket.
+///
+/// The counters are read one after the other while packets move. They are read in
+/// an order that makes `acked_pkts` err low, so it never claims a delivery that
+/// hasn't happened. It can go back by a few packets from one reading to the next
+/// for the same reason. Only `connection` tells that the socket was replaced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryStats {
+    /// Which socket this is about. Another value means another socket.
+    pub connection: u64,
+    /// Original packets put on the wire, without retransmissions.
+    pub sent_pkts: u64,
+    /// Retransmitted packets put on the wire.
+    pub retransmitted_pkts: u64,
+    /// Packets the peer acknowledged: accepted ones that neither wait in the send
+    /// buffer nor were dropped there.
+    pub acked_pkts: u64,
+    /// Packets the sender gave up on because they were too late.
+    pub dropped_pkts: u64,
+    /// How long ago the oldest packet without an acknowledgement was produced, in
+    /// ms. 0 when nothing is outstanding.
+    pub oldest_unacked_ms: u64,
 }
 
 /// Connection parameters shared by every SRT-family transport.
@@ -203,6 +231,14 @@ impl TransportConfig {
             self.payload_size
         }
     }
+
+    /// How many packets one chunk of the muxer ([`PAYLOAD_FULL`] bytes) takes. The
+    /// muxer's chunks don't follow the payload size, so a reduced packet is followed
+    /// by one with the rest of the chunk.
+    #[must_use]
+    pub fn packets_per_chunk(&self) -> usize {
+        PAYLOAD_FULL.div_ceil(self.effective_payload_size().max(1))
+    }
 }
 
 impl Default for TransportConfig {
@@ -230,6 +266,19 @@ pub trait Transport: Send + Sync {
     /// (SRT → 1316/1128-byte `srt_send` chunks), so the appsink callback stays
     /// transport-blind. Returns bytes accepted.
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError>;
+    /// [`Self::send`] for a payload produced `age` ago. A transport whose receiver
+    /// plays by the sender's clock keeps the payload in its place in time, so one
+    /// that waited in a buffer plays when it was due and not `age` later.
+    fn send_at(&self, payload: &[u8], age: Duration) -> Result<usize, TransportError> {
+        let _ = age;
+        self.send(payload)
+    }
+    /// The rate the media is meant to be sent at from now on. A transport that
+    /// paces by its measured input uses it as the lower limit, so a faster encoder
+    /// doesn't queue behind last second's pace. Kept across a reconnect.
+    fn set_target_rate(&self, bits_per_second: u64) {
+        let _ = bits_per_second;
+    }
 
     /// Snapshot congestion signals for the controller. Cheap + non-blocking.
     /// Called every 20 ms; `Err` means "skip this tick".

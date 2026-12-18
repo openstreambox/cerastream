@@ -16,6 +16,7 @@
 //! `srt_send`/`srt_bstats` — closing the send-vs-close use-after-free the previous
 //! lock-free `AtomicI32` sharing left open.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{JoinHandle, ThreadId};
@@ -25,7 +26,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::ffi;
 use crate::srt;
-use crate::transport::{Transport, TransportConfig, TransportError, TransportStats};
+use crate::transport::{DeliveryStats, Transport, TransportConfig, TransportError, TransportStats};
 
 /// How long the reaper sleeps between strong-count polls while waiting for the last
 /// send/stats clone of a retired socket to drop. A send is a handful of synchronous
@@ -119,31 +120,53 @@ impl SrtRole {
 enum SrtHandle {
     Live {
         socket: ffi::SRTSOCKET,
-        /// Chunk size for `srt_send` framing (1316 full / 1128 reduced).
+        /// Chunk size of one SRT packet (1316 full / 1128 reduced).
         payload_size: usize,
+        /// When the socket was connected, on the SRT clock in µs: the earliest
+        /// origin time libsrt accepts.
+        connected_us: i64,
+        /// Packets libsrt accepted on this socket.
+        accepted: AtomicU64,
+        /// Origin time of the newest accepted packet, on the SRT clock in µs.
+        newest_origin_us: AtomicI64,
     },
     #[cfg(test)]
     Test(Arc<TestSock>),
 }
 
 impl SrtHandle {
-    /// Ship one encoded payload, segmenting it into `srt_send` chunks — the impl
-    /// owns its framing exactly as ceracoder's appsink callback does. Runs through
-    /// whichever backend this handle owns.
-    fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+    /// Ship one encoded payload produced `age` ago, segmenting it into SRT packets.
+    /// The impl owns its framing exactly as ceracoder's appsink callback does. Runs
+    /// through whichever backend this handle owns.
+    fn send(&self, payload: &[u8], age: Duration) -> Result<usize, TransportError> {
         match self {
             Self::Live {
                 socket,
                 payload_size,
+                connected_us,
+                accepted,
+                newest_origin_us,
             } => {
                 let chunk = (*payload_size).max(1);
                 let mut sent = 0usize;
+                let age_us = i64::try_from(age.as_micros()).unwrap_or(i64::MAX);
+                // Only the egress thread sends, so load and store need no CAS.
+                let origin_us = origin_time_us(
+                    srt::now_us(),
+                    age_us,
+                    *connected_us,
+                    newest_origin_us.load(Ordering::Acquire),
+                );
                 for part in payload.chunks(chunk) {
                     // SAFETY: `socket` is live for this whole call — the caller holds
                     // an `Arc<SrtHandle>` clone and the reaper never closes a socket
                     // whose strong_count > 1.
-                    match unsafe { srt::send(*socket, part) } {
-                        Ok(n) => sent += n as usize,
+                    match unsafe { srt::send(*socket, part, origin_us) } {
+                        Ok(n) => {
+                            newest_origin_us.store(origin_us, Ordering::Release);
+                            accepted.fetch_add(1, Ordering::Release);
+                            sent += n as usize;
+                        }
                         Err(code) => return Err(TransportError::Send(code)),
                     }
                 }
@@ -157,18 +180,30 @@ impl SrtHandle {
         }
     }
 
-    /// Snapshot the live socket's congestion counters (`srt_bstats(clear=1)` +
+    /// Snapshot the live socket's congestion counters (`srt_bistats(clear=1)` +
     /// `SRTO_SNDDATA`). Unlike RIST/RTMP, SRT's stats are POLLED from the socket, so
     /// this call touches the FFI and the caller must keep an owning `Arc` clone
     /// alive across it.
     fn stats(&self) -> Result<TransportStats, TransportError> {
         match self {
-            Self::Live { socket, .. } => {
+            Self::Live {
+                socket,
+                connected_us,
+                accepted,
+                newest_origin_us,
+                ..
+            } => {
+                // `accepted` before the depth, the depth before the drops: a packet
+                // that moves on between two reads is then counted as outstanding or
+                // not at all, never as acknowledged.
+                let accepted = accepted.load(Ordering::Acquire);
                 // SAFETY: `socket` is kept live by the caller's `Arc` clone; these are
                 // cheap non-blocking reads. A racing close cannot happen — the reaper
                 // waits for strong_count == 1 — but libsrt would surface one as Err.
-                let perf = unsafe { srt::bstats(*socket) }.map_err(TransportError::Stats)?;
                 let snd = unsafe { srt::snd_data(*socket) }.ok();
+                let perf = unsafe { srt::bstats(*socket) }.map_err(TransportError::Stats)?;
+                let since_newest_us =
+                    srt::now_us().saturating_sub(newest_origin_us.load(Ordering::Acquire));
                 Ok(TransportStats {
                     rtt_ms: perf.msRTT,
                     send_rate_mbps: perf.mbpsSendRate,
@@ -178,6 +213,9 @@ impl SrtHandle {
                         .ok()
                         .zip(u64::try_from(perf.pktRecvNAKTotal).ok())
                         .map(|(acks, naks)| acks + naks),
+                    delivery: snd.map(|depth| {
+                        delivery_stats(*connected_us, accepted, depth, &perf, since_newest_us)
+                    }),
                 })
             }
             #[cfg(test)]
@@ -187,8 +225,44 @@ impl SrtHandle {
                 send_buf_pkts: Some(0),
                 pkt_send_loss: Some(0),
                 peer_feedback_packets: None,
+                delivery: None,
             }),
         }
+    }
+}
+
+/// The origin time for a payload produced `age_us` ago. Never before the socket was
+/// connected, which libsrt refuses, and never before the packet sent last, so the
+/// receiver's clock doesn't run backwards.
+fn origin_time_us(now_us: i64, age_us: i64, connected_us: i64, newest_us: i64) -> i64 {
+    now_us
+        .saturating_sub(age_us.max(0))
+        .max(connected_us)
+        .max(newest_us)
+}
+
+fn delivery_stats(
+    connected_us: i64,
+    accepted: u64,
+    depth: i32,
+    perf: &ffi::SRT_TRACEBSTATS,
+    since_newest_us: i64,
+) -> DeliveryStats {
+    let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    let dropped = count(i64::from(perf.pktSndDropTotal));
+    let outstanding = count(i64::from(depth));
+    DeliveryStats {
+        connection: count(connected_us),
+        sent_pkts: count(perf.pktSentUniqueTotal),
+        retransmitted_pkts: count(i64::from(perf.pktRetransTotal)),
+        acked_pkts: accepted.saturating_sub(outstanding).saturating_sub(dropped),
+        dropped_pkts: dropped,
+        // `msSndBuf` spans the oldest to the newest packet in the buffer.
+        oldest_unacked_ms: if outstanding == 0 {
+            0
+        } else {
+            count(i64::from(perf.msSndBuf)) + count(since_newest_us / 1_000)
+        },
     }
 }
 
@@ -272,6 +346,9 @@ pub struct SrtTransport {
     role: SrtRole,
     state: RwLock<Option<Arc<SrtHandle>>>,
     reaper: Reaper,
+    /// The last [`Transport::set_target_rate`] in bytes per second, 0 before the
+    /// first. A new socket gets it on connect.
+    target_rate: Mutex<i64>,
 }
 
 impl std::fmt::Debug for SrtTransport {
@@ -290,6 +367,7 @@ impl SrtTransport {
             role,
             state: RwLock::new(None),
             reaper: Reaper::new()?,
+            target_rate: Mutex::new(0),
         })
     }
 
@@ -338,7 +416,37 @@ impl SrtTransport {
         if let Some(old) = old {
             self.reaper.retire(old);
         }
+        // After the new socket is in its slot, so a target set meanwhile reaches it
+        // either here or through the slot.
+        let target_rate = self.target_rate.lock();
+        self.apply_target_rate(*target_rate);
         Ok(())
+    }
+
+    /// Hand the target rate to the live socket, if there are both. The caller holds
+    /// the lock of `target_rate` until this returns: a reconnect and the bitrate
+    /// loop both come here, and the older rate must not be the last to arrive.
+    fn apply_target_rate(&self, bytes_per_second: i64) {
+        let handle = self.state.read().as_ref().map(Arc::clone);
+        let Some(handle) = handle else { return };
+        if bytes_per_second <= 0 {
+            return;
+        }
+        match handle.as_ref() {
+            SrtHandle::Live { socket, .. } => {
+                // SAFETY: the `Arc` clone keeps the socket live for the call.
+                if let Err(code) = unsafe { srt::set_min_input_rate(*socket, bytes_per_second) } {
+                    // Pacing then follows the measured input alone, as without a
+                    // target, so the stream goes on.
+                    eprintln!(
+                        "cerastream-transport: SRTO_MININPUTBW={bytes_per_second} \
+                         failed (code {code})"
+                    );
+                }
+            }
+            #[cfg(test)]
+            SrtHandle::Test(ctx) => ctx.record_rate(bytes_per_second),
+        }
     }
 }
 
@@ -351,14 +459,24 @@ impl Transport for SrtTransport {
         let connect_timeout_ms = self.role.connect_timeout_ms();
         self.start_inner(|| {
             let socket = srt::connect(cfg, connect_timeout_ms)?;
+            // SAFETY: `connect` just returned this live socket and nothing else
+            // holds it yet.
+            let connected_us = unsafe { srt::connection_time_us(socket) };
             Ok(SrtHandle::Live {
                 socket,
                 payload_size,
+                connected_us,
+                accepted: AtomicU64::new(0),
+                newest_origin_us: AtomicI64::new(connected_us),
             })
         })
     }
 
     fn send(&self, payload: &[u8]) -> Result<usize, TransportError> {
+        self.send_at(payload, Duration::ZERO)
+    }
+
+    fn send_at(&self, payload: &[u8], age: Duration) -> Result<usize, TransportError> {
         // Clone the owning handle under the read guard, then RELEASE the guard
         // before any FFI: the clone keeps the socket alive for the whole send, even
         // if stop()/start() retire it concurrently.
@@ -369,7 +487,14 @@ impl Transport for SrtTransport {
                 None => return Err(TransportError::NotConnected),
             }
         };
-        handle.send(payload)
+        handle.send(payload, age)
+    }
+
+    fn set_target_rate(&self, bits_per_second: u64) {
+        let bytes_per_second = i64::try_from(bits_per_second / 8).unwrap_or(i64::MAX);
+        let mut target_rate = self.target_rate.lock();
+        *target_rate = bytes_per_second;
+        self.apply_target_rate(bytes_per_second);
     }
 
     fn stats(&self) -> Result<TransportStats, TransportError> {
@@ -422,6 +547,8 @@ pub(crate) struct TestSock {
     sends_after_destroy: std::sync::atomic::AtomicUsize,
     destroy_thread: Mutex<Option<ThreadId>>,
     on_first_send: Mutex<Option<SendGate>>,
+    on_first_rate: Mutex<Option<SendGate>>,
+    rates: Mutex<Vec<i64>>,
 }
 
 #[cfg(test)]
@@ -432,7 +559,17 @@ impl TestSock {
             sends_after_destroy: std::sync::atomic::AtomicUsize::new(0),
             destroy_thread: Mutex::new(None),
             on_first_send: Mutex::new(None),
+            on_first_rate: Mutex::new(None),
+            rates: Mutex::new(Vec::new()),
         })
+    }
+
+    fn record_rate(&self, bytes_per_second: i64) {
+        let gate = self.on_first_rate.lock().take();
+        if let Some(gate) = gate {
+            gate();
+        }
+        self.rates.lock().push(bytes_per_second);
     }
 
     fn set_send_gate(&self, gate: SendGate) {
@@ -598,10 +735,215 @@ mod connect_timeout_tests {
 }
 
 #[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::srt::read_i64_flag;
+    use crate::srt::test_listener::{Listener, Received};
+    use std::time::Instant;
+
+    const LATENCY_MS: i32 = 200;
+
+    fn connected(listener: &Listener) -> SrtTransport {
+        let transport = SrtTransport::srt_direct().expect("reaper thread must spawn");
+        let cfg = TransportConfig::loopback(listener.port).with_latency_ms(LATENCY_MS);
+        transport
+            .start(&cfg)
+            .expect("connect to in-process listener");
+        transport
+    }
+
+    /// Wait until `listener` has `n` packets or 3 s went by.
+    fn wait_received(listener: &Listener, n: usize) -> Vec<Received> {
+        let started = Instant::now();
+        loop {
+            let got = listener.received();
+            if got.len() >= n || started.elapsed() > Duration::from_secs(3) {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn origin_time_is_the_production_time_within_what_libsrt_accepts() {
+        assert_eq!(origin_time_us(10_000, 4_000, 1_000, 2_000), 6_000);
+        assert_eq!(
+            origin_time_us(10_000, 9_500, 1_000, 0),
+            1_000,
+            "never before the connection"
+        );
+        assert_eq!(
+            origin_time_us(10_000, 4_000, 1_000, 7_000),
+            7_000,
+            "never before the packet sent last"
+        );
+        assert_eq!(origin_time_us(10_000, i64::MAX, 1_000, 0), 1_000);
+        assert_eq!(origin_time_us(10_000, -5, 1_000, 0), 10_000);
+    }
+
+    /// Media that waited 150 ms keeps its place in time at the receiver. Stamped on
+    /// hand-over, both packets would carry the same origin and the receiver would
+    /// play the older one 150 ms late.
+    #[test]
+    fn a_payload_that_waited_keeps_its_place_in_time() {
+        let received = {
+            let listener = Listener::bind();
+            let transport = connected(&listener);
+            // The origin may not lie before the connection.
+            std::thread::sleep(Duration::from_millis(250));
+            transport
+                .send_at(&[0x47; 1316], Duration::from_millis(150))
+                .expect("send");
+            transport.send(&[0x47; 1316]).expect("send");
+            let received = wait_received(&listener, 2);
+            drop(transport);
+            drop(listener);
+            received
+        };
+        assert_eq!(received.len(), 2);
+        assert!(received.iter().all(|packet| packet.bytes == 1316));
+        let apart_ms = (received[1].origin_us - received[0].origin_us) / 1_000;
+        assert!(
+            (150..200).contains(&apart_ms),
+            "origins are {apart_ms} ms apart, the payloads were produced 150 ms apart"
+        );
+    }
+
+    /// Everything that arrived counts as acknowledged, per packet and not per
+    /// payload, and nothing is outstanding any more.
+    #[test]
+    fn delivery_counts_every_packet_of_a_payload() {
+        let (during, after) = {
+            let listener = Listener::bind();
+            let transport = connected(&listener);
+            for _ in 0..10 {
+                transport.send(&[0x47; 1316 * 2 + 188]).expect("send");
+            }
+            let during = transport.stats().expect("stats").delivery;
+            let _ = wait_received(&listener, 30);
+            // The last full ACK follows the last packet by one ACK period.
+            std::thread::sleep(Duration::from_millis(50));
+            let after = transport.stats().expect("stats").delivery;
+            drop(transport);
+            drop(listener);
+            (during, after)
+        };
+        let during = during.expect("SRT accounts for packets");
+        assert!(during.acked_pkts <= 30, "{during:?}");
+        let after = after.expect("SRT accounts for packets");
+        assert_eq!(after.acked_pkts, 30, "{after:?}");
+        assert_eq!(after.sent_pkts, 30, "{after:?}");
+        assert_eq!(after.dropped_pkts, 0, "{after:?}");
+        assert_eq!(after.oldest_unacked_ms, 0, "{after:?}");
+    }
+
+    /// What is still in the send buffer or was dropped there is not delivered, and
+    /// the oldest of it ages from its origin time on.
+    #[test]
+    fn delivery_leaves_out_what_waits_and_what_was_dropped() {
+        // SAFETY: a plain C struct of numbers; all-zero is a valid value.
+        let mut perf: ffi::SRT_TRACEBSTATS = unsafe { std::mem::zeroed() };
+        perf.pktSentUniqueTotal = 90;
+        perf.pktRetransTotal = 7;
+        perf.pktSndDropTotal = 5;
+        perf.msSndBuf = 400;
+        let stats = delivery_stats(1_234, 100, 20, &perf, 30_000);
+        assert_eq!(
+            stats,
+            DeliveryStats {
+                connection: 1_234,
+                sent_pkts: 90,
+                retransmitted_pkts: 7,
+                acked_pkts: 75,
+                dropped_pkts: 5,
+                oldest_unacked_ms: 430,
+            }
+        );
+        // A depth read ahead of the count must not wrap around.
+        assert_eq!(delivery_stats(0, 3, 20, &perf, 0).acked_pkts, 0);
+        assert_eq!(
+            delivery_stats(0, 100, 0, &perf, 30_000).oldest_unacked_ms,
+            0
+        );
+    }
+
+    /// The pacing floor reaches the live socket, and the socket a reconnect brings.
+    #[test]
+    fn the_target_rate_survives_a_reconnect() {
+        let min_rate = |transport: &SrtTransport| {
+            let sock = transport.live_socket().expect("a live socket");
+            read_i64_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW).expect("SRTO_MININPUTBW")
+        };
+        let (set_live, after_reconnect) = {
+            let first = Listener::bind();
+            let second = Listener::bind();
+            let transport = connected(&first);
+            transport.set_target_rate(4_000_000);
+            let set_live = min_rate(&transport);
+            let cfg = TransportConfig::loopback(second.port).with_latency_ms(LATENCY_MS);
+            transport.start(&cfg).expect("reconnect");
+            let after_reconnect = min_rate(&transport);
+            drop(transport);
+            drop(first);
+            drop(second);
+            (set_live, after_reconnect)
+        };
+        assert_eq!(set_live, 500_000, "bytes per second");
+        assert_eq!(after_reconnect, 500_000, "bytes per second");
+    }
+}
+
+#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     use std::sync::Barrier;
     use std::time::Duration;
+
+    /// A reconnect applies the rate it finds while the bitrate loop sets a new one.
+    /// The first one is stopped on its way to the socket until the second is through
+    /// or waits for it.
+    #[test]
+    fn the_newest_target_rate_is_the_last_to_reach_the_socket() {
+        let srt = Arc::new(SrtTransport::srt_direct().expect("reaper thread must spawn"));
+        srt.set_target_rate(8_000);
+        let sock = TestSock::new();
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (passed, has_passed) = std::sync::mpsc::channel();
+        *sock.on_first_rate.lock() = Some(Box::new(move || {
+            entered.send(()).expect("the test waits");
+            let _ = has_passed.recv_timeout(Duration::from_millis(300));
+        }));
+        let older = {
+            let srt = Arc::clone(&srt);
+            let sock = Arc::clone(&sock);
+            std::thread::spawn(move || srt.start_inner(|| Ok(SrtHandle::Test(sock))))
+        };
+        has_entered.recv().expect("the older rate is on its way");
+        srt.set_target_rate(16_000);
+        let _ = passed.send(());
+        older.join().expect("no panic").expect("a new socket");
+        assert_eq!(*sock.rates.lock(), [1_000, 2_000]);
+    }
+
+    #[test]
+    fn two_target_rates_reach_the_socket_in_the_order_they_were_set() {
+        let srt = Arc::new(SrtTransport::srt_direct().expect("reaper thread must spawn"));
+        let sock = TestSock::new();
+        srt.install_test_handle(Arc::clone(&sock));
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        *sock.on_first_rate.lock() = Some(Box::new(move || {
+            entered.send(()).expect("the test waits");
+            std::thread::sleep(Duration::from_millis(200));
+        }));
+        let older = {
+            let srt = Arc::clone(&srt);
+            std::thread::spawn(move || srt.set_target_rate(8_000))
+        };
+        has_entered.recv().expect("the older rate is on its way");
+        srt.set_target_rate(16_000);
+        older.join().expect("no panic");
+        assert_eq!(*sock.rates.lock(), [1_000, 2_000]);
+    }
 
     /// Deterministic proof that `start`'s `srt_connect` runs OUTSIDE the write
     /// guard: with a live handle already installed, a reconnect whose connect blocks

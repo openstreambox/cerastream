@@ -13,6 +13,7 @@ fn pressure() -> TransportStats {
         send_rate_mbps: 2.0,
         pkt_send_loss: Some(0),
         peer_feedback_packets: Some(1_000),
+        delivery: None,
     }
 }
 
@@ -66,6 +67,7 @@ fn encoder_bitrate_recovers_when_transport_pressure_clears() {
                 send_rate_mbps: 6.0,
                 pkt_send_loss: Some(0),
                 peer_feedback_packets: Some(2_000),
+                delivery: None,
             };
         }
         values.len() == 300

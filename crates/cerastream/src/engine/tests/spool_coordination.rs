@@ -172,7 +172,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     let chunks: Vec<Vec<u8>> = (0..50u8).map(ts_chunk).collect();
     for c in &chunks {
         assert!(
-            egress_chunk(c, &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(c, Duration::ZERO, &transport, Some(&spool), &rr).disposed(),
             "the pipeline stays alive (Ok) while every link is down"
         );
     }
@@ -213,7 +213,7 @@ fn uplink_loss_buffers_then_drains_fifo_and_resumes_live() {
     }
 
     assert!(
-        egress_chunk(&chunks[0], &transport, Some(&spool), &rr).disposed(),
+        egress_chunk(&chunks[0], Duration::ZERO, &transport, Some(&spool), &rr).disposed(),
         "post-drain egress is live again"
     );
     assert_eq!(
@@ -239,7 +239,7 @@ fn full_spool_drops_oldest_and_producer_never_blocks() {
     for i in 0..n {
         let chunk = vec![(i & 0xff) as u8; 1024];
         assert!(
-            egress_chunk(&chunk, &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(&chunk, Duration::ZERO, &transport, Some(&spool), &rr).disposed(),
             "the producer returns immediately under overflow (never blocks)"
         );
     }
@@ -317,7 +317,14 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let rr = AtomicBool::new(false);
 
     for _ in 0..5 {
-        assert!(egress_chunk(&vec![1u8; 256], &transport, Some(&spool), &rr).disposed());
+        assert!(egress_chunk(
+            &vec![1u8; 256],
+            Duration::ZERO,
+            &transport,
+            Some(&spool),
+            &rr
+        )
+        .disposed());
     }
     let staged = spool.spooled_bytes();
     assert!(staged > 0);
@@ -328,7 +335,14 @@ fn low_space_drops_incoming_producer_never_blocks_drain_continues() {
     let start = Instant::now();
     for _ in 0..5 {
         assert!(
-            egress_chunk(&vec![9u8; 256], &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(
+                &vec![9u8; 256],
+                Duration::ZERO,
+                &transport,
+                Some(&spool),
+                &rr
+            )
+            .disposed(),
             "the producer never blocks on low-space (drops incoming)"
         );
     }
@@ -365,7 +379,14 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
 
     for i in 0..20u64 {
         assert!(
-            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(
+                &ts_chunk(i as u8),
+                Duration::ZERO,
+                &transport,
+                Some(&spool),
+                &rr
+            )
+            .disposed(),
             "buffering keeps the appsink flowing (Ok)"
         );
         liveness.record((i + 1) * 100);
@@ -385,7 +406,14 @@ fn buffering_keeps_watchdog_alive_only_encode_death_withholds() {
     let retained_before = liveness.count();
     for i in 20..40u64 {
         assert!(
-            egress_chunk(&ts_chunk(i as u8), &transport, Some(&spool), &rr).disposed(),
+            egress_chunk(
+                &ts_chunk(i as u8),
+                Duration::ZERO,
+                &transport,
+                Some(&spool),
+                &rr
+            )
+            .disposed(),
             "buffering keeps the appsink flowing (Ok)"
         );
     }

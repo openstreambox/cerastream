@@ -301,18 +301,41 @@ pub fn connect(cfg: &TransportConfig, timeout_ms: i32) -> Result<ffi::SRTSOCKET,
     }
 }
 
-/// One `srt_send`. Returns bytes accepted, or the libsrt error code.
+/// The SRT clock, in µs: the time base of every packet's origin time.
+pub fn now_us() -> i64 {
+    // SAFETY: reads a clock; it has no preconditions.
+    unsafe { ffi::srt_time_now() }
+}
+
+/// When `sock` was connected, on the clock of [`now_us`]. libsrt refuses a packet
+/// whose origin lies before it.
 ///
 /// # Safety
 /// `sock` must be a live SRT socket.
-pub unsafe fn send(sock: ffi::SRTSOCKET, buf: &[u8]) -> Result<i32, i32> {
-    let n = ffi::srt_send(
+pub unsafe fn connection_time_us(sock: ffi::SRTSOCKET) -> i64 {
+    ffi::srt_connection_time(sock)
+}
+
+/// One `srt_sendmsg2` whose origin time is `origin_us`. The receiver plays the
+/// packet one latency after its origin, whenever it was handed over. Returns bytes
+/// accepted, or the libsrt error code.
+///
+/// # Safety
+/// `sock` must be a live SRT socket.
+pub unsafe fn send(sock: ffi::SRTSOCKET, buf: &[u8], origin_us: i64) -> Result<i32, i32> {
+    // libsrt writes the packet's numbers into the control block, so each call
+    // starts from the defaults.
+    let mut control: ffi::SRT_MSGCTRL = std::mem::zeroed();
+    ffi::srt_msgctrl_init(&mut control);
+    control.srctime = origin_us;
+    let n = ffi::srt_sendmsg2(
         sock,
         buf.as_ptr().cast::<std::os::raw::c_char>(),
         buf.len() as c_int,
+        &mut control,
     );
     if n == SRT_ERROR {
-        // srt_send only returns the SRT_ERROR (-1) sentinel; the actual cause
+        // The call only returns the SRT_ERROR (-1) sentinel; the actual cause
         // lives in srt_getlasterror. Surface the real code so reconnect
         // classification (reason_is_permanent) and operator logs are usable.
         Err(ffi::srt_getlasterror(std::ptr::null_mut()))
@@ -321,19 +344,30 @@ pub unsafe fn send(sock: ffi::SRTSOCKET, buf: &[u8]) -> Result<i32, i32> {
     }
 }
 
-/// `srt_bstats(clear=1)` — the cumulative-since-last-call perf snapshot the 20 ms
-/// loop reads.
+/// `srt_bistats(clear=1, instantaneous=1)`: the snapshot the 20 ms loop reads. The
+/// send-buffer figures are the current ones; `srt_bstats` would return their moving
+/// average, which still shows a backlog after it is gone.
 ///
 /// # Safety
 /// `sock` must be a live SRT socket.
 pub unsafe fn bstats(sock: ffi::SRTSOCKET) -> Result<ffi::SRT_TRACEBSTATS, i32> {
     let mut perf: ffi::SRT_TRACEBSTATS = std::mem::zeroed();
-    let rc = ffi::srt_bstats(sock, &mut perf, 1);
+    let rc = ffi::srt_bistats(sock, &mut perf, 1, 1);
     if rc == 0 {
         Ok(perf)
     } else {
         Err(ffi::srt_getlasterror(std::ptr::null_mut()))
     }
+}
+
+/// Set `SRTO_MININPUTBW`, the least input rate libsrt paces for while it measures
+/// the rate itself (`SRTO_MAXBW` and `SRTO_INPUTBW` both 0, as [`connect`] leaves
+/// them). Works on a connected socket.
+///
+/// # Safety
+/// `sock` must be a live SRT socket.
+pub unsafe fn set_min_input_rate(sock: ffi::SRTSOCKET, bytes_per_second: i64) -> Result<(), i32> {
+    set_flag(sock, ffi::SRT_SOCKOPT_SRTO_MININPUTBW, &bytes_per_second)
 }
 
 /// `srt_getsockflag(SRTO_SNDDATA)` — packets currently in the send buffer, the
@@ -629,6 +663,28 @@ pub(crate) fn read_i32_flag(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Resu
     }
 }
 
+/// Read a 64-bit socket option.
+#[cfg(test)]
+pub(crate) fn read_i64_flag(sock: ffi::SRTSOCKET, opt: ffi::SRT_SOCKOPT) -> Result<i64, i32> {
+    let mut val: i64 = 0;
+    let mut len = std::mem::size_of::<i64>() as c_int;
+    // SAFETY: `sock` is a live SRT socket and `val` is the `int64_t` width the
+    // rate options this helper is used with expect.
+    let rc = unsafe {
+        ffi::srt_getsockflag(
+            sock,
+            opt,
+            std::ptr::addr_of_mut!(val).cast::<c_void>(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(val)
+    } else {
+        Err(rc)
+    }
+}
+
 /// In-process SRT *receiver* for the loopback round-trip test. Sender-only
 /// production code never needs this, so it is test-gated and lives next to the
 /// FFI it wraps (integration tests cannot reach the private `ffi` module).
@@ -639,11 +695,20 @@ pub(crate) mod test_listener {
     use std::sync::Arc;
     use std::thread::JoinHandle;
 
+    /// One packet as the receiving application gets it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Received {
+        /// The origin time the sender gave it, on the SRT clock in µs.
+        pub origin_us: i64,
+        pub bytes: usize,
+    }
+
     /// A blocking SRT listener on `127.0.0.1:port` that accepts one connection and
     /// drains it on a background thread until told to stop. Returns the bound port
     /// and a handle that joins on drop.
     pub struct Listener {
         pub port: u16,
+        received: Arc<Mutex<Vec<Received>>>,
         stop: Arc<AtomicBool>,
         sock: ffi::SRTSOCKET,
         handle: Option<JoinHandle<u64>>,
@@ -682,21 +747,36 @@ pub(crate) mod test_listener {
 
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_thread = Arc::clone(&stop);
-                let handle = std::thread::spawn(move || drain_loop(sock, &stop_thread));
+                let received = Arc::new(Mutex::new(Vec::new()));
+                let record = Arc::clone(&received);
+                let handle = std::thread::spawn(move || drain_loop(sock, &stop_thread, &record));
 
                 Listener {
                     port,
+                    received,
                     stop,
                     sock,
                     handle: Some(handle),
                 }
             }
         }
+
+        /// The packets received so far, in order.
+        pub fn received(&self) -> Vec<Received> {
+            self.received
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     /// Accept one connection and read until the stop flag is set or the peer
     /// closes. Returns total bytes received.
-    fn drain_loop(listen_sock: ffi::SRTSOCKET, stop: &AtomicBool) -> u64 {
+    fn drain_loop(
+        listen_sock: ffi::SRTSOCKET,
+        stop: &AtomicBool,
+        received: &Mutex<Vec<Received>>,
+    ) -> u64 {
         // SAFETY: blocking accept + recv on a valid listen socket.
         unsafe {
             let conn = ffi::srt_accept(listen_sock, std::ptr::null_mut(), std::ptr::null_mut());
@@ -706,14 +786,24 @@ pub(crate) mod test_listener {
             let mut total = 0u64;
             let mut buf = vec![0u8; 1500];
             while !stop.load(Ordering::Relaxed) {
-                let n = ffi::srt_recv(
+                let mut control: ffi::SRT_MSGCTRL = std::mem::zeroed();
+                ffi::srt_msgctrl_init(&mut control);
+                let n = ffi::srt_recvmsg2(
                     conn,
                     buf.as_mut_ptr().cast::<std::os::raw::c_char>(),
                     buf.len() as c_int,
+                    &mut control,
                 );
                 if n <= 0 {
                     break;
                 }
+                received
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Received {
+                        origin_us: control.srctime,
+                        bytes: n as usize,
+                    });
                 total += n as u64;
             }
             ffi::srt_close(conn);

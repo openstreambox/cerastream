@@ -435,6 +435,7 @@ mod imp {
                 send_buf_pkts: None,
                 pkt_send_loss: None,
                 peer_feedback_packets: None,
+                delivery: None,
             })
         }
 

@@ -241,11 +241,15 @@ impl EgressOutcome {
 ///   * a live send that fails — engage that deeper tier if it exists, and signal
 ///     a reconnect either way.
 ///
+/// `age` is how long ago the chunk was produced. The transport stamps the packets
+/// with that time, so media that waited here isn't given a second full latency.
+///
 /// The caller (never the GStreamer streaming thread any more) decides what a
 /// [`EgressOutcome::Failed`] means for retention; the pipeline is unaffected
 /// by any of the three.
 pub(crate) fn egress_chunk(
     chunk: &[u8],
+    age: Duration,
     transport: &dyn Transport,
     spool: Option<&DiskSpool>,
     reconnect_request: &AtomicBool,
@@ -264,7 +268,7 @@ pub(crate) fn egress_chunk(
             }
         }
     }
-    if let Err(e) = transport.send(chunk) {
+    if let Err(e) = transport.send_at(chunk, age) {
         reconnect_request.store(true, Ordering::Release);
         if let Some(s) = spool {
             s.set_engaged(true);

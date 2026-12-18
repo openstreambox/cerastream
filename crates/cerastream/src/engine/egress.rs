@@ -31,7 +31,7 @@ use cerastream_transport::Transport;
 use crate::spool::DiskSpool;
 
 use super::buffering::drain_step;
-use super::catchup::CatchUpRing;
+use super::catchup::{CatchUpRing, Pending};
 use super::egress_signals::{
     resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
 };
@@ -182,6 +182,12 @@ pub(crate) struct EgressWorker {
     pub(crate) max_bitrate_bps: u64,
     pub(crate) payload_size: usize,
     pub(crate) ctx: EgressCtx,
+}
+
+impl EgressWorker {
+    fn age_of(&self, pending: &Pending) -> Duration {
+        Duration::from_millis(self.ctx.now_ms().saturating_sub(pending.produced_ms))
+    }
 }
 
 /// The worker body. Event-driven throughout: there is deliberately NO per-tick
@@ -384,6 +390,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
         let outcome = egress_chunk(
             &buf,
+            worker.age_of(&pending),
             worker.transport.as_ref(),
             worker.spool.as_deref(),
             &worker.reconnect_request,
@@ -460,7 +467,11 @@ fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut
     if pending.discontinuous {
         mark_chunk_discontinuous(buf);
     }
-    if worker.transport.send(buf).is_err() {
+    if worker
+        .transport
+        .send_at(buf, worker.age_of(&pending))
+        .is_err()
+    {
         return;
     }
     worker.handles.ring.commit_sent(pending.seq);

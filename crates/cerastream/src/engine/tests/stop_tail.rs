@@ -81,6 +81,7 @@ impl Transport for DepthTransport {
                 .then(|| self.depth.load(Ordering::Relaxed)),
             pkt_send_loss: None,
             peer_feedback_packets: None,
+            delivery: None,
         })
     }
 
