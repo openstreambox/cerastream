@@ -33,7 +33,7 @@ use cerastream_transport::Transport;
 use crate::spool::DiskSpool;
 
 use super::buffering::drain_step;
-use super::catchup::CatchUpRing;
+use super::catchup::{CatchUpRing, Pending};
 use super::egress_signals::{
     resume_rewind_chunks, LinkEdgeLog, SendBufferDetector, RECONNECT_POLL_MS, STATS_POLL_MS,
 };
@@ -100,18 +100,28 @@ impl EgressCtx {
 
     /// Return accepted media bytes only. A synthetic marker has its own
     /// send so it never contributes to liveness or a retained byte offset.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_media(
         &self,
         transport: &dyn Transport,
         liveness: &FrameLiveness,
         payload: &[u8],
+        age: Duration,
         payload_size: usize,
         closed: &AtomicBool,
         marker: Option<&super::types::Marker>,
     ) -> usize {
-        send_parts(transport, payload, payload_size, closed, marker, || {
-            liveness.record(self.now_ms());
-        })
+        send_parts(
+            transport,
+            payload,
+            age,
+            payload_size,
+            closed,
+            marker,
+            || {
+                liveness.record(self.now_ms());
+            },
+        )
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -149,16 +159,23 @@ impl EgressCtx {
 
 /// Offer `marker`, then `payload` split at the socket's payload size, and return
 /// the accepted media bytes. `accepted` runs once per accepted media part.
+///
+/// `age` is how long ago the payload was produced. The transport stamps the packets
+/// with that time, so media that waited here isn't given a second full latency.
 fn send_parts(
     transport: &dyn Transport,
     payload: &[u8],
+    age: Duration,
     payload_size: usize,
     closed: &AtomicBool,
     marker: Option<&super::types::Marker>,
     accepted: impl Fn(),
 ) -> usize {
+    // A send can block, so each one adds the time since the first.
+    let started = Instant::now();
+    let send = |part: &[u8]| transport.send_at(part, age + started.elapsed());
     if let Some(marker) = marker {
-        if closed.load(Ordering::Acquire) || transport.send(marker) != Ok(marker.len()) {
+        if closed.load(Ordering::Acquire) || send(marker) != Ok(marker.len()) {
             return 0;
         }
     }
@@ -167,7 +184,7 @@ fn send_parts(
         if closed.load(Ordering::Acquire) {
             break;
         }
-        let taken = transport.send(part).unwrap_or(0);
+        let taken = send(part).unwrap_or(0);
         if taken > 0 {
             accepted();
             sent += taken;
@@ -316,10 +333,19 @@ impl EgressWorker {
 
     #[cfg(test)]
     pub(super) fn send_ring_chunk(&self, payload: &[u8]) -> EgressOutcome {
-        self.send_pending(payload, None)
+        self.send_pending(payload, Duration::ZERO, None)
     }
 
-    fn send_pending(&self, payload: &[u8], marker: Option<&super::types::Marker>) -> EgressOutcome {
+    fn age_of(&self, pending: &Pending) -> Duration {
+        Duration::from_millis(self.ctx.now_ms().saturating_sub(pending.produced_ms))
+    }
+
+    fn send_pending(
+        &self,
+        payload: &[u8],
+        age: Duration,
+        marker: Option<&super::types::Marker>,
+    ) -> EgressOutcome {
         egress_chunk_guarded(
             payload,
             marker.is_some(),
@@ -331,6 +357,7 @@ impl EgressWorker {
                     self.transport.as_ref(),
                     &self.liveness,
                     payload,
+                    age,
                     self.payload_size,
                     &self.handles.sends_closed,
                     marker,
@@ -574,7 +601,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         } else {
             None
         };
-        match worker.send_pending(&buf, marker.as_ref()) {
+        match worker.send_pending(&buf, worker.age_of(&pending), marker.as_ref()) {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
                 log.note_up(now_ms);
@@ -650,6 +677,7 @@ fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut
     let accepted = send_parts(
         worker.transport.as_ref(),
         buf,
+        worker.age_of(&pending),
         worker.payload_size,
         &worker.handles.sends_closed,
         marker.as_ref(),

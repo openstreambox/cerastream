@@ -29,6 +29,7 @@ fn pressure() -> TransportStats {
         send_rate_mbps: 2.0,
         pkt_send_loss: Some(0),
         peer_feedback_packets: Some(1_000),
+        delivery: None,
     }
 }
 
@@ -119,6 +120,7 @@ fn encoder_bitrate_recovers_when_transport_pressure_clears() {
                     send_rate_mbps: 6.0,
                     pkt_send_loss: Some(0),
                     peer_feedback_packets: Some(2_000),
+                    delivery: None,
                 };
             }
             values.len() == 300
@@ -338,6 +340,7 @@ fn only_temporary_standby_restarts_the_controller_at_the_ceiling() {
             send_rate_mbps: 6.0,
             pkt_send_loss: Some(0),
             peer_feedback_packets: None,
+            delivery: None,
         }));
         let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 6_000)));
         let applied = run_loop(
@@ -461,6 +464,7 @@ fn link_at(applied_kbps: u32, capacity_kbps: u32) -> TransportStats {
             send_rate_mbps: f64::from(capacity_kbps) / 1000.0,
             pkt_send_loss: Some(0),
             peer_feedback_packets: None,
+            delivery: None,
         }
     } else {
         TransportStats {
@@ -469,6 +473,7 @@ fn link_at(applied_kbps: u32, capacity_kbps: u32) -> TransportStats {
             send_rate_mbps: f64::from(applied_kbps) / 1000.0,
             pkt_send_loss: Some(0),
             peer_feedback_packets: None,
+            delivery: None,
         }
     }
 }

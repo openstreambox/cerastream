@@ -129,6 +129,8 @@ pub(crate) fn drain_step(
                     transport.as_ref(),
                     &liveness,
                     &chunk,
+                    // The disk keeps no production time.
+                    Duration::ZERO,
                     payload_size,
                     &closed,
                     marker.as_ref(),

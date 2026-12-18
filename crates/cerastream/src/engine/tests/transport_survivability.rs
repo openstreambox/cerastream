@@ -88,6 +88,8 @@ struct LinkTransport {
     /// front of it: one more ACK/NAK on an active counter.
     sends_answered: AtomicBool,
     broken: AtomicBool,
+    /// How old each chunk in `sent` was said to be.
+    ages: Mutex<Vec<Duration>>,
 }
 
 impl LinkTransport {
@@ -109,7 +111,11 @@ impl LinkTransport {
             feedback_moving: AtomicBool::new(true),
             sends_answered: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            ages: Mutex::new(Vec::new()),
         }
+    }
+    fn ages(&self) -> Vec<Duration> {
+        self.ages.lock().clone()
     }
     fn set_up(&self, up: bool) {
         self.up.store(up, Ordering::Release);
@@ -180,6 +186,11 @@ impl Transport for LinkTransport {
             Err(TransportError::Send(-1))
         }
     }
+    fn send_at(&self, payload: &[u8], age: Duration) -> Result<usize, TransportError> {
+        let sent = self.send(payload)?;
+        self.ages.lock().push(age);
+        Ok(sent)
+    }
     fn stats(&self) -> Result<TransportStats, TransportError> {
         if self.broken.load(Ordering::Acquire) {
             return Err(TransportError::NotConnected);
@@ -193,6 +204,7 @@ impl Transport for LinkTransport {
                 let step = u64::from(self.feedback_moving.load(Ordering::Relaxed));
                 self.feedback_counter.fetch_add(step, Ordering::Relaxed)
             }),
+            delivery: None,
         })
     }
     fn stop(&self) {
@@ -578,6 +590,60 @@ fn an_aged_backlog_skips_to_live_and_marks_the_next_chunk() {
         pending.discontinuous,
         "resuming at live marks the next chunk discontinuous"
     );
+}
+
+#[test]
+fn only_the_part_of_a_backlog_that_is_too_old_is_abandoned() {
+    let ring = CatchUpRing::new(4_000, 1 << 20);
+    let mut buf = Vec::new();
+    let mut take = |ring: &CatchUpRing| {
+        let pending = ring
+            .next_unsent(&mut buf, Duration::from_millis(50))
+            .expect("a chunk is waiting");
+        ring.commit_sent(pending.seq);
+        pending
+    };
+    for i in 0..20u8 {
+        ring.push(&ts_chunk(i), u64::from(i) * 100);
+    }
+    // Two chunks went out before the outage. They are older than anything unsent.
+    take(&ring);
+    take(&ring);
+    assert_eq!(ring.backlog_age_ms(2_000), 1_800);
+
+    // At 2000 ms, 1000 ms reach back to the chunk of 1000 ms.
+    assert!(ring.drop_late(2_000, 1_000));
+    let stats = ring.stats();
+    assert_eq!(stats.backlog_chunks, 10, "what is young enough stays");
+    assert_eq!(stats.retained_chunks, 10, "older sent chunks go too");
+    assert_eq!(stats.dropped_unsent, 8);
+    assert_eq!(stats.skip_to_live, 1);
+
+    let pending = take(&ring);
+    assert_eq!(pending.produced_ms, 1_000);
+    assert!(pending.discontinuous);
+
+    // The same backlog goes on losing chunks: still one skip.
+    assert!(!ring.drop_late(2_250, 1_000));
+    assert_eq!(ring.stats().dropped_unsent, 10);
+    assert_eq!(ring.stats().skip_to_live, 1);
+    while ring.stats().backlog_chunks > 0 {
+        take(&ring);
+    }
+    assert_eq!(ring.backlog_age_ms(9_000), 0, "nothing is waiting");
+
+    // The next backlog counts again.
+    ring.push(&ts_chunk(30), 3_000);
+    assert!(ring.drop_late(4_001, 1_000));
+    assert_eq!(ring.stats().skip_to_live, 2);
+}
+
+#[test]
+fn no_limit_reaches_past_the_window() {
+    let ring = CatchUpRing::new(4_000, 1 << 20);
+    ring.push(&ts_chunk(1), 0);
+    assert!(!ring.drop_late(4_000, u64::MAX));
+    assert!(ring.drop_late(4_001, u64::MAX));
 }
 
 #[test]
@@ -1731,6 +1797,63 @@ fn direct_teardown_of_the_test_graph_does_not_wait_out_a_blocked_send() {
     assert!(
         harness.link.stops() > 0,
         "and the transport is still closed afterwards"
+    );
+}
+
+#[test]
+fn a_chunk_that_waited_is_sent_with_its_age() {
+    if !gst_ready("a_chunk_that_waited_is_sent_with_its_age") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    harness.ring.push(&ts_chunk(1), 0);
+    thread::sleep(Duration::from_millis(300));
+    let now_ms = harness.engine.egress_ctx().now_ms();
+    harness.ring.push(&ts_chunk(2), now_ms);
+    let worker = harness.spawn_worker();
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() == 2
+    }));
+    harness.shutdown(worker);
+
+    let ages = harness.link.ages();
+    assert!(
+        ages[0] >= Duration::from_millis(300),
+        "the first chunk waited: {ages:?}"
+    );
+    assert!(
+        ages[1] < Duration::from_millis(250),
+        "the second one didn't: {ages:?}"
+    );
+}
+
+#[test]
+fn a_probe_of_a_held_socket_carries_its_age() {
+    if !gst_ready("a_probe_of_a_held_socket_carries_its_age") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    // Deep and silent: the detector holds the socket, so only probes go out.
+    harness.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    harness.link.feedback_active.store(true, Ordering::Release);
+    harness.link.feedback_moving.store(false, Ordering::Release);
+    let worker = harness.spawn_worker();
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.down.load(Ordering::Acquire)
+    }));
+    let produced_ms = harness.engine.egress_ctx().now_ms();
+    harness.ring.push(&ts_chunk(1), produced_ms);
+    harness.ring.push(&ts_chunk(2), produced_ms);
+    assert!(wait_until(Duration::from_secs(2), || {
+        harness.link.sent_len() == 2
+    }));
+    assert!(harness.down.load(Ordering::Acquire), "still held");
+    harness.shutdown(worker);
+
+    let ages = harness.link.ages();
+    assert!(
+        ages[1] >= Duration::from_millis(200),
+        "the second probe waited for its turn: {ages:?}"
     );
 }
 

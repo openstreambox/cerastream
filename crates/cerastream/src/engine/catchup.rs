@@ -76,6 +76,8 @@ struct Retained {
 pub(crate) struct Pending {
     /// The chunk's sequence, quoted back to [`CatchUpRing::commit_sent`].
     pub(crate) seq: u64,
+    /// When the chunk was produced, on the clock of [`CatchUpRing::push`].
+    pub(crate) produced_ms: u64,
     /// Whether this chunk is the first after a discard/rewind and must carry the
     /// MPEG-TS `discontinuity_indicator`.
     pub(crate) discontinuous: bool,
@@ -92,7 +94,8 @@ pub(crate) struct RingStats {
     /// media gap, and each contiguous run of them is marked exactly once.
     pub(crate) dropped_unsent: u64,
     pub(crate) high_water_bytes: u64,
-    /// How many times the backlog aged past the window and was abandoned (§6.5).
+    /// How many backlogs had chunks abandoned because they were too old (§6.5).
+    /// One backlog counts once, however many chunks it lost until it was drained.
     pub(crate) skip_to_live: u64,
 }
 
@@ -124,9 +127,24 @@ struct RingInner {
     dropped_unsent: u64,
     high_water: u64,
     skip_to_live: u64,
+    /// Whether the current backlog is already counted in `skip_to_live`.
+    backlog_skipped: bool,
 }
 
 impl RingInner {
+    /// How old the first unsent chunk is, or `None` without a backlog.
+    fn oldest_unsent_ms(&self, now_ms: u64) -> Option<u64> {
+        let index = usize::try_from(self.sent_seq - self.head_seq).ok()?;
+        let chunk = self.chunks.get(index)?;
+        Some(now_ms.saturating_sub(chunk.produced_ms))
+    }
+
+    fn note_backlog_drained(&mut self) {
+        if self.sent_seq == self.next_seq {
+            self.backlog_skipped = false;
+        }
+    }
+
     fn take_buf(&mut self, len: usize) -> Vec<u8> {
         match self.free.pop() {
             Some(mut buf) => {
@@ -211,6 +229,7 @@ impl CatchUpRing {
                 dropped_unsent: 0,
                 high_water: 0,
                 skip_to_live: 0,
+                backlog_skipped: false,
             }),
             ready: Condvar::new(),
         }
@@ -335,6 +354,7 @@ impl CatchUpRing {
                 out.extend_from_slice(&chunk.bytes);
                 return Some(Pending {
                     seq: chunk.seq,
+                    produced_ms: chunk.produced_ms,
                     discontinuous: inner.discontinuity_pending || chunk.prefix_removed,
                 });
             }
@@ -351,6 +371,7 @@ impl CatchUpRing {
         if inner.sent_seq == seq {
             inner.sent_seq += 1;
             inner.discontinuity_pending = false;
+            inner.note_backlog_drained();
         }
     }
 
@@ -375,6 +396,7 @@ impl CatchUpRing {
         if inner.sent_seq == seq {
             inner.sent_seq += 1;
             inner.discontinuity_pending = false;
+            inner.note_backlog_drained();
         }
         inner.resume_floor_seq = inner.sent_seq;
     }
@@ -397,44 +419,49 @@ impl CatchUpRing {
         }
     }
 
+    /// How long the first unsent chunk has been waiting, in ms. 0 without a backlog.
+    pub(crate) fn backlog_age_ms(&self, now_ms: u64) -> u64 {
+        self.inner.lock().oldest_unsent_ms(now_ms).unwrap_or(0)
+    }
+
     /// [`Self::skip_to_live`]'s test WITHOUT its discard, so the worker can hand
     /// an aged backlog to a deeper tier instead of losing it. Asking
     /// `skip_to_live` is not an option: asking it is what destroys the backlog.
     pub(crate) fn backlog_aged(&self, now_ms: u64) -> bool {
-        let inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
-        }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        now_ms.saturating_sub(inner.chunks[index].produced_ms) > self.window_ms
+        self.backlog_age_ms(now_ms) > self.window_ms
     }
 
-    /// Worker side, evaluated every iteration (§6.5): if the oldest UNSENT chunk
-    /// is older than the window, abandon the whole backlog, mark the next live
-    /// chunk discontinuous, and resume live. ONE atomic operation on the deque —
-    /// there is no intermediate state in which it is half-cleared or the flag is
-    /// set without the clear having happened.
+    /// [`Self::drop_late`] with the whole window as the limit.
     pub(crate) fn skip_to_live(&self, now_ms: u64) -> bool {
+        self.drop_late(now_ms, self.window_ms)
+    }
+
+    /// Worker side, evaluated every iteration (§6.5): abandon the unsent chunks
+    /// older than `limit_ms`, up to the window, and mark the next one
+    /// discontinuous. What is younger can still arrive in time, so it stays. Already
+    /// sent chunks before them are older still and go with them. ONE atomic
+    /// operation on the deque.
+    ///
+    /// `true` when this is the first loss of the current backlog.
+    pub(crate) fn drop_late(&self, now_ms: u64, limit_ms: u64) -> bool {
+        let limit_ms = limit_ms.min(self.window_ms);
         let mut inner = self.inner.lock();
-        if inner.sent_seq >= inner.next_seq {
-            return false;
+        let mut dropped = false;
+        while inner
+            .oldest_unsent_ms(now_ms)
+            .is_some_and(|age| age > limit_ms)
+        {
+            let late = inner.sent_seq;
+            while inner.sent_seq == late && inner.evict_front() {}
+            dropped = true;
         }
-        let index = (inner.sent_seq - inner.head_seq) as usize;
-        if now_ms.saturating_sub(inner.chunks[index].produced_ms) <= self.window_ms {
-            return false;
+        let first = dropped && !inner.backlog_skipped;
+        if first {
+            inner.skip_to_live += 1;
+            inner.backlog_skipped = true;
         }
-        let abandoned = inner.next_seq - inner.sent_seq;
-        while let Some(chunk) = inner.chunks.pop_front() {
-            inner.bytes = inner.bytes.saturating_sub(chunk.bytes.len() as u64);
-            inner.recycle(chunk.bytes);
-        }
-        inner.head_seq = inner.next_seq;
-        inner.sent_seq = inner.next_seq;
-        inner.resume_floor_seq = inner.next_seq;
-        inner.dropped_unsent += abandoned;
-        inner.skip_to_live += 1;
-        inner.discontinuity_pending = true;
-        true
+        inner.note_backlog_drained();
+        first
     }
 
     /// Wake every waiter and refuse further pushes — shutdown's first move, so

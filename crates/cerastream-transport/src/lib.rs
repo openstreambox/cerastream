@@ -36,8 +36,8 @@ pub use rist::{make_rtmp, make_transport, Rist};
 pub use rtmp::{Rtmp, RtmpConfig};
 pub use srt_transport::{SrtRole, SrtTransport};
 pub use transport::{
-    ReconnectCancel, RelayProtocol, Transport, TransportConfig, TransportError, TransportStats,
-    DEFAULT_LATENCY_MS, PAYLOAD_FULL, PAYLOAD_REDUCED,
+    DeliveryStats, ReconnectCancel, RelayProtocol, Transport, TransportConfig, TransportError,
+    TransportStats, DEFAULT_LATENCY_MS, PAYLOAD_FULL, PAYLOAD_REDUCED,
 };
 
 /// Crate version (CalVer). Kept so the `cerastream` bin can report a coherent
