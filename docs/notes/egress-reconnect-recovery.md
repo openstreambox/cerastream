@@ -31,7 +31,7 @@ and reads fresh stats on every worker poll of a detector-armed episode, before a
 |---|---|---|
 | SRT stats succeed, depth is known, `0 <= depth < alarm depth` and no probe was sent | Cancel the episode and retain the socket | Same |
 | SRT stats succeed and the peer's ACK+NAK count moved past its value at the alarm | Cancel the episode and retain the socket | Same |
-| Connected, but neither signal moved (or one is absent or reset) | Keep waiting | Hold the socket and probe it every 250 ms, up to 5000 ms after the alarm; then stop/start |
+| Connected, but neither signal moved (or one is absent or reset) | Keep waiting | Hold the socket and probe it every 250 ms, up to 3000 ms after the alarm; then stop/start |
 | Stats fail (broken, closing or unreadable socket) | Keep waiting | Stop/start at that poll |
 | Episode came from a hard send failure, not a detector alarm | Keep waiting | Unchanged reconnect policy |
 
@@ -93,27 +93,36 @@ later replacement still replays it. Once a probe went out, a smaller backlog no
 longer counts as an answer: a send lets libsrt drop its own packets older than the
 drop threshold from the same buffer, which lowers the depth with no peer involved.
 
-A dead link still ends the hold. libsrt breaks a socket that hears nothing from its
-peer for `SRTO_PEERIDLETIMEO` (5000 ms by default; cerastream does not set it), bstats
-then fails, and the next poll replaces it as the episode's first attempt. A peer that
-keeps the session alive with keepalives but never acknowledges anything is replaced
-5000 ms after the alarm (`DETECTOR_HOLD_CAP_MS`). Costs: on a link that really died,
-the first connect starts up to about four seconds later than before (at the peer
-idle timeout rather than one second after the alarm); behind an SRTLA feed the local
-`srtla_send` owns path changes, so an early replacement rarely helps there, while
-direct SRT after a local address change waits for the same timeout. A transient ACK
-on a failing link releases the egress into another detection cycle rather than a
-replacement. Hard send failures and the backoff, attempt limits and terminal/watchdog
-escalation after the first attempt are unchanged.
+A dead link still ends the hold. A socket still silent 3000 ms after the alarm
+(`DETECTOR_HOLD_CAP_MS`) is replaced as the episode's first attempt, before libsrt
+would break it itself at `SRTO_PEERIDLETIMEO` (5000 ms by default; cerastream does
+not set it); a socket whose stats read fails, because libsrt or the receiver closed
+it, is replaced at the next poll. The same cap ends a hold whose receiver restarted
+during the cut: the restarted receiver has no session for the old socket and never
+answers its probes. Costs: on a link that really died, or behind a restarted
+receiver, the first connect starts up to two seconds later than before (3000 ms
+after the alarm rather than 1000 ms); behind an SRTLA feed the local `srtla_send`
+owns path changes, so an early replacement rarely helps there, while direct SRT
+after a local address change waits for the same cap. A transient ACK on a failing
+link releases the egress into another detection cycle rather than a replacement.
+Hard send failures and the backoff, attempt limits and terminal/watchdog escalation
+after the first attempt are unchanged.
 
 The alarm is consumed by that cancellation or when the replacement runs, even if the
 subsequent start fails. It cannot leak into a replacement socket's retry window.
 There is no extra timer or busy-wait: the hold and its probes run on the worker's
 existing 20 ms polls and are bounded by the cap. The cap bounds one episode: a hold
 released by a probe's answer re-arms the detector, and a fresh alarm starts a new
-episode with its own cap. On a link that really died the chain still ends at
-libsrt's peer idle timeout, which counts from the last packet heard, not from an
-alarm.
+episode with its own cap. On a link that really died no probe is answered, so the
+first episode is replaced at its cap.
+
+The first version of the hold capped it at 5000 ms. On the bench line (ROCK 5B+,
+SRTLA through an 8 Mbit/s, 20 ms line model into `srtla_rec` and
+`srt-live-transmit`), a receiver restarted 0.5 s into a 2 s cut then lost 7.8 s of
+picture, against 3.9 to 4.0 s when the socket was replaced at the first deadline.
+With the 3000 ms cap the same case lost 4.9 to 5.0 s (two runs), while a 2 s full
+cut (2.1 s, against 5.4 s) and 1 s and 2 s uplink-only cuts (1.2 s and 2.2 s,
+against 3.1 s and 5.4 s) kept the hold's gain.
 
 `Recovered` is an engine-local outcome, distinct from replacement success. It
 re-arms the detector and unblocks sending but does **not** rewind retained-sent
@@ -191,9 +200,9 @@ asserts the release at 40 ms, so a regression that probes less often than every 
 fails it.
 
 The hold changed what the deadline tests expect of a connected socket that stays
-silent: it is held at 1000 ms and replaced at the 5000 ms cap. New tests cover a 2 s
+silent: it is held at 1000 ms and replaced at the 3000 ms cap. New tests cover a 2 s
 cut released by the first repeated ACK at 2000 ms with no stop or start, a held
-socket that breaks at 4300 ms and is replaced at that poll as the first attempt, a
+socket that breaks at 2300 ms and is replaced at that poll as the first attempt, a
 counter that resets or is absent (not an answer), an ACK-only release before the
 deadline, the schedule's hold spending no attempt, and the production worker keeping
 its socket through 1.5 s of silence after the alarm. Two worker tests whose fake

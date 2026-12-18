@@ -3594,7 +3594,7 @@ see below), or the peer's cumulative ACK+NAK count above its value at the alarm.
 worker resumes only its unsent tail, without stop/start or the replacement-socket
 rewind. At the deadline a socket libsrt still reports connected is held, not replaced
 (`ReconnectEpisode::hold_due`, no backoff step spent), up to `DETECTOR_HOLD_CAP_MS`
-(5000 ms) after the alarm. While held, the worker offers the original socket one
+(3000 ms) after the alarm. While held, the worker offers the original socket one
 pending ring chunk every `HOLD_PROBE_MS` (250 ms) so a receiver whose uplink came back
 sees the gap and NAKs it; a probe records no liveness and adds its packets to the
 rewind depth. It pauses ordinary socket feeding during that backoff even when a disk
@@ -3775,7 +3775,7 @@ Four things about it are deliberate:
 - **It does not touch the detector's recovery path.** `ReconnectArm::poll`
   rechecks the original socket on every poll, and a socket released before the
   1000 ms deadline is back long before the 2–8 s age check engages anything. A
-  hold can last up to 5000 ms after the alarm, longer than a short ring window, so
+  hold can last up to 3000 ms after the alarm, longer than a short ring window, so
   the age check may engage the spool during a hold; the worker then sends no probe
   chunk, and the hold ends on the peer's own ACK/NAK, a failed stats read or the
   cap. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`

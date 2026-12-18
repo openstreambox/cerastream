@@ -532,7 +532,7 @@ falls. While it holds, the worker offers the socket one pending ring chunk every
 new to report, and the probe that reaches it makes it NAK the loss. After a probe,
 a smaller backlog no longer counts as an answer, because the send lets libsrt drop
 its own expired packets. A broken socket is replaced at the next poll; a connected
-but silent one at 5000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
+but silent one at 3000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
 has the timeline and the costs on a dead link.
 
 ---
