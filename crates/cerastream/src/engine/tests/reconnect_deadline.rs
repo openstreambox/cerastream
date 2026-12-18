@@ -148,6 +148,7 @@ const ALARM: DetectorAlarm = DetectorAlarm {
     depth: 264,
     feedback: Some(37),
     holding: false,
+    probed: false,
 };
 
 fn poll(
@@ -592,4 +593,224 @@ fn a_later_waiting_poll_releases_the_egress_after_a_stall_and_a_failed_read() {
     assert!(!episode.is_active());
     assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
     assert_eq!(spy.starts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn after_a_probe_only_the_peer_answering_releases_the_hold() {
+    // Given: a held episode whose socket the worker has probed, so libsrt may
+    // have dropped expired packets from the backlog on its own.
+    let probed = DetectorAlarm {
+        probed: true,
+        ..ALARM
+    };
+    for (observation, expected) in [
+        (connected(Some(100), Some(37)), None),
+        (connected(Some(0), Some(37)), None),
+        (
+            connected(Some(100), Some(38)),
+            Some(EgressReconnectOutcome::Recovered),
+        ),
+    ] {
+        let spy = DeadlineTransport::new(observation);
+        let transport: Arc<dyn Transport> = spy.clone();
+        let mut episode = ReconnectEpisode::default();
+        episode.begin();
+        let mut alarm = Some(probed);
+        // When: the backlog shrinks, with or without an answer from the peer.
+        let outcome = poll(&transport, &mut episode, T0 + 20, &mut alarm);
+        // Then: only the answer counts; a smaller backlog alone keeps the hold.
+        assert_eq!(outcome, expected);
+        assert_eq!(alarm.is_none(), expected.is_some());
+        assert_eq!(spy.stops.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_probe_reveals_an_uplink_that_came_back_without_waiting_for_the_cap() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    // Given: the production worker, blocked by the backlog alarm of a cut that
+    // took only the uplink: the receiver hears nothing, so it reports nothing.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // And: media keeps arriving through a cut that outlasts the 1 s deadline.
+    let cut = Instant::now();
+    let mut seed = 0u8;
+    while cut.elapsed() < Duration::from_millis(1_500) {
+        h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+        seed = seed.wrapping_add(1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let probes = h.link.sent_len();
+    let down_during_cut = h.down.load(Ordering::Acquire);
+    let replaced_during_cut = h.link.stops() + h.link.starts();
+    // When: the uplink comes back, so the next probe reaches the receiver.
+    h.link.sends_answered.store(true, Ordering::Release);
+    let back = Instant::now();
+    let resumed = super::wait_until(Duration::from_secs(2), || !h.down.load(Ordering::Acquire));
+    let held = back.elapsed();
+    let pushed = usize::from(seed);
+    let drained = super::wait_until(Duration::from_secs(1), || h.link.sent_len() >= pushed);
+    let joined = h.shutdown(handle);
+    // Then: the cut was probed a few times, never resumed or replaced, and the
+    // first answered probe resumed the original socket long before the 3 s cap.
+    assert!(alarmed && down_during_cut && resumed && drained && joined);
+    assert!((3..=8).contains(&probes), "{probes} probes in a 1.5 s cut");
+    assert_eq!(replaced_during_cut, 0);
+    assert!(held < Duration::from_millis(600), "held for {held:?}");
+    assert_eq!(h.link.stops(), 0);
+    assert_eq!(h.link.starts(), 0);
+}
+
+#[test]
+fn a_probe_is_sent_only_while_it_fits_the_send_buffer_bound() {
+    use crate::engine::egress::HOLD_PROBE_MAX_SND_BUF_PKTS;
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    // One TS chunk is one SRT packet at the full payload size.
+    for (depth, probed) in [
+        (HOLD_PROBE_MAX_SND_BUF_PKTS - 1, true),
+        (HOLD_PROBE_MAX_SND_BUF_PKTS, false),
+    ] {
+        let h = super::Harness::new(true, None, None);
+        // Given: the production worker, held by the alarm of a silent cut whose
+        // backlog stands at `depth` packets. On a real socket a send that does
+        // not fit the buffer waits inside libsrt, before the hold cap.
+        h.link.feedback_active.store(true, Ordering::Relaxed);
+        h.link.feedback_moving.store(false, Ordering::Relaxed);
+        h.link.set_snd_buf_pkts(depth);
+        let handle = h.spawn_worker();
+        let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+        // When: media keeps arriving through a cut that outlasts the 1 s deadline.
+        let cut = Instant::now();
+        let mut seed = 0u8;
+        while cut.elapsed() < Duration::from_millis(1_500) {
+            h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+            seed = seed.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let probes = h.link.sent_len();
+        let down_during_cut = h.down.load(Ordering::Acquire);
+        let replaced_during_cut = h.link.stops() + h.link.starts();
+        let joined = h.shutdown(handle);
+        // Then: the hold runs either way, and it probes only while one more
+        // packet keeps the backlog within the bound.
+        assert!(alarmed && down_during_cut && joined);
+        assert_eq!(replaced_during_cut, 0);
+        assert_eq!(probes > 0, probed, "{probes} probes at depth {depth}");
+    }
+}
+
+#[test]
+fn a_held_socket_is_not_probed_when_a_disk_spool_is_configured() {
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    let dir = super::temp_dir("held-spool-unprobed");
+    let spool = Arc::new(super::open_spool(dir.clone(), 1 << 20));
+    let h = super::Harness::new(true, Some(Arc::clone(&spool)), None);
+    // Given: the production worker with a disk spool, held by the alarm of a cut
+    // that took only the uplink: the socket accepts sends, the peer is silent.
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+    // When: twenty chunks arrive during the cut and their backlog ages past the
+    // 2 s catch-up window, so the spool engages before the 3 s hold cap.
+    for seed in 0..20u8 {
+        h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+    }
+    let aged = Instant::now();
+    let engaged = super::wait_until(Duration::from_secs(3), || spool.is_engaged());
+    let to_engage = aged.elapsed();
+    let sent_before_engage = h.link.sent_len();
+    // The worker reports the engagement before it moves the backlog to disk, and
+    // shutdown closes the ring, so let the handoff finish first.
+    let handed_off = super::wait_until(Duration::from_secs(1), || {
+        h.ring.stats().backlog_chunks == 0
+    });
+    let replaced = h.link.stops() + h.link.starts();
+    let joined = h.shutdown(handle);
+    let mut spooled = 0;
+    while spool.read_chunk().expect("read the test spool").is_some() {
+        spooled += 1;
+    }
+    // Then: nothing went into the cut as a probe, so the spool holds every chunk
+    // and a later replacement or drain can deliver all of them.
+    assert!(
+        alarmed && engaged && handed_off && joined,
+        "engaged after {to_engage:?}"
+    );
+    assert_eq!(replaced, 0, "the cap must not have replaced the socket yet");
+    assert_eq!(sent_before_engage, 0);
+    assert_eq!(spooled, 20);
+    std::fs::remove_dir_all(dir).expect("remove test spool");
+}
+
+/// The production worker, held by the backlog alarm of a cut that took only the
+/// uplink: the socket accepts sends and the peer's ACK/NAK count stands still.
+fn held_worker() -> (super::Harness, std::thread::JoinHandle<()>) {
+    gstreamer::init().expect("host GStreamer initialization");
+    let h = super::Harness::new(true, None, None);
+    h.link.feedback_active.store(true, Ordering::Relaxed);
+    h.link.feedback_moving.store(false, Ordering::Relaxed);
+    h.link.set_snd_buf_pkts(264);
+    let handle = h.spawn_worker();
+    assert!(super::wait_until(std::time::Duration::from_secs(3), || h
+        .down
+        .load(Ordering::Acquire)));
+    (h, handle)
+}
+
+#[test]
+fn a_probe_the_socket_takes_in_part_leaves_the_rest_for_the_next_send() {
+    use std::time::Duration;
+    let (h, handle) = held_worker();
+    // Given: a socket that takes only the first two TS packets of a probe.
+    let first = 2 * super::TS_PACKET_LEN;
+    *h.link.next_acceptance.lock() = Some(first);
+    let chunk = super::ts_chunk(1);
+    h.ring.push(&chunk, h.engine.now_ms());
+    // When: the next probe offers the chunk again.
+    let probed = super::wait_until(Duration::from_secs(2), || h.link.sent_len() >= 3);
+    let sends = h.liveness.count();
+    let down = h.down.load(Ordering::Acquire);
+    let joined = h.shutdown(handle);
+    // Then: it carries only the rest, behind a discontinuity marker, so no byte is
+    // sent twice and none is skipped. Neither probe counts as delivery.
+    assert!(probed && down && joined);
+    let sent = h.link.sent();
+    assert_eq!(sent.len(), 3, "part, marker, rest");
+    assert_eq!(sent[0], chunk[..first]);
+    assert_eq!(sent[1].len(), super::TS_PACKET_LEN);
+    assert_ne!(sent[1][5] & super::TS_DISCONTINUITY_BIT, 0);
+    assert_eq!(sent[2], chunk[first..]);
+    assert_eq!(sends, 0);
+}
+
+#[test]
+fn a_stop_that_closes_the_reconnect_lane_ends_the_probes() {
+    use std::time::Duration;
+    let (h, handle) = held_worker();
+    for seed in 0..20 {
+        h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+    }
+    // Given: a held socket that is being probed.
+    let probed = super::wait_until(Duration::from_secs(2), || h.link.sent_len() > 0);
+    // When: Stop cancels the reconnect lane while the worker still runs.
+    h.reconnect_cancel.cancel();
+    // One probe may already be past its check.
+    std::thread::sleep(Duration::from_millis(50));
+    let at_cancel = h.link.sent_len();
+    std::thread::sleep(Duration::from_millis(800));
+    let after = h.link.sent_len();
+    let joined = h.shutdown(handle);
+    // Then: nothing more goes into a socket no poll will judge again.
+    assert!(probed && joined);
+    assert_eq!(after, at_cancel);
+    assert_eq!(h.link.stops() + h.link.starts(), 0);
 }

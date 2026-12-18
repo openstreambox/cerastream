@@ -54,6 +54,23 @@ pub(crate) const EGRESS_JOIN_DEADLINE_MS: u64 = 2_500;
 /// advance, or the episode is waiting out its backoff.
 const WORKER_IDLE_MS: u64 = 20;
 
+/// How often a worker blocked by the §3.5 detector offers the original socket
+/// one pending chunk. Without a send nothing tells the receiver that packets
+/// went missing, so after a cut that took only the uplink it stays silent and
+/// the hold runs to its cap. Arriving behind the gap, a probe makes the receiver
+/// report the loss at once, and that answer releases the hold. The probe is
+/// media the worker would send next anyway, so nothing is sent twice.
+const HOLD_PROBE_MS: u64 = 250;
+
+/// The deepest `SRTO_SNDDATA` a probe may take the held socket to. A send that
+/// does not fit the socket's send buffer waits inside libsrt, and a worker waiting
+/// there never reaches the hold cap. cerastream leaves `SRTO_SNDBUF` at libsrt's
+/// default of 8192 packets, so a probe that would pass half of that is skipped.
+/// libsrt drops its own packets older than its drop threshold on every send, so at
+/// the shipped bitrates the backlog of a cut stays far below this and the cut keeps
+/// its probes.
+pub(crate) const HOLD_PROBE_MAX_SND_BUF_PKTS: i32 = 4_096;
+
 /// How long ONE disk-spool replay pass runs before the worker hands the ring's
 /// accumulated tail over to it. NOT a chunk budget — nothing inside a slice caps
 /// throughput — purely the interleave granularity (see [`drain_spool`]).
@@ -92,26 +109,9 @@ impl EgressCtx {
         closed: &AtomicBool,
         marker: Option<&super::types::Marker>,
     ) -> usize {
-        if let Some(marker) = marker {
-            if closed.load(Ordering::Acquire) || transport.send(marker) != Ok(marker.len()) {
-                return 0;
-            }
-        }
-        let mut sent = 0;
-        for part in payload.chunks(payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)) {
-            if closed.load(Ordering::Acquire) {
-                break;
-            }
-            let accepted = transport.send(part).unwrap_or(0);
-            if accepted > 0 {
-                liveness.record(self.now_ms());
-                sent += accepted;
-            }
-            if accepted != part.len() {
-                break;
-            }
-        }
-        sent
+        send_parts(transport, payload, payload_size, closed, marker, || {
+            liveness.record(self.now_ms());
+        })
     }
 
     pub(crate) fn publish(&self, event: Event) {
@@ -145,6 +145,43 @@ impl EgressCtx {
             .with_attempt(inner.attempt_id()),
         );
     }
+}
+
+/// Offer `marker`, then `payload` split at the socket's payload size, and return
+/// the accepted media bytes. `accepted` runs once per accepted media part.
+fn send_parts(
+    transport: &dyn Transport,
+    payload: &[u8],
+    payload_size: usize,
+    closed: &AtomicBool,
+    marker: Option<&super::types::Marker>,
+    accepted: impl Fn(),
+) -> usize {
+    if let Some(marker) = marker {
+        if closed.load(Ordering::Acquire) || transport.send(marker) != Ok(marker.len()) {
+            return 0;
+        }
+    }
+    let mut sent = 0;
+    for part in payload.chunks(part_size(payload_size)) {
+        if closed.load(Ordering::Acquire) {
+            break;
+        }
+        let taken = transport.send(part).unwrap_or(0);
+        if taken > 0 {
+            accepted();
+            sent += taken;
+        }
+        if taken != part.len() {
+            break;
+        }
+    }
+    sent
+}
+
+/// The most media one transport send carries.
+fn part_size(payload_size: usize) -> usize {
+    payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)
 }
 
 /// The per-session egress flags the worker, the bus-error classifier and the
@@ -313,6 +350,8 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
     let mut blocked = false;
     let idle = Duration::from_millis(WORKER_IDLE_MS);
     let reconnect_poll = Duration::from_millis(RECONNECT_POLL_MS);
+    let probe_every = Duration::from_millis(HOLD_PROBE_MS);
+    let mut last_probe = Instant::now();
 
     while !worker.handles.stop.load(Ordering::Acquire)
         && !worker.handles.sends_closed.load(Ordering::Acquire)
@@ -451,6 +490,21 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
             }
         }
         if blocked {
+            if let Some(alarm) = alarm.as_mut() {
+                // No probe when a disk spool is configured: a probed chunk counts
+                // as sent, so if the cut outlasts the catch-up window the spool
+                // takes only the unsent tail and its floor keeps a replacement
+                // from replaying the probes. The hold then waits for the peer or
+                // the cap. And none once Stop closed the reconnect lane: no poll
+                // is left that could read the answer.
+                if worker.spool.is_none()
+                    && last_probe.elapsed() >= probe_every
+                    && worker.handles.reconnect_cancel.check().is_ok()
+                {
+                    last_probe = Instant::now();
+                    probe_held_socket(&worker, alarm, &mut buf);
+                }
+            }
             thread::sleep(idle);
             continue;
         }
@@ -482,6 +536,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                         depth,
                         stats.peer_feedback_packets,
                     ));
+                    last_probe = Instant::now();
                     reconnecting = true;
                     blocked = true;
                     continue;
@@ -529,6 +584,67 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         }
     }
     worker.handles.finished.store(true, Ordering::Release);
+}
+
+/// Offer the socket a detector alarm is holding ONE pending chunk (see
+/// [`HOLD_PROBE_MS`]).
+///
+/// A probe is not a resume: it records no liveness, leaves the egress reported
+/// down and the worker blocked, and a failed send is left to the hold, which
+/// replaces a socket libsrt has broken. What the socket accepted counts as sent,
+/// so the ring's cursor stays in step with libsrt, and the rewind depth grows by
+/// its packets so a later replacement replays it with the rest of the backlog.
+///
+/// A probe is sent only while it fits [`HOLD_PROBE_MAX_SND_BUF_PKTS`], judged on
+/// a fresh `SRTO_SNDDATA` read. Only this thread adds to the socket's send
+/// buffer, so its depth can only fall between that read and the send, and a
+/// probe that fits cannot wait inside libsrt. An unknown depth skips the probe.
+fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut Vec<u8>) {
+    let Some(pending) = worker.handles.ring.next_unsent(buf, Duration::ZERO) else {
+        return;
+    };
+    let marker = if pending.discontinuous {
+        mark_chunk_discontinuous(buf)
+    } else {
+        None
+    };
+    let packets = |bytes: usize| {
+        i32::try_from(bytes.div_ceil(part_size(worker.payload_size))).unwrap_or(i32::MAX)
+    };
+    let needed = packets(buf.len()).saturating_add(i32::from(marker.is_some()));
+    let fits = worker
+        .transport
+        .stats()
+        .ok()
+        .and_then(|stats| stats.send_buf_pkts)
+        .is_some_and(|depth| {
+            depth >= 0 && depth.saturating_add(needed) <= HOLD_PROBE_MAX_SND_BUF_PKTS
+        });
+    if !fits {
+        return;
+    }
+    // Any send, an accepted marker included, lets libsrt drop expired packets.
+    alarm.probed = true;
+    let accepted = send_parts(
+        worker.transport.as_ref(),
+        buf,
+        worker.payload_size,
+        &worker.handles.sends_closed,
+        marker.as_ref(),
+        || {},
+    );
+    if accepted == 0 {
+        return;
+    }
+    if accepted == buf.len() {
+        worker.handles.ring.commit_sent(pending.seq);
+    } else {
+        worker.handles.ring.commit_prefix(pending.seq, accepted);
+    }
+    worker
+        .handles
+        .snd_buf_pkts
+        .fetch_add(packets(accepted), Ordering::Relaxed);
 }
 
 /// Replay the engaged disk spool on the worker thread, interleaved with moving
