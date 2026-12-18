@@ -70,6 +70,12 @@ struct LinkTransport {
     connect_reason: AtomicI32,
     feedback_active: AtomicBool,
     feedback_counter: AtomicU64,
+    /// Whether an active counter moves on each read; a silent peer keeps it put.
+    feedback_moving: AtomicBool,
+    /// Whether a sent chunk reaches the peer, which then reports the loss in
+    /// front of it: one more ACK/NAK on an active counter.
+    sends_answered: AtomicBool,
+    broken: AtomicBool,
 }
 
 impl LinkTransport {
@@ -85,10 +91,18 @@ impl LinkTransport {
             connect_reason: AtomicI32::new(-1),
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
+            feedback_moving: AtomicBool::new(true),
+            sends_answered: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         }
     }
     fn set_up(&self, up: bool) {
         self.up.store(up, Ordering::Release);
+    }
+    /// What libsrt does to a socket that heard nothing from its peer for
+    /// `SRTO_PEERIDLETIMEO`: bstats fails on it until a new connect succeeds.
+    fn break_socket(&self) {
+        self.broken.store(true, Ordering::Release);
     }
     fn block_sends_for(&self, how_long: Duration) {
         *self.send_block.lock() = Some(how_long);
@@ -117,6 +131,7 @@ impl Transport for LinkTransport {
     fn start(&self, _cfg: &TransportConfig) -> Result<(), TransportError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         if self.up.load(Ordering::Acquire) {
+            self.broken.store(false, Ordering::Release);
             Ok(())
         } else {
             Err(TransportError::Connect(
@@ -131,21 +146,27 @@ impl Transport for LinkTransport {
         }
         if self.up.load(Ordering::Acquire) {
             self.sent.lock().push(payload.to_vec());
+            if self.sends_answered.load(Ordering::Acquire) {
+                self.feedback_counter.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(payload.len())
         } else {
             Err(TransportError::Send(-1))
         }
     }
     fn stats(&self) -> Result<TransportStats, TransportError> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(TransportError::NotConnected);
+        }
         Ok(TransportStats {
             rtt_ms: *self.rtt_ms.lock(),
             send_rate_mbps: 0.0,
             send_buf_pkts: Some(self.snd_buf_pkts.load(Ordering::Relaxed)),
             pkt_send_loss: Some(0),
-            peer_feedback_packets: self
-                .feedback_active
-                .load(Ordering::Relaxed)
-                .then(|| self.feedback_counter.fetch_add(1, Ordering::Relaxed)),
+            peer_feedback_packets: self.feedback_active.load(Ordering::Relaxed).then(|| {
+                let step = u64::from(self.feedback_moving.load(Ordering::Relaxed));
+                self.feedback_counter.fetch_add(step, Ordering::Relaxed)
+            }),
         })
     }
     fn stop(&self) {
@@ -771,6 +792,9 @@ fn the_early_detector_alone_arms_a_reconnect_and_the_stream_returns() {
         "the detector must declare the egress down from the send-buffer signal alone"
     );
 
+    // A connected socket is held past the deadline; libsrt breaks this one
+    // once its peer has been silent for the idle timeout.
+    h.link.break_socket();
     let starts_at_detection = h.link.starts();
     assert!(
         wait_until(Duration::from_secs(5), || h.link.starts()
@@ -1070,6 +1094,7 @@ fn dead_during_detector_backoff_still_reconnects() {
     let handle = h.spawn_worker();
     let alarm = wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
     h.link.set_up(false);
+    h.link.break_socket();
     h.ring.push(&ts_chunk(3), h.engine.now_ms());
 
     // When: the first replacement fails, then the endpoint becomes reachable.
