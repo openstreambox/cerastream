@@ -712,6 +712,10 @@ three-second preflight through the PipeWire daemon. Unlike ALSA's unchanged dire
 source→sink probe, the PipeWire probe negotiates through `audioconvert`,
 `audioresample`, and the program's fixed S16LE/48 kHz/stereo caps before `fakesink`;
 this avoids the real-hardware PAUSED stall of a bare `pipewiresrc → fakesink` graph.
+Before tearing that probe down the engine sends EOS to its running `pipewiresrc`:
+`pipewiresrc` can miss the teardown's unlock when the probe goes PLAYING → NULL at
+once, and its untimed buffer wait then blocks `set_state(Null)` for good; EOS is the
+wake-up it cannot miss.
 An explicit selection that has no live node still fails within the same bound with
 the existing `audio-device-unavailable:` prefix; it never opens another microphone.
 Device-to-silence failover, the three-second rebuild cadence, and sticky recovery

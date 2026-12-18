@@ -66,6 +66,9 @@ libc = "0.2"
 
 [dev-dependencies]
 gstreamer-allocators = { version = "0.25", features = ["v1_22"] }
+# The PipeWire preflight teardown test subclasses `GstPushSrc` to replay the
+# `pipewiresrc` unlock race without a daemon.
+gstreamer-base = { version = "0.25", features = ["v1_22"] }
 # E2E lifecycle test drives the real binary over control.sock with a small blocking
 # JSON-RPC client and validates the received SRT stream with ffprobe.
 serde_json = { workspace = true }

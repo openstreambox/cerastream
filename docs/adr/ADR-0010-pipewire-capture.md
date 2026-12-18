@@ -13,6 +13,9 @@ branch uses the same constructor for bounded preflight, attach, and rebuild. Bot
 backends keep the three-second open budget. The PipeWire preflight normalizes the
 source through `audioconvert → audioresample →` the program's fixed S16LE/48 kHz/
 stereo caps before `fakesink`; the ALSA preflight keeps its direct source→sink graph.
+Before NULL the PipeWire preflight sends EOS to its running source, because
+`pipewiresrc` can lose the teardown unlock to BaseSrc's deferred `unlock_stop` and
+then wait for a buffer with no timeout; EOS is checked before every such wait.
 PipeWire probes through the daemon's node registry; it never raw-opens ALSA, and an
 explicit selection with no live node fails with the existing
 `audio-device-unavailable:` prefix rather than substituting another source. The
