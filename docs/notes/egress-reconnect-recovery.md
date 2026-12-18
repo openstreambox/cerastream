@@ -29,9 +29,9 @@ and reads fresh stats on every worker poll of a detector-armed episode, before a
 
 | Fresh observation | Before the deadline | At or after the deadline |
 |---|---|---|
-| SRT stats succeed, depth is known and `0 <= depth < alarm depth` | Cancel the episode and retain the socket | Same |
+| SRT stats succeed, depth is known, `0 <= depth < alarm depth` and no probe was sent | Cancel the episode and retain the socket | Same |
 | SRT stats succeed and the peer's ACK+NAK count moved past its value at the alarm | Cancel the episode and retain the socket | Same |
-| Connected, but neither signal moved (or one is absent or reset) | Keep waiting | Hold the socket, up to 5000 ms after the alarm; then stop/start |
+| Connected, but neither signal moved (or one is absent or reset) | Keep waiting | Hold the socket and probe it every 250 ms, up to 5000 ms after the alarm; then stop/start |
 | Stats fail (broken, closing or unreadable socket) | Keep waiting | Stop/start at that poll |
 | Episode came from a hard send failure, not a detector alarm | Keep waiting | Unchanged reconnect policy |
 
@@ -78,6 +78,21 @@ at the alarm releases the egress, on the same socket. The detector alarm only fi
 after ten 20 ms samples without such feedback, so the count stands still at the
 alarm by construction.
 
+A cut that took only the uplink defeated that release. The receiver had heard
+nothing since the cut and had no gap to report, and the sender sent nothing while
+it was blocked, so the count stood still after the line came back. On the bench
+line a 1 s uplink-only cut held the socket to the 5000 ms cap and then replaced it:
+6.5 s without picture, against 3.1 s when the socket was replaced at the first
+deadline. So the worker now probes a held socket: while a detector alarm blocks
+it and no spool is absorbing, it sends one pending ring chunk every 250 ms
+(`HOLD_PROBE_MS` in `engine/egress.rs`). A probe that reaches the receiver shows it
+the gap, the receiver NAKs the loss at once, and the moved count releases the
+egress on the same socket. A probe records no liveness and keeps the egress down;
+it is marked sent in the ring and its packets are added to the rewind depth, so a
+later replacement still replays it. Once a probe went out, a smaller backlog no
+longer counts as an answer: a send lets libsrt drop its own packets older than the
+drop threshold from the same buffer, which lowers the depth with no peer involved.
+
 A dead link still ends the hold. libsrt breaks a socket that hears nothing from its
 peer for `SRTO_PEERIDLETIMEO` (5000 ms by default; cerastream does not set it), bstats
 then fails, and the next poll replaces it as the episode's first attempt. A peer that
@@ -93,8 +108,12 @@ escalation after the first attempt are unchanged.
 
 The alarm is consumed by that cancellation or when the replacement runs, even if the
 subsequent start fails. It cannot leak into a replacement socket's retry window.
-There is no extra timer or busy-wait: the hold is decided on the worker's existing
-20 ms polls and is bounded by the cap.
+There is no extra timer or busy-wait: the hold and its probes run on the worker's
+existing 20 ms polls and are bounded by the cap. The cap bounds one episode: a hold
+released by a probe's answer re-arms the detector, and a fresh alarm starts a new
+episode with its own cap. On a link that really died the chain still ends at
+libsrt's peer idle timeout, which counts from the last packet heard, not from an
+alarm.
 
 `Recovered` is an engine-local outcome, distinct from replacement success. It
 re-arms the detector and unblocks sending but does **not** rewind retained-sent

@@ -520,15 +520,19 @@ the decision, signal limitations and separate tuning proposal. This fixes
 engine amplification of an interruption; it does not explain the initial Orange Pi
 interruption, and item 28 remains blocked on measuring that trigger.
 
-**Hold amendment (host-tested).** A cut longer than the 1000 ms deadline was still
+**Hold amendment (2026-12-18, host- and board-tested).** A cut longer than the 1000 ms deadline was still
 replaced at the deadline, and the replacement cost more than the cut: a receiver
 that serves one caller accepts the new session only after the old one idles out on
 its side (5 s), so a 2 s cut lost about 6 s of picture. A detector-armed episode now
 holds a socket that libsrt still reports connected past the deadline, and releases
 it when the peer's cumulative ACK+NAK count moves past its value at the alarm (the
 receiver repeats its last unanswered ACK once the line is back) or the backlog
-falls. A broken socket is replaced at the next poll; a connected but silent one at
-5000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
+falls. While it holds, the worker offers the socket one pending ring chunk every
+250 ms: after a cut that took only the uplink the receiver saw no gap and has nothing
+new to report, and the probe that reaches it makes it NAK the loss. After a probe,
+a smaller backlog no longer counts as an answer, because the send lets libsrt drop
+its own expired packets. A broken socket is replaced at the next poll; a connected
+but silent one at 5000 ms after the alarm. The [regression record](../notes/egress-reconnect-recovery.md)
 has the timeline and the costs on a dead link.
 
 ---
