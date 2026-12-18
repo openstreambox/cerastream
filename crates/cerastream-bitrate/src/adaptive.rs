@@ -1,7 +1,9 @@
 //! Adaptive balancer: a port of ceracoder `bitrate_control.c` +
 //! `balancer_adaptive.c`. Every arithmetic step mirrors the C, including the
-//! `int`/`double` truncation points, with one exception: the previous RTT sample
-//! keeps its fraction (see "Deliberate semantic deviations" in the crate README).
+//! `int`/`double` truncation points, with three exceptions: the previous RTT sample
+//! keeps its fraction, a light cut does not delay a heavy one, and no increase happens
+//! while a decrease condition holds (see "Deliberate semantic deviations" in the crate
+//! README).
 
 use crate::balancer::{Balancer, BalancerInput, BalancerOutput};
 use crate::config::BalancerConfig;
@@ -39,7 +41,11 @@ pub struct Adaptive {
     loss_rate: f64,
 
     next_bitrate_incr: u64,
+    /// Gates the light cut. Every cut moves it.
     next_bitrate_decr: u64,
+    /// Gates the heavy cut. Only heavy cuts and the floor move it, so a light cut's
+    /// cooldown cannot hold back an escalation. Never later than `next_bitrate_decr`.
+    next_heavy_decr: u64,
 }
 
 impl Adaptive {
@@ -77,6 +83,7 @@ impl Adaptive {
 
             next_bitrate_incr: 0,
             next_bitrate_decr: 0,
+            next_heavy_decr: 0,
         }
     }
 }
@@ -91,8 +98,9 @@ fn pick(configured: i32, default: i32) -> i32 {
 
 impl Balancer for Adaptive {
     // Parity port of `bitrate_update`. `f64 == 0.0` sentinels and the int/double
-    // truncations below are intentional: they reproduce the C controller. The one
-    // deviation is `prev_rtt`, which is not truncated.
+    // truncations below are intentional: they reproduce the C controller. The
+    // deviations are `prev_rtt`, which is not truncated, the separate heavy-cut
+    // deadline, and the congestion veto on increases.
     #[allow(clippy::float_cmp)]
     #[allow(
         clippy::suspicious_operation_groupings,
@@ -171,25 +179,32 @@ impl Balancer for Adaptive {
             )) as i32;
         let rtt_th_min = (self.rtt_min + f64::max(RTT_MIN_JITTER, self.rtt_jitter * 2.0)) as i32;
 
+        let floor_congestion = rtt_int >= self.srt_latency / 3 || bs > bs_th3;
+        let heavy_congestion = rtt_int > self.srt_latency / 5 || bs > bs_th2 || pkt_loss_congestion;
+        let light_congestion = rtt_int > rtt_th_max || bs > bs_th1;
+
         let mut bitrate = i64::from(self.cur_bitrate);
 
-        if bitrate > i64::from(self.min_bitrate) && (rtt_int >= self.srt_latency / 3 || bs > bs_th3)
-        {
+        if bitrate > i64::from(self.min_bitrate) && floor_congestion {
             bitrate = i64::from(self.min_bitrate);
             self.next_bitrate_decr = input.timestamp + self.decr_interval as u64;
-        } else if input.timestamp > self.next_bitrate_decr
-            && (rtt_int > self.srt_latency / 5 || bs > bs_th2 || pkt_loss_congestion)
-        {
+            self.next_heavy_decr = self.next_bitrate_decr;
+        } else if input.timestamp > self.next_heavy_decr && heavy_congestion {
             bitrate -= i64::from(self.decr_step) + bitrate / BITRATE_DECR_SCALE;
             self.next_bitrate_decr = input.timestamp + self.decr_fast_interval as u64;
-        } else if input.timestamp > self.next_bitrate_decr && (rtt_int > rtt_th_max || bs > bs_th1)
-        {
+            self.next_heavy_decr = self.next_bitrate_decr;
+        } else if input.timestamp > self.next_bitrate_decr && light_congestion {
+            // The C controller has one deadline, so this cut also held back a heavy cut
+            // for `decr_interval`, long enough for a short loss burst to decay unseen.
             bitrate -= i64::from(self.decr_step);
             self.next_bitrate_decr = input.timestamp + self.decr_interval as u64;
         } else if input.timestamp > self.next_bitrate_incr
+            // The C controller only reaches this branch when the decrease deadline is
+            // closed, so it can raise the rate while a decrease condition still holds.
+            && !heavy_congestion
+            && !light_congestion
             && rtt_int < rtt_th_min
             && self.rtt_avg_delta < RTT_STABLE_DELTA
-            && !pkt_loss_congestion
         {
             bitrate += i64::from(self.incr_step) + bitrate / BITRATE_INCR_SCALE;
             self.next_bitrate_incr = input.timestamp + self.incr_interval as u64;
