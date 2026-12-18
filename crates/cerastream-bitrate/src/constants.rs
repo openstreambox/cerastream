@@ -1,5 +1,5 @@
-//! Tuning constants ported verbatim from ceracoder's `bitrate_control.h`,
-//! `balancer_aimd.c`, and `config.c`. Values are load-bearing for parity: changing
+//! Tuning constants ported verbatim from ceracoder's `bitrate_control.h` and
+//! `config.c`. Values are load-bearing for parity: changing
 //! any one of them diverges from the C controller. Do not "improve" them here.
 
 pub const BITRATE_UPDATE_INTERVAL_MS: u64 = 20;
@@ -39,11 +39,6 @@ pub const EMA_LOSS: f64 = 0.9;
 pub const EMA_LOSS_NEW: f64 = 0.1;
 
 pub const AIMD_DEF_INCR_RATE: i32 = 50 * 1000;
-pub const AIMD_DEF_DECR_MULT: f64 = 0.75;
 pub const AIMD_DEF_INCR_INTERVAL: i32 = 500;
-pub const AIMD_DEF_DECR_INTERVAL: i32 = 200;
-pub const AIMD_RTT_MULT: f64 = 1.5;
-pub const AIMD_RTT_BASELINE_EMA: f64 = 0.95;
-pub const AIMD_BS_THRESHOLD: i32 = 100;
 
 pub const BITRATE_ROUNDING_BPS: i32 = 100 * 1000;

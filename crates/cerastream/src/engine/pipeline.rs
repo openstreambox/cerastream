@@ -14,7 +14,8 @@ use parking_lot::Mutex;
 
 use super::encode::property_error;
 use cerastream_bitrate::{
-    AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, LinkStats,
+    AdaptiveConfig, AimdConfig, BalancerKind, BalancerRunner, Config as BitrateConfig, Delivery,
+    LinkStats,
 };
 use cerastream_core::config::Config;
 use cerastream_core::graph::properties::CheckedPropertyExt;
@@ -24,7 +25,7 @@ use cerastream_ipc::error::EngineError;
 use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{BalancerAlgorithm, StreamState};
 use cerastream_ipc::EventBus;
-use cerastream_transport::Transport;
+use cerastream_transport::{Transport, TransportConfig, TransportStats, PAYLOAD_FULL};
 
 use crate::spool::DiskSpool;
 
@@ -308,6 +309,45 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
 /// waits in the send buffer.
 const PACING_FLOOR_PERCENT: u64 = 110;
 
+/// What the bitrate control has to know about one session's connection. It comes
+/// from the start request: the config file only holds the defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkShape {
+    /// The latency the connection asks for, after the receiver's ceiling.
+    pub(crate) latency_ms: i32,
+    /// Media bytes in one packet, on average.
+    pub(crate) packet_bytes: i32,
+}
+
+impl LinkShape {
+    pub(crate) fn of(cfg: &TransportConfig) -> Self {
+        Self {
+            latency_ms: cfg.resolve_latency().applied,
+            packet_bytes: (PAYLOAD_FULL / cfg.packets_per_chunk()) as i32,
+        }
+    }
+}
+
+/// What became of the media so far: the transport's account of its packets, and
+/// what the egress holds back. Nothing for a transport that keeps no account.
+pub(crate) fn delivery_reading(
+    stats: &TransportStats,
+    egress: &EgressHandles,
+    now_ms: u64,
+) -> Option<Delivery> {
+    let packets = stats.delivery?;
+    Some(Delivery {
+        connection: packets.connection,
+        held: egress.down.load(Ordering::Relaxed),
+        backlog_ms: egress.ring.backlog_age_ms(now_ms),
+        oldest_unacked_ms: packets.oldest_unacked_ms,
+        sent_pkts: packets.sent_pkts,
+        retransmitted_pkts: packets.retransmitted_pkts,
+        acked_pkts: packets.acked_pkts,
+        dropped_pkts: packets.dropped_pkts,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
@@ -350,12 +390,13 @@ pub(crate) fn bitrate_loop(
             snd_buf: ts.send_buf_pkts.unwrap_or(0).max(0) as u64,
             send_rate_mbps: ts.send_rate_mbps,
             loss: ts.pkt_send_loss,
-            // ACK-only totals are unavailable: peer_feedback_packets includes NAKs.
-            // This reserved LinkStats field is not consumed by the parity controller.
+            // Acknowledged packets reach the controller as `Delivery` below.
             ack_total: 0,
         };
-        let (input, _warnings) = stats.into_balancer_input(origin.elapsed().as_millis() as u64);
-        let out = runner.step(&input);
+        let now_ms = origin.elapsed().as_millis() as u64;
+        let (input, _warnings) = stats.into_balancer_input(now_ms);
+        let delivery = delivery_reading(&ts, &egress, now_ms);
+        let out = runner.step_with_delivery(&input, delivery.as_ref());
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if let Err(error) = apply_bitrate(target_kbps) {
             eprintln!("bitrate control disabled: {error}");

@@ -18,7 +18,6 @@ use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::{
     BalancerAlgorithm, StartParams, StartResult, StopParams, StopResult, StreamState,
 };
-use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
 use super::audio_meter::mode::meter_mode_for;
@@ -27,7 +26,7 @@ use super::capture_resilience::StartOrigin;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
 use super::egress::{egress_loop, EgressWorker};
 use super::encode::{set_encoder_bitrate, streaming_status};
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, LinkShape};
 use super::preview_leg::CaptureLeaseError;
 use super::{teardown_off_worker, Engine, Session};
 
@@ -140,6 +139,7 @@ impl Engine {
         // call (and the watchdog ping) must stay answerable meanwhile. The
         // unconnected transport was made in build_session; we connect it here.
         let tcfg = self.transport_config(&params);
+        let link = LinkShape::of(&tcfg);
         let connect_transport = Arc::clone(&session.transport);
         let connected = match tokio::task::spawn_blocking(move || connect_transport.start(&tcfg))
             .await
@@ -234,7 +234,7 @@ impl Engine {
         );
         self.audio_meter_confirm_stream(true);
 
-        self.spawn_threads(&mut session, algo);
+        self.spawn_threads(&mut session, algo, link);
 
         let active = session.active.clone();
         let active_profile = session.active_profile.clone();
@@ -411,18 +411,19 @@ impl Engine {
         clippy::expect_used,
         reason = "the wire BalancerAlgorithm enum maps exhaustively to supported runner algorithms"
     )]
-    pub(crate) fn spawn_threads(&self, session: &mut Session, algo: BalancerAlgorithm) {
+    pub(crate) fn spawn_threads(
+        &self,
+        session: &mut Session,
+        algo: BalancerAlgorithm,
+        link: LinkShape,
+    ) {
         if let Some(encoder) = session.encoder.clone() {
             let cfg = self.cfg.lock().clone();
             let live = session.bounds.get();
             let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
-            let runner = BalancerRunner::new(
-                &bitrate_cfg,
-                None,
-                cfg.srt.latency as i32,
-                PAYLOAD_FULL as i32,
-            )
-            .expect("balancer algorithm is a known kind");
+            let runner =
+                BalancerRunner::new(&bitrate_cfg, None, link.latency_ms, link.packet_bytes)
+                    .expect("balancer algorithm is a known kind");
 
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;

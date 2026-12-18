@@ -1,32 +1,76 @@
 # cerastream-bitrate
 
-The 20 ms bitrate-control loop for cerastream. A **parity port** of
-ceracoder's C bitrate controller (`src/core/bitrate_control.c`,
-`balancer_{adaptive,fixed,aimd}.c`, `balancer_runner.c`, `config.c`). The crate is
-decoupled from libsrt: it takes a transport-agnostic `LinkStats` and emits a target
-bitrate. See [`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) §1, §5.
+The 20 ms bitrate-control loop for cerastream. `adaptive` and `fixed` are a **parity
+port** of ceracoder's C bitrate controller (`src/core/bitrate_control.c`,
+`balancer_{adaptive,fixed}.c`, `balancer_runner.c`, `config.c`); `aimd` keeps
+ceracoder's name and config section and has its own controller. The crate is
+decoupled from libsrt: it takes a transport-agnostic `LinkStats`, optionally a
+`Delivery` account of the packets, and emits a target bitrate. See
+[`../../docs/ARCHITECTURE.md`](../../docs/ARCHITECTURE.md) §1, §5.
 
 ## Algorithms
 
-| Balancer | Behaviour (ported from ceracoder) |
-|----------|-----------------------------------|
+| Balancer | Behaviour |
+|----------|-----------|
 | `adaptive` (default) | RTT + send-buffer EMA control. Increase `30 Kbps + 3.3%` every ≥500 ms when stable; light decrease `100 Kbps` every ≥200 ms; heavy decrease `100 Kbps + 10%` every ≥250 ms; emergency drop to `min` on RTT ≥ latency/3 or buffer > `bs_th3`. Packet-loss congestion at `loss_rate > 0.5`. |
 | `fixed` | Emits `max_bitrate` (rounded to 100 Kbps) unconditionally. |
-| `aimd` | Additive increase `50 Kbps`/500 ms; multiplicative decrease `×0.75`/200 ms; emergency drop to `min` on RTT ≥ latency/3. |
+| `aimd` | Cuts to what the peer acknowledged when a queue builds, keeps the rate through an interruption, and goes back fast to what the line last carried. See [below](#aimd). |
 
 All defaults and bounds match `ceracoder.conf.example` / `config.c`
 (`min 300`, `max 6000`, latency `2000`, adaptive `incr 30 / decr 100 / 500 / 200`,
 aimd `incr 50 / decr_mult 0.75 / 500 / 200`, loss threshold `0.5`). Output is clamped to
 `[min, max]` and floored to the nearest 100 Kbps, exactly as the C does.
 
+### `aimd`
+
+ceracoder's `aimd` reads a full send buffer as a full line. While a link is away the
+buffer is always full, so that controller cuts several times a second, goes on
+until the backlog is gone, and then needs about half a minute to come back. This one
+tells the two apart.
+
+| What it sees | What it does |
+|--------------|--------------|
+| Round trip above the lowest one of the last 30 s by 150 ms or 60 % of it, whichever is more (at most a third of the latency), for 60 ms | Cuts below the acknowledged rate, further the longer the queue is. The next cut waits a round trip and 700 ms, and a queue that shrinks is left alone. |
+| Over 30 % of the packets are repairs | Cuts to 90 % of what was acknowledged. A radio's own loss stays far below that. |
+| The oldest packet is undelivered for a round trip and 450 ms (at most 80 % of the latency), without a queue | Cuts to 70 %. One of several links has died. |
+| Nothing comes back for a round trip and 200 ms, or the egress holds the media | Keeps the rate: an interruption says nothing about the line. Its backlog doesn't count for up to 10 s, its repairs for 3 s. |
+| None of these | Grows by half every 300 ms up to 95 % of what the line last carried, then by 6 % a step, and faster with every step that holds. |
+
+Below a latency of 2 s a missing packet has fewer repairs before it is late. There the
+rate grows past the known ceiling by 3 % a step, it only grows while the oldest packet is
+young enough for a repair (a fifth of the way to late, or a round trip and 60 ms), and
+the cut for late packets is to 55 %.
+
+A round trip of 0 means that the transport doesn't measure one, as RTMP and RIST don't.
+Then it decides nothing, and without a `Delivery` account the rate goes up to the
+maximum. The account names its connection, and a new one starts the measurements over.
+
+Acknowledgements are cumulative and stop at the first missing packet, so they only
+measure the line while no packet is missing. With a hole, a cut is at most 25 % of the
+rate.
+
+The `[aimd]` settings keep their names. With the old defaults they change nothing, and the
+cut settings count only where they are stricter than the controller's own:
+
+| Setting | Meaning |
+|---------|---------|
+| `incr_step` | Smallest growth step near the ceiling |
+| `incr_interval` | Least pause between growth steps near the ceiling |
+| `decr_mult` | Share of the rate that stays after a cut for late packets, where below 0.7 |
+| `decr_interval` | Least pause between cuts, where above 700 ms |
+
+Without a `Delivery` account (a transport that keeps none) the round trip is the only
+signal.
+
 ## Parity contract
 
-The arithmetic is reproduced operation-for-operation, including the `int`/`double`
-truncation points and the `f64 == 0.0` first-sample sentinels. Apart from the `adaptive`
-deviations below, the Rust output equals the C controller's for any input. The eight registered
-cmocka cases in ceracoder's `tests/test_balancer.c` are transcribed 1:1 in
+This covers `adaptive` and `fixed`. Their arithmetic is reproduced
+operation-for-operation, including the `int`/`double` truncation points and the
+`f64 == 0.0` first-sample sentinels. Apart from the `adaptive` deviations below, the Rust
+output equals the C controller's for any input. Of the eight registered cmocka cases in
+ceracoder's `tests/test_balancer.c`, the six for these balancers are transcribed 1:1 in
 [`tests/balancer_parity.rs`](tests/balancer_parity.rs); the file header carries the
-cmocka-name → cargo-name map that proves full coverage.
+cmocka-name → cargo-name map. The two for `aimd` test the old controller and are left out.
 
 ### Deliberate semantic deviations
 
@@ -55,7 +99,7 @@ the loss threshold before the heavy cut was allowed. Here the heavy cut has its 
 moved only by heavy cuts and the floor; the light deadline is never earlier than it.
 
 Both change only the decisions made in congested steps; a later clean step can still differ
-because it starts from the state those decisions left. The eight cmocka cases are unchanged.
+because it starts from the state those decisions left. The cmocka cases are unchanged.
 [`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) covers all three deviations.
 
 Two structural notes that are *not* behaviour changes:
@@ -74,7 +118,7 @@ Two structural notes that are *not* behaviour changes:
 ## Tests
 
 ```bash
-cargo test -p cerastream-bitrate          # parity, RTT trend, pathological, proptest
+cargo test -p cerastream-bitrate          # parity, aimd, RTT trend, pathological, proptest
 cargo clippy -p cerastream-bitrate -- -D warnings
 ```
 

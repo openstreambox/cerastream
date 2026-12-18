@@ -4,7 +4,7 @@
 //! Bounds are generated as 100 Kbps multiples (the natural config granularity) so the
 //! `floor`-to-100-Kbps rounding can never dip a clamped-to-min result below `min`.
 
-use cerastream_bitrate::{BalancerInput, BalancerKind, BalancerRunner, Config};
+use cerastream_bitrate::{BalancerInput, BalancerKind, BalancerRunner, Config, Delivery};
 use proptest::prelude::*;
 
 proptest! {
@@ -22,7 +22,19 @@ proptest! {
         latency in 100i32..=10_000,
         pkt_size in 200i32..=1500,
         steps in prop::collection::vec(
-            (0i32..=10_000_000, 0.0f64..5000.0, 0.0f64..100.0, 0i64..=1000, 0i64..=1000, 1u64..=1000),
+            (
+                (0i32..=10_000_000, 0.0f64..5000.0, 0.0f64..100.0, 0i64..=1000, 0i64..=1000, 1u64..=1000),
+                // Totals, not steps: a replaced socket starts again at any lower value.
+                prop::option::of((
+                    any::<bool>(),
+                    0u64..=20_000,
+                    0u64..=20_000,
+                    0u64..=1_000_000,
+                    0u64..=1_000_000,
+                    0u64..=1_000_000,
+                    0u64..=1_000,
+                )),
+            ),
             1..=50,
         ),
     ) {
@@ -44,7 +56,7 @@ proptest! {
         let mut loss_total = 0i64;
         let mut retrans_total = 0i64;
 
-        for (buffer_size, rtt, send_rate_mbps, loss_inc, retrans_inc, dt) in steps {
+        for ((buffer_size, rtt, send_rate_mbps, loss_inc, retrans_inc, dt), delivery) in steps {
             timestamp += dt;
             loss_total += loss_inc;
             retrans_total += retrans_inc;
@@ -57,7 +69,19 @@ proptest! {
                 pkt_loss_total: loss_total,
                 pkt_retrans_total: retrans_total,
             };
-            let out = runner.step(&input);
+            let delivery = delivery.map(
+                |(held, backlog_ms, oldest_unacked_ms, sent, retransmitted, acked, dropped)| Delivery {
+                    connection: timestamp / 5_000,
+                    held,
+                    backlog_ms,
+                    oldest_unacked_ms,
+                    sent_pkts: sent,
+                    retransmitted_pkts: retransmitted,
+                    acked_pkts: acked,
+                    dropped_pkts: dropped,
+                },
+            );
+            let out = runner.step_with_delivery(&input, delivery.as_ref());
 
             prop_assert!(
                 out.new_bitrate >= min_bps,

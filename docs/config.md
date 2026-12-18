@@ -28,11 +28,11 @@ incr_interval  = 500     # ms
 decr_interval  = 200     # ms
 loss_threshold = 0.5     # 0.0..=1.0
 
-[aimd]
-incr_step     = 50       # Kbps
-decr_mult     = 0.75     # (0.0, 1.0]
-incr_interval = 500      # ms
-decr_interval = 200      # ms
+[aimd]                   # crates/cerastream-bitrate/README.md, "aimd"
+incr_step     = 50       # Kbps   smallest growth step near the ceiling
+decr_mult     = 0.75     # (0.0, 1.0]   counts where below 0.7
+incr_interval = 500      # ms     least pause between those steps
+decr_interval = 200      # ms     counts where above 700
 
 [ipc]                    # ADR-0002 §3
 socket_dir = "/run/cerastream"   # control.sock / preview.sock live here
@@ -48,7 +48,8 @@ mode = "manual"          # manual | auto
 hardware = "rk3588"      # rk3588 | n100 | generic; jetson is DEFERRED — not currently planned
 ```
 
-`[general] [srt] [adaptive] [aimd]` are carried 1:1 from ceracoder. `[ipc]`,
+`[general] [srt] [adaptive]` are carried 1:1 from ceracoder; `[aimd]` keeps its keys and
+defaults, with the meanings given above. `[ipc]`,
 `[preview]`, `[switching]`, and `[platform]` are new cerastream sections with the
 defaults shown.
 

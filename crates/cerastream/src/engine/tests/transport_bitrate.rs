@@ -2,8 +2,12 @@ use super::*;
 use crate::engine::bitrate_bounds::BitrateBounds;
 use crate::engine::egress::EgressHandles;
 use crate::engine::encode::set_encoder_bitrate;
+use crate::engine::pipeline::{delivery_reading, LinkShape};
+use cerastream_bitrate::Delivery;
 use cerastream_hal::BitrateUnit;
-use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYLOAD_FULL};
+use cerastream_transport::{
+    DeliveryStats, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL,
+};
 
 struct SimulatedTransport(Mutex<TransportStats>);
 
@@ -135,9 +139,13 @@ fn the_transport_and_the_egress_worker_follow_the_encoder_target() {
     let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000)));
     let egress = EgressHandles::for_session(2_000, 6_000_000);
 
-    let applied = run_loop_with(transport.clone(), bounds, egress.clone(), |values| {
-        values.len() == 100
-    });
+    let applied = run_loop_with(
+        transport.clone(),
+        BalancerAlgorithm::Adaptive,
+        bounds,
+        egress.clone(),
+        |values| values.len() == 100,
+    );
 
     let mut steps = applied.clone();
     steps.dedup();
@@ -154,17 +162,124 @@ fn the_transport_and_the_egress_worker_follow_the_encoder_target() {
     );
 }
 
+#[test]
+fn the_balancer_is_told_what_became_of_the_media() {
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+    egress.ring.push(&[0x47; 1_316], 1_000);
+    egress.down.store(true, Ordering::Relaxed);
+    let packets = DeliveryStats {
+        connection: 6,
+        sent_pkts: 1,
+        retransmitted_pkts: 2,
+        acked_pkts: 3,
+        dropped_pkts: 4,
+        oldest_unacked_ms: 5,
+    };
+    let mut stats = TransportStats {
+        delivery: Some(packets),
+        ..pressure()
+    };
+
+    assert_eq!(
+        delivery_reading(&stats, &egress, 1_750),
+        Some(Delivery {
+            connection: 6,
+            held: true,
+            backlog_ms: 750,
+            oldest_unacked_ms: 5,
+            sent_pkts: 1,
+            retransmitted_pkts: 2,
+            acked_pkts: 3,
+            dropped_pkts: 4,
+        })
+    );
+    stats.delivery = None;
+    assert_eq!(delivery_reading(&stats, &egress, 1_750), None);
+}
+
+#[test]
+fn a_dead_link_costs_no_bitrate_and_a_slow_one_does() {
+    // Nothing is acknowledged and the oldest packet is two seconds old, which reads
+    // the same for a cut and for a line that can't keep up. The held egress is what
+    // tells them apart.
+    let waiting = || {
+        Arc::new(SimulatedTransport(Mutex::new(TransportStats {
+            rtt_ms: 20.0,
+            send_buf_pkts: Some(1_000),
+            delivery: Some(DeliveryStats {
+                sent_pkts: 5_000,
+                acked_pkts: 4_000,
+                oldest_unacked_ms: 2_000,
+                ..DeliveryStats::default()
+            }),
+            ..pressure()
+        })))
+    };
+    let last_after = |held: bool| {
+        let egress = EgressHandles::for_session(2_000, 6_000_000);
+        egress.down.store(held, Ordering::Relaxed);
+        let applied = run_loop_with(
+            waiting(),
+            BalancerAlgorithm::Aimd,
+            Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000))),
+            egress,
+            |values| values.len() == 100,
+        );
+        *applied.last().unwrap()
+    };
+
+    assert_eq!(last_after(true), 6_000, "the egress holds the media back");
+    assert!(last_after(false) < 6_000, "the link is too slow");
+}
+
+#[test]
+fn the_link_shape_is_the_one_the_session_connects_with() {
+    let cfg = TransportConfig::loopback(9_000).with_latency_ms(4_000);
+    assert_eq!(
+        LinkShape::of(&cfg),
+        LinkShape {
+            latency_ms: 4_000,
+            packet_bytes: PAYLOAD_FULL as i32
+        }
+    );
+    // The muxer's 1316 bytes leave as 1128 and 188, so a packet counts for half.
+    let reduced = cfg.with_latency_max_ms(2_500).reduced_packet_size();
+    assert_eq!(
+        LinkShape::of(&reduced),
+        LinkShape {
+            latency_ms: 2_500,
+            packet_bytes: 658
+        }
+    );
+}
+
+#[test]
+fn a_packet_is_counted_as_small_as_error_correction_makes_it() {
+    let mut cfg = TransportConfig::loopback(9_000);
+    cfg.fec = Some("fec,cols:10,rows:5".to_owned());
+    cfg.receiver_supports_fec = true;
+    assert!(cfg.effective_payload_size() < PAYLOAD_FULL);
+    assert_eq!(LinkShape::of(&cfg).packet_bytes, 658);
+}
+
 fn run_loop(
     transport: Arc<SimulatedTransport>,
     bounds: Arc<LiveBitrateBounds>,
     finished: impl FnMut(&[u32]) -> bool,
 ) -> Vec<u32> {
     let egress = EgressHandles::for_session(2_000, 6_000_000);
-    run_loop_with(transport, bounds, egress, finished)
+    run_loop_with(
+        transport,
+        BalancerAlgorithm::Adaptive,
+        bounds,
+        egress,
+        finished,
+    )
 }
 
 fn run_loop_with(
     transport: Arc<dyn Transport>,
+    algo: BalancerAlgorithm,
     bounds: Arc<LiveBitrateBounds>,
     egress: EgressHandles,
     mut finished: impl FnMut(&[u32]) -> bool,
@@ -174,12 +289,7 @@ fn run_loop_with(
         .property("bitrate", 6_000_u32)
         .build()
         .unwrap();
-    let cfg = bitrate_config(
-        &Config::default(),
-        1_000,
-        6_000,
-        BalancerAlgorithm::Adaptive,
-    );
+    let cfg = bitrate_config(&Config::default(), 1_000, 6_000, algo);
     let runner = BalancerRunner::new(&cfg, None, 2_000, PAYLOAD_FULL as i32).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let mut applied = Vec::new();

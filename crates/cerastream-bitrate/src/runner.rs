@@ -4,7 +4,7 @@
 
 use crate::adaptive::Adaptive;
 use crate::aimd::Aimd;
-use crate::balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput};
+use crate::balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput, Delivery};
 use crate::config::{kbps_to_bps, BalancerConfig, Config};
 use crate::fixed::Fixed;
 
@@ -39,11 +39,11 @@ impl BalancerState {
         }
     }
 
-    fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
+    fn step(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) -> BalancerOutput {
         match self {
             Self::Adaptive(b) => b.step(input),
             Self::Fixed(b) => b.step(input),
-            Self::Aimd(b) => b.step(input),
+            Self::Aimd(b) => b.step_with_delivery(input, delivery),
         }
     }
 }
@@ -94,14 +94,27 @@ impl BalancerRunner {
     }
 
     pub fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.state.step(input)
+        self.state.step(input, None)
     }
 
-    /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops state).
+    /// [`Self::step`] with the sender's account of its packets. Only `aimd` reads it.
+    pub fn step_with_delivery(
+        &mut self,
+        input: &BalancerInput,
+        delivery: Option<&Delivery>,
+    ) -> BalancerOutput {
+        self.state.step(input, delivery)
+    }
+
+    /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops
+    /// state). `aimd` keeps what it knows about the line.
     pub fn update_bounds(&mut self, min_bitrate_bps: i32, max_bitrate_bps: i32) {
         self.config.min_bitrate = min_bitrate_bps;
         self.config.max_bitrate = max_bitrate_bps;
-        self.state = BalancerState::new(self.kind, &self.config);
+        match &mut self.state {
+            BalancerState::Aimd(aimd) => aimd.set_bounds(min_bitrate_bps, max_bitrate_bps),
+            state => *state = BalancerState::new(self.kind, &self.config),
+        }
     }
 
     #[must_use]

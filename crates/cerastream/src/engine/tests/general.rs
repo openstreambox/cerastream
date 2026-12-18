@@ -36,6 +36,7 @@ use cerastream_core::sources::DeliverableModes;
 use crate::engine::audio::ResolvedAudioDevice;
 use crate::engine::devices::no_deliverable_verdict;
 use crate::engine::egress::EgressHandles;
+use crate::engine::pipeline::LinkShape;
 
 use super::{
     advertised_features, build_encode_tail_spec, caps_for, capture_intent_from_pipeline,
@@ -3360,7 +3361,8 @@ async fn passthrough_bus_watch_alive_without_a_bitrate_thread() {
     let transport: Arc<dyn Transport> = Arc::new(StubTransport);
     let mut session = Session::fake_passthrough(transport);
     let gst_bus = session.pipeline.bus().expect("pipeline bus");
-    engine.spawn_threads(&mut session, BalancerAlgorithm::Adaptive);
+    let link = LinkShape::of(&TransportConfig::loopback(9000));
+    engine.spawn_threads(&mut session, BalancerAlgorithm::Adaptive, link);
 
     assert!(
         session.bitrate_thread.is_none(),
