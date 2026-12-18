@@ -37,17 +37,6 @@ fn defaults_match_ceracoder_config_init_defaults() {
 
     assert_eq!(cfg.aimd.incr_step, 50);
     assert!(cfg.aimd.decr_mult > 0.74 && cfg.aimd.decr_mult < 0.76);
-    assert!(!cfg.aimd.bdp_threshold, "ceracoder's fixed threshold");
-}
-
-#[test]
-fn aimd_bdp_threshold_reads_from_ini_and_toml() {
-    let ini = Config::from_ini_str("[aimd]\nbdp_threshold = true\n").expect("INI parse");
-    assert!(ini.aimd.bdp_threshold);
-    let toml = Config::from_toml_str("[aimd]\nbdp_threshold = true\n").expect("TOML parse");
-    assert_eq!(ini.aimd, toml.aimd);
-    let err = Config::from_ini_str("[aimd]\nbdp_threshold = maybe\n").expect_err("not a bool");
-    assert!(format!("{err:?}").contains("aimd.bdp_threshold"), "{err:?}");
 }
 
 // Transcribed from test_integration.c:test_config_bitrate_conversion.

@@ -2,8 +2,12 @@ use super::*;
 use crate::engine::bitrate_bounds::{BitrateBounds, STANDBY_BITRATE_FLOOR_KBPS};
 use crate::engine::egress::EgressHandles;
 use crate::engine::encode::set_encoder_bitrate;
+use crate::engine::pipeline::{delivery_reading, LinkShape};
+use cerastream_bitrate::Delivery;
 use cerastream_hal::BitrateUnit;
-use cerastream_transport::{TransportConfig, TransportError, TransportStats, PAYLOAD_FULL};
+use cerastream_transport::{
+    DeliveryStats, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL,
+};
 
 /// A local socket whose congestion the test sets, and which records every SRT
 /// pacing floor the loop hands it.
@@ -247,6 +251,106 @@ fn the_egress_worker_follows_the_encoder_target() {
     );
 }
 
+#[test]
+fn the_balancer_is_told_what_became_of_the_media() {
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+    egress.ring.push(&[0x47; 1_316], 1_000);
+    egress.down.store(true, Ordering::Relaxed);
+    let packets = DeliveryStats {
+        connection: 6,
+        sent_pkts: 1,
+        retransmitted_pkts: 2,
+        acked_pkts: 3,
+        dropped_pkts: 4,
+        oldest_unacked_ms: 5,
+    };
+    let mut stats = TransportStats {
+        delivery: Some(packets),
+        ..pressure()
+    };
+
+    assert_eq!(
+        delivery_reading(&stats, &egress, 1_750),
+        Some(Delivery {
+            connection: 6,
+            held: true,
+            backlog_ms: 750,
+            oldest_unacked_ms: 5,
+            sent_pkts: 1,
+            retransmitted_pkts: 2,
+            acked_pkts: 3,
+            dropped_pkts: 4,
+        })
+    );
+    stats.delivery = None;
+    assert_eq!(delivery_reading(&stats, &egress, 1_750), None);
+}
+
+#[test]
+fn a_dead_link_costs_no_bitrate_and_a_slow_one_does() {
+    // Nothing is acknowledged and the oldest packet is two seconds old, which reads
+    // the same for a cut and for a line that can't keep up. The held egress is what
+    // tells them apart.
+    let waiting = || {
+        Arc::new(SimulatedTransport::new(TransportStats {
+            rtt_ms: 20.0,
+            send_buf_pkts: Some(1_000),
+            delivery: Some(DeliveryStats {
+                sent_pkts: 5_000,
+                acked_pkts: 4_000,
+                oldest_unacked_ms: 2_000,
+                ..DeliveryStats::default()
+            }),
+            ..pressure()
+        }))
+    };
+    let last_after = |held: bool| {
+        let egress = EgressHandles::for_session(2_000, 6_000_000);
+        egress.down.store(held, Ordering::Relaxed);
+        let applied = run_loop_with(
+            BalancerAlgorithm::Aimd,
+            waiting(),
+            Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000))),
+            egress,
+            |values| values.len() == 100,
+        );
+        *applied.last().unwrap()
+    };
+
+    assert_eq!(last_after(true), 6_000, "the egress holds the media back");
+    assert!(last_after(false) < 6_000, "the link is too slow");
+}
+
+#[test]
+fn the_link_shape_is_the_one_the_session_connects_with() {
+    let cfg = TransportConfig::loopback(9_000).with_latency_ms(4_000);
+    assert_eq!(
+        LinkShape::of(&cfg),
+        LinkShape {
+            latency_ms: 4_000,
+            packet_bytes: PAYLOAD_FULL as i32
+        }
+    );
+    // The muxer's 1316 bytes leave as 1128 and 188, so a packet counts for half.
+    let reduced = cfg.with_latency_max_ms(2_500).reduced_packet_size();
+    assert_eq!(
+        LinkShape::of(&reduced),
+        LinkShape {
+            latency_ms: 2_500,
+            packet_bytes: 658
+        }
+    );
+}
+
+#[test]
+fn a_packet_is_counted_as_small_as_error_correction_makes_it() {
+    let mut cfg = TransportConfig::loopback(9_000);
+    cfg.fec = Some("fec,cols:10,rows:5".to_owned());
+    cfg.receiver_supports_fec = true;
+    assert!(cfg.effective_payload_size() < PAYLOAD_FULL);
+    assert_eq!(LinkShape::of(&cfg).packet_bytes, 658);
+}
+
 /// Production's loop with the real runner and an `x264enc`, both started at the
 /// bounds the test installs, exactly as `spawn_threads` seeds them.
 fn run_loop(
@@ -306,30 +410,49 @@ fn run_loop_with(
 #[test]
 fn live_ceiling_edits_preserve_backoff() {
     for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
+        // Given: an empty line whose round trip the controller has seen.
         let mut stats = pressure();
-        stats.rtt_ms = 700.0;
+        stats.rtt_ms = 40.0;
+        stats.send_buf_pkts = Some(1);
         let transport = Arc::new(SimulatedTransport::new(stats));
         let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 6_000)));
+        let mut cut_at = None;
+
+        // When: a queue forces a cut, and the bounds are edited three times while
+        // that cut is still in effect.
         let applied = run_loop(
             algorithm,
             Arc::clone(&transport),
             Arc::clone(&bounds),
             |values| {
-                match values.len() {
-                    1 => {
-                        // RTT has fallen, but the queue is still full. Lower the cap
-                        // while the first decrease is still in effect.
-                        transport.stats.lock().rtt_ms = 300.0;
-                        bounds.set(BitrateBounds::new(300, 4_000));
-                    }
-                    2 => bounds.set(BitrateBounds::new(300, 8_000)),
-                    3 => bounds.set(BitrateBounds::new(1_250, 8_000)),
+                if values.len() == 5 {
+                    let mut stats = transport.stats.lock();
+                    stats.rtt_ms = 700.0;
+                    stats.send_buf_pkts = Some(1_000);
+                }
+                if cut_at.is_none() && values.last() < Some(&4_000) {
+                    cut_at = Some(values.len());
+                    transport.stats.lock().rtt_ms = 300.0;
+                }
+                match cut_at.map(|at| values.len() - at) {
+                    Some(0) => bounds.set(BitrateBounds::new(300, 4_000)),
+                    Some(1) => bounds.set(BitrateBounds::new(300, 8_000)),
+                    Some(2) => bounds.set(BitrateBounds::new(1_250, 8_000)),
                     _ => {}
                 }
-                values.len() == 4
+                // Without a cut the loop ends as well, and the test fails below.
+                cut_at.is_some_and(|at| values.len() == at + 3) || values.len() == 500
             },
         );
-        assert_eq!(applied, [300, 300, 300, 1_250], "{algorithm:?}");
+
+        // Then: no edit undoes the cut, and only the raised minimum lifts the rate.
+        let cut = cut_at.unwrap_or_else(|| panic!("{algorithm:?} never cut: {applied:?}"));
+        let rate = applied[cut - 1];
+        assert_eq!(
+            applied[cut..],
+            [rate, rate, rate.max(1_250)],
+            "{algorithm:?}"
+        );
         assert_eq!(*transport.floors.lock(), pacing_floors(&applied));
     }
 }

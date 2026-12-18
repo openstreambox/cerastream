@@ -16,14 +16,17 @@ fn widening_an_inactive_ceiling_preserves_feedback_and_deadlines() {
             pkt_loss_total: 0,
             pkt_retrans_total: 0,
         };
-        for _ in 0..100 {
+        for step in 0..100 {
             sample.timestamp += 20;
             sample.pkt_loss_total += 1;
+            // A queue builds after the empty line has been seen.
+            sample.rtt = if step < 10 { 40.0 } else { 400.0 };
             control.step(&sample);
         }
         let mut edited = control.clone();
         edited.retune(300_000, 8_000_000);
         sample.buffer_size = 1;
+        sample.rtt = 40.0;
         for _ in 0..100 {
             sample.timestamp += 20;
             let expected = control.step(&sample);

@@ -22,7 +22,6 @@ use cerastream_ipc::messages::{
     BalancerAlgorithm, StartParams, StartResult, StopResult, StreamState,
 };
 use cerastream_ipc::start_attempt::{StartAttemptId, StartConnection};
-use cerastream_transport::PAYLOAD_FULL;
 
 use super::audio::audio_actuator_loop;
 use super::audio_meter::mode::meter_mode_for;
@@ -34,7 +33,7 @@ use super::egress::{egress_loop, EgressWorker};
 use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::mic_routes::BoundAudio;
-use super::pipeline::{bitrate_config, bitrate_loop, bus_loop};
+use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, LinkShape};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
@@ -712,17 +711,10 @@ impl Engine {
             let cfg = self.cfg.lock().clone();
             let live = session.bounds.get();
             let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
-            let mut runner = BalancerRunner::new(
-                &bitrate_cfg,
-                None,
-                cfg.srt.latency as i32,
-                PAYLOAD_FULL as i32,
-            )
-            .expect("balancer algorithm is a known kind");
-            runner.set_send_path(
-                session.transport_cfg.resolve_latency().applied,
-                super::egress::mean_packet_bytes(session.transport_cfg.effective_payload_size()),
-            );
+            let link = LinkShape::of(&session.transport_cfg);
+            let runner =
+                BalancerRunner::new(&bitrate_cfg, None, link.latency_ms, link.packet_bytes)
+                    .expect("balancer algorithm is a known kind");
 
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;

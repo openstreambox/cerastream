@@ -7,7 +7,7 @@
 
 use crate::adaptive::Adaptive;
 use crate::aimd::Aimd;
-use crate::balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput};
+use crate::balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput, Delivery};
 use crate::config::{kbps_to_bps, BalancerConfig, Config};
 use crate::fixed::Fixed;
 
@@ -42,11 +42,11 @@ impl BalancerState {
         }
     }
 
-    fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
+    fn step(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) -> BalancerOutput {
         match self {
             Self::Adaptive(b) => b.step(input),
             Self::Fixed(b) => b.step(input),
-            Self::Aimd(b) => b.step(input),
+            Self::Aimd(b) => b.step_with_delivery(input, delivery),
         }
     }
 }
@@ -56,8 +56,6 @@ pub struct BalancerRunner {
     kind: BalancerKind,
     config: BalancerConfig,
     state: BalancerState,
-    /// [`Aimd::set_send_path`], reapplied whenever the controller is rebuilt.
-    send_path: Option<(i32, i32)>,
 }
 
 impl BalancerRunner {
@@ -89,19 +87,26 @@ impl BalancerRunner {
             aimd_decr_mult: cfg.aimd.decr_mult,
             aimd_incr_interval: cfg.aimd.incr_interval,
             aimd_decr_interval: cfg.aimd.decr_interval,
-            aimd_bdp_threshold: cfg.aimd.bdp_threshold,
         };
 
         Ok(Self {
             kind,
             state: BalancerState::new(kind, &config),
             config,
-            send_path: None,
         })
     }
 
     pub fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.state.step(input)
+        self.state.step(input, None)
+    }
+
+    /// [`Self::step`] with the sender's account of its packets. Only `aimd` reads it.
+    pub fn step_with_delivery(
+        &mut self,
+        input: &BalancerInput,
+        delivery: Option<&Delivery>,
+    ) -> BalancerOutput {
+        self.state.step(input, delivery)
     }
 
     /// Change the limits of a running controller without discarding its
@@ -111,38 +116,27 @@ impl BalancerRunner {
         self.config.max_bitrate = max;
         match &mut self.state {
             BalancerState::Adaptive(b) => b.retune(min, max),
-            BalancerState::Aimd(b) => b.retune(min, max),
+            BalancerState::Aimd(b) => b.set_bounds(min, max),
             BalancerState::Fixed(b) => *b = Fixed::new(&self.config),
         }
     }
 
-    /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops state).
+    /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops
+    /// state). `aimd` keeps what it knows about the line.
     /// The baselines of SRT's cumulative loss and retransmit totals are kept: they
     /// belong to the socket, and a rebuilt controller reading them from zero would
     /// take the socket's whole loss history for loss in its first interval.
     pub fn update_bounds(&mut self, min_bitrate_bps: i32, max_bitrate_bps: i32) {
         self.config.min_bitrate = min_bitrate_bps;
         self.config.max_bitrate = max_bitrate_bps;
-        let old = std::mem::replace(&mut self.state, BalancerState::new(self.kind, &self.config));
-        if let (BalancerState::Adaptive(new), BalancerState::Adaptive(old)) =
-            (&mut self.state, &old)
-        {
-            new.keep_counter_baselines(old);
-        }
-        self.apply_send_path();
-    }
-
-    /// The session's applied latency and mean bytes per SRT packet, for AIMD's
-    /// send-buffer threshold. The other controllers keep the configured values.
-    pub fn set_send_path(&mut self, latency_ms: i32, mean_pkt_bytes: i32) {
-        self.send_path = Some((latency_ms, mean_pkt_bytes));
-        self.apply_send_path();
-    }
-
-    fn apply_send_path(&mut self) {
-        if let (Some((latency, bytes)), BalancerState::Aimd(b)) = (self.send_path, &mut self.state)
-        {
-            b.set_send_path(latency, bytes);
+        match &mut self.state {
+            BalancerState::Adaptive(b) => {
+                let mut new = Adaptive::new(&self.config);
+                new.keep_counter_baselines(b);
+                *b = new;
+            }
+            BalancerState::Aimd(b) => b.set_bounds(min_bitrate_bps, max_bitrate_bps),
+            BalancerState::Fixed(b) => *b = Fixed::new(&self.config),
         }
     }
 
@@ -150,10 +144,13 @@ impl BalancerRunner {
     /// rate the link carried rather than from the ceiling.
     pub fn resume(&mut self, min_bps: i32, max_bps: i32, seed_bps: Option<i32>, ts: u64) {
         self.update_bounds(min_bps, max_bps);
-        let Some(bps) = seed_bps else { return };
         match &mut self.state {
-            BalancerState::Adaptive(b) => b.seed(bps, ts),
-            BalancerState::Aimd(b) => b.seed(bps, ts),
+            BalancerState::Adaptive(b) => {
+                if let Some(bps) = seed_bps {
+                    b.seed(bps, ts);
+                }
+            }
+            BalancerState::Aimd(b) => b.resume(seed_bps, ts),
             BalancerState::Fixed(_) => {}
         }
     }

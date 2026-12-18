@@ -28,12 +28,11 @@ incr_interval  = 500     # ms
 decr_interval  = 200     # ms
 loss_threshold = 0.5     # 0.0..=1.0
 
-[aimd]
-incr_step     = 50       # Kbps
-decr_mult     = 0.75     # (0.0, 1.0]
-incr_interval = 500      # ms
-decr_interval = 200      # ms
-bdp_threshold = false    # scale the send-buffer threshold with rate x RTT
+[aimd]                   # crates/cerastream-bitrate/README.md, "aimd"
+incr_step     = 50       # Kbps   smallest growth step near the ceiling
+decr_mult     = 0.75     # (0.0, 1.0]   counts where below 0.7
+incr_interval = 500      # ms     least pause between those steps
+decr_interval = 200      # ms     counts where above 700
 
 [ipc]                    # ADR-0002 §3
 socket_dir = "/run/cerastream"   # control.sock only
@@ -50,14 +49,10 @@ mode = "manual"          # manual | auto
 hardware = "rk3588"      # rk3588 | n100 | generic; jetson is DEFERRED — not currently planned
 ```
 
-`[general] [srt] [adaptive] [aimd]` are carried 1:1 from ceracoder. `[ipc]`,
+`[general] [srt] [adaptive]` are carried 1:1 from ceracoder; `[aimd]` keeps its keys and
+defaults, with the meanings given above. `[ipc]`,
 `[preview]`, `[switching]`, and `[platform]` are new cerastream sections with the
-defaults shown. One key is new in a ceracoder section: `aimd.bdp_threshold`, off by
-default. On, AIMD's send-buffer threshold is about 1.5 x the packets in flight at the
-current rate and path RTT (never below ceracoder's 100 packets, never above
-`latency / 3` worth of data) instead of a fixed 100 packets, which reads any path with
-more than about 1 Mbit in flight as congested. See the deviations in
-`crates/cerastream-bitrate/README.md`.
+defaults shown.
 
 ### `[platform] hardware` — engine platform selector
 

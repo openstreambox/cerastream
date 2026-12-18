@@ -136,11 +136,6 @@ pub struct AimdConfig {
     pub decr_mult: f64,
     pub incr_interval: u32,
     pub decr_interval: u32,
-    /// Scale the send-buffer congestion threshold with rate x RTT instead of
-    /// ceracoder's fixed 100 packets. Off by default, and then not written out, so a
-    /// migrated ceracoder config serializes as before.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub bdp_threshold: bool,
 }
 
 impl Default for AimdConfig {
@@ -150,7 +145,6 @@ impl Default for AimdConfig {
             decr_mult: DEF_AIMD_DECR_MULT,
             incr_interval: DEF_AIMD_INCR_INT,
             decr_interval: DEF_AIMD_DECR_INT,
-            bdp_threshold: false,
         }
     }
 }

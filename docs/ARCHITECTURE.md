@@ -28,7 +28,7 @@ The workspace contains at most six crates. Each owns a single, named concern.
 | `cerastream-core` | lib | Pipeline orchestration, reusable source-leg builders, shared source registry, and the appsink callback. |
 | `cerastream-hal` | lib | Hardware abstraction: selects the encoder element at startup (`mpph265enc`, `nvv4l2h265enc`, `qsvh265enc`, `x264enc`, …) from static layers chosen by one `match`; no runtime registration, no dynamic plugin loading, no capability negotiation. |
 | `cerastream-transport` | lib | The `Transport` trait and its concrete impls (`SrtDirect`, `SrtlaFeed`, `Rtmp`, and `Rist` — a librist simple-profile sender behind the non-default `rist` feature, uninhabited otherwise). Owns the hand-rolled `bindgen` libsrt + librist FFI. See ADR-0001. |
-| `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder (one deliberate deviation, listed in the crate README). Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
+| `cerastream-bitrate` | lib | The 20 ms bitrate-control loop: adaptive and fixed balancers ported from ceracoder, and an AIMD controller that tells a full line from an interrupted one. Reads `TransportStats` from `dyn Transport`; writes `bitrate` back to the encoder element. |
 | `cerastream-ipc` | lib | JSON-RPC 2.0 / NDJSON server over `/run/cerastream/control.sock`. See ADR-0002. |
 | `cerastream` | bin | Entry point: parses config, wires crates, starts `cerastream.service`. |
 

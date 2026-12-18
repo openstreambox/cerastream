@@ -112,12 +112,6 @@ fn apply(cfg: &mut Config, section: &str, key: &str, value: &str, errs: &mut Val
             value,
             errs,
         ),
-        ("aimd", "bdp_threshold") => set_bool(
-            &mut cfg.aimd.bdp_threshold,
-            "aimd.bdp_threshold",
-            value,
-            errs,
-        ),
 
         // cerastream-only sections also migrate 1:1 if a legacy file carries them.
         ("ipc", "socket_dir") => cfg.ipc.socket_dir = value.to_string(),

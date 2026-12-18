@@ -25,8 +25,11 @@ fn quiet(timestamp: u64) -> BalancerInput {
     }
 }
 
-/// Drive the controller down to about `target` bps with a congested link.
+/// Drive the controller down to about `target` bps with a congested link, after the
+/// empty one has been seen.
 fn run_down(control: &mut BalancerRunner, target: i32, ts: &mut u64) {
+    *ts += 20;
+    control.step(&quiet(*ts));
     for _ in 0..10_000 {
         *ts += 20;
         let out = control.step(&BalancerInput {
@@ -64,7 +67,7 @@ fn standby_exit_resumes_at_previous_rate() {
         // No growth inside one interval of the seed.
         let mut last = first;
         let deadline = ts + INTERVAL_MS;
-        while ts + 20 <= deadline {
+        while ts + 20 < deadline {
             ts += 20;
             let out = control.step(&quiet(ts)).new_bitrate;
             assert!(
@@ -82,13 +85,16 @@ fn standby_exit_resumes_at_previous_rate() {
             if out > last {
                 raises += 1;
             }
+            assert!(
+                f64::from(out) <= f64::from(last) * 1.25 + 100_000.0,
+                "{balancer:?}: jumped from {last} to {out}"
+            );
             last = out;
         }
         assert!(
             raises <= 10,
             "{balancer:?}: {raises} raises in 10 intervals"
         );
-        assert!(last < 10_000_000, "{balancer:?}: jumped to the ceiling");
     }
 }
 

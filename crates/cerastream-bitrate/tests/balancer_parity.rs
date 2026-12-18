@@ -3,18 +3,17 @@
 // Copyright (C) 2026 CERALIVE
 //! Parity tests transcribed 1:1 from ceracoder `tests/test_balancer.c`.
 //!
-//! Every registered cmocka case in that file is reproduced here against the Rust port,
-//! preserving the exact network-condition sequences and assertions. The map below is the
-//! coverage proof: all 8 registered cases (see `test_balancer.c` `main()`/`cmocka_unit_test`)
-//! are present.
+//! The cmocka cases in that file for the ported balancers are reproduced here against the
+//! Rust port, preserving the exact network-condition sequences and assertions. The map below
+//! is the coverage proof. Of the 8 registered cases (see `test_balancer.c`
+//! `main()`/`cmocka_unit_test`) the two for `aimd` are missing: that balancer is no port any
+//! more, and `aimd.rs` covers it.
 //!
 //! | cmocka case (test_balancer.c)            | cargo test (this file)             |
 //! |------------------------------------------|------------------------------------|
 //! | test_adaptive_recovers_on_good_network   | adaptive_recovers_on_good_network  |
 //! | test_adaptive_decreases_on_congestion    | adaptive_decreases_on_congestion   |
 //! | test_fixed_maintains_constant_bitrate    | fixed_maintains_constant_bitrate   |
-//! | test_aimd_additive_increase              | aimd_additive_increase             |
-//! | test_aimd_multiplicative_decrease        | aimd_multiplicative_decrease       |
 //! | test_balancer_respects_bounds            | balancer_respects_bounds           |
 //! | test_packet_loss_triggers_reduction      | packet_loss_triggers_reduction     |
 //! | test_min_equals_max_fixed_range          | min_equals_max_fixed_range         |
@@ -134,77 +133,6 @@ fn fixed_maintains_constant_bitrate() {
     input.buffer_size = 200;
     input.rtt = 600.0;
     assert_eq!(runner.step(&input).new_bitrate, expected_bitrate);
-}
-
-#[test]
-fn aimd_additive_increase() {
-    let mut cfg = Config {
-        min_bitrate: 500,
-        max_bitrate: 6000,
-        balancer: BalancerKind::Aimd,
-        ..Config::default()
-    };
-    cfg.aimd.incr_step = 100;
-    let mut runner = runner(&cfg);
-
-    let mut input = BalancerInput {
-        buffer_size: 10,
-        rtt: 30.0,
-        send_rate_mbps: 5.0,
-        timestamp: 1000,
-        pkt_loss_total: 0,
-        pkt_retrans_total: 0,
-    };
-
-    let mut prev_output = runner.step(&input);
-
-    for _ in 0..5 {
-        input.timestamp += 500;
-        let output = runner.step(&input);
-
-        let diff = output.new_bitrate - prev_output.new_bitrate;
-        if diff > 0 {
-            assert!((50_000..=150_000).contains(&diff));
-        }
-        prev_output = output;
-    }
-}
-
-#[test]
-fn aimd_multiplicative_decrease() {
-    let mut cfg = Config {
-        min_bitrate: 500,
-        max_bitrate: 6000,
-        balancer: BalancerKind::Aimd,
-        ..Config::default()
-    };
-    cfg.aimd.decr_mult = 0.75;
-    let mut runner = runner(&cfg);
-
-    let mut input = BalancerInput {
-        buffer_size: 10,
-        rtt: 30.0,
-        send_rate_mbps: 5.0,
-        timestamp: 1000,
-        pkt_loss_total: 0,
-        pkt_retrans_total: 0,
-    };
-
-    for _ in 0..10 {
-        input.timestamp += 500;
-        runner.step(&input);
-    }
-
-    let high_bitrate = runner.step(&input).new_bitrate;
-
-    input.buffer_size = 200;
-    input.rtt = 500.0;
-    input.timestamp += 250;
-
-    let low_output = runner.step(&input);
-
-    let ratio = f64::from(low_output.new_bitrate) / f64::from(high_bitrate);
-    assert!((0.60..=0.85).contains(&ratio));
 }
 
 #[test]

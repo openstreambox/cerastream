@@ -30,6 +30,27 @@ pub struct BalancerOutput {
     pub bs_th3: i32,
 }
 
+/// What the sender knows about its packets beyond [`BalancerInput`]. The counters are
+/// running totals of one connection; a new one starts again at zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Delivery {
+    /// Which connection the counters belong to: any number that a new connection
+    /// changes.
+    pub connection: u64,
+    /// The stream is held back because the peer doesn't answer.
+    pub held: bool,
+    /// Age of the oldest media that waits ahead of the socket, in ms.
+    pub backlog_ms: u64,
+    /// Age of the oldest packet in the socket without an acknowledgement, in ms.
+    pub oldest_unacked_ms: u64,
+    /// Original packets put on the wire.
+    pub sent_pkts: u64,
+    pub retransmitted_pkts: u64,
+    pub acked_pkts: u64,
+    /// Packets the sender gave up on.
+    pub dropped_pkts: u64,
+}
+
 pub trait Balancer {
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput;
 }

@@ -42,9 +42,6 @@ pub struct AimdConfig {
     pub decr_mult: f64,
     pub incr_interval: i32,
     pub decr_interval: i32,
-    /// Scale the send-buffer threshold with rate x RTT. Off keeps ceracoder's fixed
-    /// 100 packets.
-    pub bdp_threshold: bool,
 }
 
 impl Default for AimdConfig {
@@ -54,7 +51,6 @@ impl Default for AimdConfig {
             decr_mult: 0.75,
             incr_interval: 500,
             decr_interval: 200,
-            bdp_threshold: false,
         }
     }
 }
@@ -98,6 +94,4 @@ pub struct BalancerConfig {
     pub aimd_decr_mult: f64,
     pub aimd_incr_interval: i32,
     pub aimd_decr_interval: i32,
-    /// See [`AimdConfig::bdp_threshold`].
-    pub aimd_bdp_threshold: bool,
 }

@@ -1,6 +1,6 @@
 [package]
 name = "cerastream-bitrate"
-description = "The 20 ms bitrate-control loop: adaptive, AIMD, and fixed balancers ported from ceracoder. Reads transport stats, writes encoder bitrate. Decoupled from libsrt."
+description = "The 20 ms bitrate-control loop: adaptive and fixed balancers ported from ceracoder, and an AIMD controller that tells a full line from an interrupted one. Reads transport stats, writes encoder bitrate. Decoupled from libsrt."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
