@@ -45,15 +45,17 @@ reached in practice became reachable. The next two deviations close them:
 **`adaptive`: no increase while a decrease condition holds.** The C controller checks the
 increase last, so it reaches it whenever a decrease is due but its deadline is still closed.
 After a heavy cut, a queue that stays above `bs_th2` could then raise the rate on the next
-step. Here an increase also needs every decrease condition (`bs_th1`, `bs_th2`, `rtt_th_max`,
-`srt_latency / 5`, loss) to be clear.
+step. Here an increase also needs every decrease condition (`bs_th1`, `bs_th2`, `bs_th3`,
+`rtt_th_max`, `srt_latency / 5`, `srt_latency / 3`, loss) to be clear, including the
+emergency ones at the floor, where they cannot cut any further.
 
 **`adaptive`: a light cut does not hold back a heavy one.** The C controller has one decrease
 deadline. A light cut set it 200 ms ahead, so a loss burst right after it could decay below
 the loss threshold before the heavy cut was allowed. Here the heavy cut has its own deadline,
 moved only by heavy cuts and the floor; the light deadline is never earlier than it.
 
-Both only change the output in congested steps. The eight cmocka cases are unchanged.
+Both change only the decisions made in congested steps; a later clean step can still differ
+because it starts from the state those decisions left. The eight cmocka cases are unchanged.
 [`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) covers all three deviations.
 
 Two structural notes that are *not* behaviour changes:
