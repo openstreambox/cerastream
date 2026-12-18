@@ -431,6 +431,12 @@ fn build_pipewire_capture_bridge(
     source_factory: Arc<AudioSourceFactory>,
 ) -> Result<gst::Pipeline, EngineError> {
     let pipeline = gst::Pipeline::new();
+    // Left alone, pipewiresrc provides this pipeline's clock, which follows the
+    // ticks of the capture graph. The HDMI card stops ticking while its signal is
+    // gone, so that clock returns behind system time by the length of the gap. The
+    // buffers carry system time, so they would be held back by that much for good,
+    // and all but a few would be lost.
+    pipeline.use_clock(Some(&gst::SystemClock::obtain()));
     let source = source_factory(source_spec)?;
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
@@ -1070,6 +1076,44 @@ mod failure_log_tests {
             assert!(seen.iter().all(|spec| spec.factory == expected_factory));
             let _ = pipeline.set_state(gst::State::Null);
         }
+    }
+
+    #[test]
+    fn capture_bridge_never_runs_on_the_clock_of_its_source() {
+        if gst::init().is_err()
+            || [
+                "audiotestsrc",
+                "audioconvert",
+                "audioresample",
+                "capsfilter",
+                "interaudiosink",
+            ]
+            .into_iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+        {
+            eprintln!("SKIP capture bridge clock: GStreamer test factories unavailable");
+            return;
+        }
+
+        let factory: Arc<AudioSourceFactory> = Arc::new(|_| {
+            let source = make("audiotestsrc")?;
+            source.set_property("is-live", true);
+            Ok(source)
+        });
+        let spec = ElementSpec::new("pipewiresrc");
+        let bridge = build_pipewire_capture_bridge("test", &spec, factory).expect("bridge");
+
+        let flags = bridge.pipeline_flags();
+        let clock = bridge.pipeline_clock();
+        let _ = bridge.set_state(gst::State::Null);
+
+        // A fixed clock: GStreamer then ignores the one pipewiresrc offers.
+        assert!(flags.contains(gst::PipelineFlags::FIXED_CLOCK));
+        assert_eq!(
+            clock,
+            gst::SystemClock::obtain(),
+            "capture must run on the clock its buffers are stamped with"
+        );
     }
 
     #[test]
