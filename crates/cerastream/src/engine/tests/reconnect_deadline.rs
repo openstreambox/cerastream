@@ -393,11 +393,11 @@ fn a_cut_that_ends_after_the_deadline_keeps_the_socket() {
 
 #[test]
 fn a_held_socket_that_breaks_is_replaced_at_the_next_poll() {
-    // Given: a dead link. libsrt keeps the socket until its peer idle timeout,
-    // then bstats fails on it.
+    // Given: a held socket that libsrt or the receiver closes before the cap,
+    // so bstats fails on it.
     let run = drive(
         |now_ms| {
-            if now_ms < 4_300 {
+            if now_ms < 2_300 {
                 connected(Some(264), Some(37))
             } else {
                 Err(TransportError::NotConnected)
@@ -409,7 +409,7 @@ fn a_held_socket_that_breaks_is_replaced_at_the_next_poll() {
     assert_eq!(
         run,
         Run {
-            first: Some((4_300, REPLACED)),
+            first: Some((2_300, REPLACED)),
             stops: 1,
             starts: 1,
         }
@@ -619,7 +619,7 @@ fn a_probe_reveals_an_uplink_that_came_back_without_waiting_for_the_cap() {
     let drained = super::wait_until(Duration::from_secs(1), || h.link.sent_len() >= pushed);
     let joined = h.shutdown(handle);
     // Then: the cut was probed a few times, never resumed or replaced, and the
-    // first answered probe resumed the original socket long before the 5 s cap.
+    // first answered probe resumed the original socket long before the 3 s cap.
     assert!(alarmed && down_during_cut && resumed && drained && joined);
     assert!((3..=8).contains(&probes), "{probes} probes in a 1.5 s cut");
     assert_eq!(replaced_during_cut, 0);

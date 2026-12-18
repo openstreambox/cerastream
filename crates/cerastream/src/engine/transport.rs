@@ -50,12 +50,14 @@ pub(crate) enum EgressReconnectOutcome {
 }
 
 /// How long a detector-armed episode may keep the original socket past its
-/// reconnect deadline while libsrt still reports it connected. libsrt breaks a
-/// socket that hears nothing from its peer for `SRTO_PEERIDLETIMEO` (5000 ms by
-/// default, and cerastream does not change it), which is what normally ends a
-/// hold on a dead link; this cap only bounds a peer that keeps the session
-/// alive without acknowledging anything.
-pub(crate) const DETECTOR_HOLD_CAP_MS: u64 = 5_000;
+/// reconnect deadline while libsrt still reports it connected. A live receiver
+/// answers the first hold probe that reaches it within a few hundred
+/// milliseconds of the line coming back; a socket still silent 3000 ms after the
+/// alarm is replaced, before libsrt's own `SRTO_PEERIDLETIMEO` (5000 ms by
+/// default, not set by cerastream) would break it. That bounds a dead link, a
+/// restarted receiver and a peer that keeps the session alive without
+/// acknowledging anything to the same replacement point.
+pub(crate) const DETECTOR_HOLD_CAP_MS: u64 = 3_000;
 
 /// What the §3.5 detector saw on the original socket when it declared the
 /// egress down. Only a detector alarm carries one; a hard send failure does not.

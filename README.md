@@ -330,7 +330,7 @@ or replaying already-sent media. A cut that outlasts the deadline no longer repl
 socket libsrt still reports connected: it is held, with one pending media chunk offered
 every 250 ms so the receiver can report the gap once the line is back, and released on
 the same socket when the peer answers. After the deadline a socket whose stats read
-fails is replaced at the next poll, and a silent one 5000 ms after the alarm. Dead links retain bounded reconnection.
+fails is replaced at the next poll, and a silent one 3000 ms after the alarm. Dead links retain bounded reconnection.
 The 200-packet alarm threshold is unchanged; it is a backlog heuristic, not proof
 that libsrt's allocated buffer is full. This fixes the engine amplifying a transient
 interruption into a fatal disconnect, not the unmeasured initial Orange Pi
