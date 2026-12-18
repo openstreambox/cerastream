@@ -59,6 +59,15 @@ const WORKER_IDLE_MS: u64 = 20;
 /// media the worker would send next anyway, so nothing is sent twice.
 const HOLD_PROBE_MS: u64 = 250;
 
+/// The deepest `SRTO_SNDDATA` a probe may take the held socket to. A send that
+/// does not fit the socket's send buffer waits inside libsrt, and a worker waiting
+/// there never reaches the hold cap. cerastream leaves `SRTO_SNDBUF` at libsrt's
+/// default of 8192 packets, so a probe that would pass half of that is skipped.
+/// libsrt drops its own packets older than its drop threshold on every send, so at
+/// the shipped bitrates the backlog of a cut stays far below this and the cut keeps
+/// its probes.
+pub(crate) const HOLD_PROBE_MAX_SND_BUF_PKTS: i32 = 4_096;
+
 /// How long ONE disk-spool replay pass runs before the worker hands the ring's
 /// accumulated tail over to it. NOT a chunk budget — nothing inside a slice caps
 /// throughput — purely the interleave granularity (see [`drain_spool`]).
@@ -422,10 +431,27 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
 /// replaces a socket libsrt has broken. The chunk counts as sent so the ring's
 /// cursor stays in step with libsrt, and the rewind depth grows by its packets
 /// so a later replacement replays it with the rest of the backlog.
+///
+/// A probe is sent only while it fits [`HOLD_PROBE_MAX_SND_BUF_PKTS`], judged on
+/// a fresh `SRTO_SNDDATA` read. Only this thread adds to the socket's send
+/// buffer, so its depth can only fall between that read and the send, and a
+/// probe that fits cannot wait inside libsrt. An unknown depth skips the probe.
 fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut Vec<u8>) {
     let Some(pending) = worker.handles.ring.next_unsent(buf, Duration::ZERO) else {
         return;
     };
+    let packets = i32::try_from(buf.len().div_ceil(worker.payload_size.max(1))).unwrap_or(i32::MAX);
+    let fits = worker
+        .transport
+        .stats()
+        .ok()
+        .and_then(|stats| stats.send_buf_pkts)
+        .is_some_and(|depth| {
+            depth >= 0 && depth.saturating_add(packets) <= HOLD_PROBE_MAX_SND_BUF_PKTS
+        });
+    if !fits {
+        return;
+    }
     if pending.discontinuous {
         mark_chunk_discontinuous(buf);
     }
@@ -434,11 +460,10 @@ fn probe_held_socket(worker: &EgressWorker, alarm: &mut DetectorAlarm, buf: &mut
     }
     worker.handles.ring.commit_sent(pending.seq);
     alarm.probed = true;
-    let packets = buf.len().div_ceil(worker.payload_size.max(1));
-    worker.handles.snd_buf_pkts.fetch_add(
-        i32::try_from(packets).unwrap_or(i32::MAX),
-        Ordering::Relaxed,
-    );
+    worker
+        .handles
+        .snd_buf_pkts
+        .fetch_add(packets, Ordering::Relaxed);
 }
 
 /// Replay the engaged disk spool on the worker thread, interleaved with moving

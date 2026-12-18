@@ -627,3 +627,42 @@ fn a_probe_reveals_an_uplink_that_came_back_without_waiting_for_the_cap() {
     assert_eq!(h.link.stops(), 0);
     assert_eq!(h.link.starts(), 0);
 }
+
+#[test]
+fn a_probe_is_sent_only_while_it_fits_the_send_buffer_bound() {
+    use crate::engine::egress::HOLD_PROBE_MAX_SND_BUF_PKTS;
+    use std::time::{Duration, Instant};
+    gstreamer::init().expect("host GStreamer initialization");
+    // One TS chunk is one SRT packet at the full payload size.
+    for (depth, probed) in [
+        (HOLD_PROBE_MAX_SND_BUF_PKTS - 1, true),
+        (HOLD_PROBE_MAX_SND_BUF_PKTS, false),
+    ] {
+        let h = super::Harness::new(true, None, None);
+        // Given: the production worker, held by the alarm of a silent cut whose
+        // backlog stands at `depth` packets. On a real socket a send that does
+        // not fit the buffer waits inside libsrt, before the hold cap.
+        h.link.feedback_active.store(true, Ordering::Relaxed);
+        h.link.feedback_moving.store(false, Ordering::Relaxed);
+        h.link.set_snd_buf_pkts(depth);
+        let handle = h.spawn_worker();
+        let alarmed = super::wait_until(Duration::from_secs(3), || h.down.load(Ordering::Acquire));
+        // When: media keeps arriving through a cut that outlasts the 1 s deadline.
+        let cut = Instant::now();
+        let mut seed = 0u8;
+        while cut.elapsed() < Duration::from_millis(1_500) {
+            h.ring.push(&super::ts_chunk(seed), h.engine.now_ms());
+            seed = seed.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let probes = h.link.sent_len();
+        let down_during_cut = h.down.load(Ordering::Acquire);
+        let replaced_during_cut = h.link.stops() + h.link.starts();
+        let joined = h.shutdown(handle);
+        // Then: the hold runs either way, and it probes only while one more
+        // packet keeps the backlog within the bound.
+        assert!(alarmed && down_during_cut && joined);
+        assert_eq!(replaced_during_cut, 0);
+        assert_eq!(probes > 0, probed, "{probes} probes at depth {depth}");
+    }
+}
