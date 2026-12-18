@@ -3587,12 +3587,20 @@ it remains recorded, not relabelled as a pass. The original board build was rest
 
 The egress detector is a suspicion, not permission to close a socket later without
 checking it. `engine/transport.rs::ReconnectArm::poll` checks fresh SRT stats on
-every poll up to the existing first reconnect deadline (1000 ms). Successful stats plus a known,
-non-negative `send_buf_pkts` below the alarm depth cancels the episode at once. The worker
-resumes only its unsent tail, without stop/start or the replacement-socket rewind.
-It pauses socket feeding during that backoff even when a disk spool is configured;
-an already-engaged spool can still absorb the ring. Hard send failures, unreadable
-stats and stalled/growing backlog keep the existing bounded reconnect path.
+every poll of a detector-armed episode, before and after the first reconnect deadline
+(1000 ms). Successful stats plus either signal cancels the episode at once: a known,
+non-negative `send_buf_pkts` below the alarm depth (only until the worker has probed,
+see below), or the peer's cumulative ACK+NAK count above its value at the alarm. The
+worker resumes only its unsent tail, without stop/start or the replacement-socket
+rewind. At the deadline a socket libsrt still reports connected is held, not replaced
+(`ReconnectEpisode::hold_due`, no backoff step spent), up to `DETECTOR_HOLD_CAP_MS`
+(5000 ms) after the alarm. While held, the worker offers the original socket one
+pending ring chunk every `HOLD_PROBE_MS` (250 ms) so a receiver whose uplink came back
+sees the gap and NAKs it; a probe records no liveness and adds its packets to the
+rewind depth. It pauses ordinary socket feeding during that backoff even when a disk
+spool is configured, and sends no probe while an engaged spool absorbs the ring.
+Hard send failures, unreadable or failed stats and a hold that reaches the cap keep
+the existing bounded reconnect path.
 No start-RPC phase, typed failure, retry budget, IPC schema or wire protocol changes.
 
 The 200-packet threshold is unchanged and is NOT allocated-buffer saturation.
@@ -3764,10 +3772,13 @@ Four things about it are deliberate:
   before `Ring::open` clears it at the restart. An already-engaged spool keeps
   absorbing past the latch: pre-existing, deliberately unchanged. Locked by
   `a_terminal_session_never_engages_the_spool_it_could_no_longer_drain`.
-- **It does not touch the detector's fast-recovery path.** `ReconnectArm::poll`
-  rechecks the original socket up to the 1000 ms deadline, and the ring window is
-  clamped to 2–8 s, so a recovered socket is back long before the age check
-  engages anything. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
+- **It does not touch the detector's recovery path.** `ReconnectArm::poll`
+  rechecks the original socket on every poll, and a socket released before the
+  1000 ms deadline is back long before the 2–8 s age check engages anything. A
+  hold can last up to 5000 ms after the alarm, longer than a short ring window, so
+  the age check may engage the spool during a hold; the worker then sends no probe
+  chunk, and the hold ends on the peer's own ACK/NAK, a failed stats read or the
+  cap. `recovered_during_detector_backoff_with_spool_keeps_the_original_socket`
   is byte-unaffected.
 - **The anti-zombie property is untouched.** Absorbed bytes still record no
   liveness, so the `WatchdogSec = 90` backstop still fires and the engine still
