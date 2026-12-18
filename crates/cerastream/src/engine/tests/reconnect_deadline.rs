@@ -690,6 +690,11 @@ fn a_held_socket_is_not_probed_when_a_disk_spool_is_configured() {
     let engaged = super::wait_until(Duration::from_secs(3), || spool.is_engaged());
     let to_engage = aged.elapsed();
     let sent_before_engage = h.link.sent_len();
+    // The worker reports the engagement before it moves the backlog to disk, and
+    // shutdown closes the ring, so let the handoff finish first.
+    let handed_off = super::wait_until(Duration::from_secs(1), || {
+        h.ring.stats().backlog_chunks == 0
+    });
     let replaced = h.link.stops() + h.link.starts();
     let joined = h.shutdown(handle);
     let mut spooled = 0;
@@ -698,7 +703,10 @@ fn a_held_socket_is_not_probed_when_a_disk_spool_is_configured() {
     }
     // Then: nothing went into the cut as a probe, so the spool holds every chunk
     // and a later replacement or drain can deliver all of them.
-    assert!(alarmed && engaged && joined, "engaged after {to_engage:?}");
+    assert!(
+        alarmed && engaged && handed_off && joined,
+        "engaged after {to_engage:?}"
+    );
     assert_eq!(replaced, 0, "the cap must not have replaced the socket yet");
     assert_eq!(sent_before_engage, 0);
     assert_eq!(spooled, 20);
