@@ -3,6 +3,8 @@
 //! so. Split from the worker loop so each half stays independently testable — none
 //! of this touches a socket, a lock or a thread.
 
+use cerastream_transport::PAYLOAD_FULL;
+
 /// `SRTO_SNDDATA` depth (packets) at which the early detector fires. ≈263 KB ≈
 /// 350 ms of 6 Mbps against a 4–13 packet steady state, so it trips ~450 ms after
 /// an all-links-down event — about 4.7 s before `send()` admits anything is
@@ -20,10 +22,10 @@ pub(crate) const RTT_STALE_SAMPLES: u32 = 10;
 /// measured.
 pub(crate) const STATS_POLL_MS: u64 = 20;
 
-/// How long after a hold the backlog is released in steps. Media older than the
-/// latency is of no use by then, so the backlog is normally gone much sooner. A
-/// line that stays too slow for the target must not be throttled for ever, as a
-/// backlog kept in the ring never gets deep enough for the detector.
+/// The shortest time after a hold in which the backlog is released in steps, and
+/// the longest the release waits for a socket that takes nothing. A line that stays
+/// too slow for the target must not be throttled for ever, as a backlog kept in the
+/// ring never gets deep enough for the detector.
 pub(crate) const RELEASE_MAX_MS: u64 = 4_000;
 
 /// How much media, beyond one round trip, may wait in the socket during a release.
@@ -42,17 +44,26 @@ const RELEASE_DONE_CHUNKS: u64 = 8;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Release {
     until_ms: u64,
+    stuck_ms: u64,
 }
 
 impl Release {
-    pub(crate) fn starting_at(now_ms: u64) -> Self {
+    /// The release lasts for the latency, if that's longer than the minimum: what
+    /// the hold kept has been sent or has expired by then.
+    pub(crate) fn starting_at(now_ms: u64, latency_ms: u32) -> Self {
         Self {
-            until_ms: now_ms + RELEASE_MAX_MS,
+            until_ms: now_ms + u64::from(latency_ms).max(RELEASE_MAX_MS),
+            stuck_ms: now_ms + RELEASE_MAX_MS,
         }
     }
 
+    /// The socket has room for another step.
+    pub(crate) fn moved_on(&mut self, now_ms: u64) {
+        self.stuck_ms = now_ms + RELEASE_MAX_MS;
+    }
+
     pub(crate) fn is_over(self, now_ms: u64, backlog_chunks: u64) -> bool {
-        now_ms >= self.until_ms || backlog_chunks < RELEASE_DONE_CHUNKS
+        now_ms >= self.until_ms.min(self.stuck_ms) || backlog_chunks < RELEASE_DONE_CHUNKS
     }
 
     /// The oldest unsent media still worth sending: it needs half a round trip to
@@ -66,12 +77,12 @@ impl Release {
         u64::from(latency_ms).saturating_sub(one_way)
     }
 
-    /// How many more packets the socket may take now. Zero or less is none.
+    /// How many more packets the socket may take now. Less than one chunk is none.
     pub(crate) fn room_pkts(
         target_bps: u64,
         min_rtt_ms: f64,
         snd_buf_pkts: i32,
-        payload_size: usize,
+        packets_per_chunk: usize,
     ) -> i64 {
         let rtt_ms = if min_rtt_ms.is_finite() {
             min_rtt_ms.max(0.0)
@@ -79,7 +90,8 @@ impl Release {
             0.0
         };
         let bytes = target_bps as f64 / 8_000.0 * (rtt_ms + RELEASE_AHEAD_MS);
-        (bytes / payload_size.max(1) as f64) as i64 - i64::from(snd_buf_pkts.max(0))
+        let chunks = bytes / PAYLOAD_FULL as f64;
+        (chunks * packets_per_chunk as f64) as i64 - i64::from(snd_buf_pkts.max(0))
     }
 }
 

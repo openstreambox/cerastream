@@ -27,7 +27,7 @@ use cerastream_transport::reconnect::{
     ReconnectEpisode, ReconnectState, ReconnectStep, RECONNECT_DEFAULT_MAX_ATTEMPTS,
 };
 use cerastream_transport::{
-    Transport, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL,
+    Transport, TransportConfig, TransportError, TransportStats, PAYLOAD_FULL, PAYLOAD_REDUCED,
 };
 
 use super::capture_rebind::bus_error::CaptureErrorRouter;
@@ -78,7 +78,11 @@ struct LinkTransport {
     sends_answered: AtomicBool,
     /// Whether a sent chunk stays in the send buffer until a test empties it.
     sends_buffered: AtomicBool,
+    /// Media bytes in one packet, for the depth that `sends_buffered` adds up.
+    packet_bytes: AtomicUsize,
     broken: AtomicBool,
+    /// Whether the statistics leave out the depth, which is read on its own.
+    depth_missing: AtomicBool,
     /// How old each chunk in `sent` was said to be.
     ages: Mutex<Vec<Duration>>,
 }
@@ -99,7 +103,9 @@ impl LinkTransport {
             feedback_moving: AtomicBool::new(true),
             sends_answered: AtomicBool::new(false),
             sends_buffered: AtomicBool::new(false),
+            packet_bytes: AtomicUsize::new(PAYLOAD_FULL),
             broken: AtomicBool::new(false),
+            depth_missing: AtomicBool::new(false),
             ages: Mutex::new(Vec::new()),
         }
     }
@@ -160,7 +166,10 @@ impl Transport for LinkTransport {
                 self.feedback_counter.fetch_add(1, Ordering::Relaxed);
             }
             if self.sends_buffered.load(Ordering::Acquire) {
-                let pkts = payload.len().div_ceil(PAYLOAD_FULL) as i32;
+                let pkts = payload
+                    .len()
+                    .div_ceil(self.packet_bytes.load(Ordering::Acquire))
+                    as i32;
                 self.snd_buf_pkts.fetch_add(pkts, Ordering::AcqRel);
             }
             Ok(payload.len())
@@ -180,7 +189,8 @@ impl Transport for LinkTransport {
         Ok(TransportStats {
             rtt_ms: *self.rtt_ms.lock(),
             send_rate_mbps: 0.0,
-            send_buf_pkts: Some(self.snd_buf_pkts.load(Ordering::Relaxed)),
+            send_buf_pkts: (!self.depth_missing.load(Ordering::Acquire))
+                .then(|| self.snd_buf_pkts.load(Ordering::Relaxed)),
             pkt_send_loss: Some(0),
             peer_feedback_packets: self.feedback_active.load(Ordering::Relaxed).then(|| {
                 let step = u64::from(self.feedback_moving.load(Ordering::Relaxed));
@@ -1713,10 +1723,19 @@ fn released_worker(
     chunks: usize,
     depth: i32,
 ) -> (thread::JoinHandle<()>, usize) {
+    release_to(harness, harness.worker(), chunks, depth)
+}
+
+fn release_to(
+    harness: &Harness,
+    worker: EgressWorker,
+    chunks: usize,
+    depth: i32,
+) -> (thread::JoinHandle<()>, usize) {
     harness.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
     harness.link.feedback_active.store(true, Ordering::Release);
     harness.link.feedback_moving.store(false, Ordering::Release);
-    let worker = harness.spawn_worker();
+    let worker = thread::spawn(move || egress_loop(worker));
     assert!(wait_until(Duration::from_secs(5), || {
         harness.down.load(Ordering::Acquire)
     }));
@@ -1810,8 +1829,152 @@ fn a_release_drops_what_can_no_longer_arrive_in_time() {
 }
 
 #[test]
+fn the_first_chunk_after_a_hold_can_still_arrive_in_time() {
+    if !gst_ready("the_first_chunk_after_a_hold_can_still_arrive_in_time") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.latency_ms = 500;
+    harness.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    harness.link.feedback_active.store(true, Ordering::Release);
+    harness.link.feedback_moving.store(false, Ordering::Release);
+    let worker = thread::spawn(move || egress_loop(worker));
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.down.load(Ordering::Acquire)
+    }));
+    let push = |chunks: usize| {
+        let produced_ms = harness.engine.egress_ctx().now_ms();
+        for _ in 0..chunks {
+            harness.ring.push(&ts_chunk(1), produced_ms);
+        }
+    };
+    push(40);
+    thread::sleep(Duration::from_millis(700));
+    push(40);
+    // Right after a probe, so that the next one is far away.
+    let probes = harness.link.sent_len();
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() > probes
+    }));
+    let probes = harness.link.sent_len();
+    harness.link.set_snd_buf_pkts(0);
+    harness.link.feedback_moving.store(true, Ordering::Release);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() > probes
+    }));
+    harness.shutdown(worker);
+
+    let after = harness.link.ages().split_off(probes);
+    assert!(
+        after.iter().all(|age| *age <= Duration::from_millis(500)),
+        "the receiver waits 500 ms: {after:?}"
+    );
+}
+
+#[test]
+fn an_unknown_depth_does_not_end_the_release() {
+    if !gst_ready("an_unknown_depth_does_not_end_the_release") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let (worker, probes) = released_worker(&harness, 600, 0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+    harness.link.break_socket();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            harness.link.sent_len() >= probes + RELEASE_STEP_PKTS + 5
+        }),
+        "only sending finds out that a socket is broken"
+    );
+    harness.link.broken.store(false, Ordering::Release);
+    thread::sleep(Duration::from_millis(200));
+    let sent = harness.link.sent_len() - probes;
+    harness.shutdown(worker);
+    assert!(
+        sent <= RELEASE_STEP_PKTS + 60,
+        "the rest waits for room in the socket: {sent}"
+    );
+}
+
+#[test]
+fn statistics_without_a_depth_do_not_end_the_release() {
+    if !gst_ready("statistics_without_a_depth_do_not_end_the_release") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let (worker, probes) = released_worker(&harness, 600, 0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+    harness.link.depth_missing.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(200));
+    let sent = harness.link.sent_len() - probes;
+    harness.shutdown(worker);
+    assert!(
+        sent <= RELEASE_STEP_PKTS + 60,
+        "a missing depth is no reason to send all of it: {sent}"
+    );
+}
+
+#[test]
+fn a_release_leaves_room_for_every_packet_of_a_chunk() {
+    if !gst_ready("a_release_leaves_room_for_every_packet_of_a_chunk") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.payload_size = PAYLOAD_REDUCED;
+    harness
+        .link
+        .packet_bytes
+        .store(PAYLOAD_REDUCED, Ordering::Release);
+    // Two packets per chunk, and an odd number of packets to start from.
+    let (worker, probes) = release_to(&harness, worker, 600, 1);
+    let full = 2 * RELEASE_STEP_PKTS as i32;
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() - probes >= RELEASE_STEP_PKTS - 1
+    }));
+    thread::sleep(Duration::from_millis(100));
+    let depth = harness.link.snd_buf_pkts.load(Ordering::Acquire);
+    harness.shutdown(worker);
+    assert_eq!(depth, full - 1, "one packet of room is none for a chunk");
+}
+
+#[test]
+fn a_release_at_a_long_latency_goes_on_while_the_socket_drains() {
+    if !gst_ready("a_release_at_a_long_latency_goes_on_while_the_socket_drains") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.latency_ms = 8_000;
+    let (worker, probes) = release_to(&harness, worker, 800, 0);
+    let started = Instant::now();
+    let mut drained = 0;
+    while started.elapsed() < Duration::from_millis(RELEASE_MAX_MS + 500) {
+        thread::sleep(Duration::from_millis(250));
+        harness.link.snd_buf_pkts.fetch_sub(10, Ordering::AcqRel);
+        drained += 10;
+        // Live media keeps the backlog long.
+        let now_ms = harness.engine.egress_ctx().now_ms();
+        for _ in 0..40 {
+            harness.ring.push(&ts_chunk(1), now_ms);
+        }
+    }
+    let sent = harness.link.sent_len() - probes;
+    harness.shutdown(worker);
+    assert!(
+        sent <= RELEASE_STEP_PKTS + drained + 2,
+        "the line carried {drained} and got {sent}"
+    );
+}
+
+#[test]
 fn a_release_ends_even_if_the_socket_never_drains() {
-    let release = Release::starting_at(1_000);
+    let release = Release::starting_at(1_000, 2_000);
     assert!(!release.is_over(1_000 + RELEASE_MAX_MS - 1, 100));
     assert!(release.is_over(1_000 + RELEASE_MAX_MS, 100));
     assert!(
@@ -1821,19 +1984,30 @@ fn a_release_ends_even_if_the_socket_never_drains() {
 }
 
 #[test]
+fn a_release_lasts_for_the_latency_while_the_socket_takes_media() {
+    let mut release = Release::starting_at(1_000, 8_000);
+    assert!(release.is_over(1_000 + RELEASE_MAX_MS, 100), "stuck");
+    release.moved_on(4_900);
+    assert!(!release.is_over(4_900 + RELEASE_MAX_MS - 1, 100));
+    release.moved_on(8_000);
+    assert!(!release.is_over(8_999, 100));
+    assert!(release.is_over(9_000, 100), "what the hold kept is gone");
+}
+
+#[test]
 fn a_release_sizes_its_steps_by_target_round_trip_and_depth() {
     // 6 Mbit/s for 250 ms + 70 ms is 240 000 bytes.
     assert_eq!(
-        Release::room_pkts(6_000_000, 70.0, 0, PAYLOAD_FULL),
+        Release::room_pkts(6_000_000, 70.0, 0, 1),
         240_000 / PAYLOAD_FULL as i64
     );
     assert_eq!(
-        Release::room_pkts(6_000_000, 70.0, 200, PAYLOAD_FULL),
+        Release::room_pkts(6_000_000, 70.0, 200, 1),
         240_000 / PAYLOAD_FULL as i64 - 200
     );
     // No round trip measured yet.
     assert_eq!(
-        Release::room_pkts(6_000_000, f64::INFINITY, 0, PAYLOAD_FULL),
+        Release::room_pkts(6_000_000, f64::INFINITY, 0, 1),
         187_500 / PAYLOAD_FULL as i64
     );
     assert_eq!(Release::age_limit_ms(2_000, 300.0), 1_850);
