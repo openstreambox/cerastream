@@ -72,6 +72,9 @@ struct LinkTransport {
     feedback_counter: AtomicU64,
     /// Whether an active counter moves on each read; a silent peer keeps it put.
     feedback_moving: AtomicBool,
+    /// Whether a sent chunk reaches the peer, which then reports the loss in
+    /// front of it: one more ACK/NAK on an active counter.
+    sends_answered: AtomicBool,
     broken: AtomicBool,
 }
 
@@ -89,6 +92,7 @@ impl LinkTransport {
             feedback_active: AtomicBool::new(false),
             feedback_counter: AtomicU64::new(0),
             feedback_moving: AtomicBool::new(true),
+            sends_answered: AtomicBool::new(false),
             broken: AtomicBool::new(false),
         }
     }
@@ -142,6 +146,9 @@ impl Transport for LinkTransport {
         }
         if self.up.load(Ordering::Acquire) {
             self.sent.lock().push(payload.to_vec());
+            if self.sends_answered.load(Ordering::Acquire) {
+                self.feedback_counter.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(payload.len())
         } else {
             Err(TransportError::Send(-1))
