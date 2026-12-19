@@ -703,6 +703,10 @@ pub(crate) struct Inner {
     rate_adapt_projection: Option<StartParams>,
     rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
     rate_adapt_restore_pending: bool,
+    /// Failed rate-adapted restores since the last one that held. Kept apart
+    /// from the resume counter passthrough and composition suspension share:
+    /// their failures must not spend this budget, nor theirs this one.
+    rate_adapt_attempts: u32,
     /// When the last rate-adapted restore failed; the exhausted budget
     /// refills one attempt after `RESTORE_REFILL` without another failure.
     rate_adapt_last_failure: Option<Instant>,
@@ -889,6 +893,7 @@ impl Engine {
                 rate_adapt_projection: None,
                 rate_adapt_origin: None,
                 rate_adapt_restore_pending: false,
+                rate_adapt_attempts: 0,
                 rate_adapt_last_failure: None,
                 capture_transition: None,
                 transition_scheduled: false,

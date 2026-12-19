@@ -68,14 +68,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::events::{CaptureSuspension, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::{StartParams, StreamState};
 use cerastream_ipc::start_attempt::StartAttemptId;
 use tokio::time::Instant;
 
 use super::capture_resilience::StartOrigin;
 use super::change_policy::ChangeDeadlines;
-use super::intent::{copy_live_controls, standby_only_projection, suspension_after_success};
+use super::intent::{
+    copy_live_controls, standby_only_projection, suspension_after_success, Suspension,
+};
 use super::{Engine, Inner, Session};
 
 mod status;
@@ -101,6 +103,34 @@ enum WaitingAdaptation {
 }
 
 impl Inner {
+    /// A suspension as the wire reports it, with the attempt counter of the
+    /// feature that owns it.
+    pub(super) fn suspension_on_wire(&self, suspension: Suspension) -> CaptureSuspension {
+        let attempts = if suspension.suspension_kind == SuspensionKind::RateAdapted {
+            self.rate_adapt_attempts
+        } else {
+            self.intent.resume_attempts
+        };
+        suspension.on_wire(attempts)
+    }
+
+    /// What a committed transition of `kind` ends: a resume its suspended input, a
+    /// restore the spent rate-adapt budget. The operator's mode is back, so the
+    /// next failover gets a full restore budget; only a committed restore earns it.
+    fn clear_after_commit(&mut self, kind: TransitionKind) {
+        match kind {
+            TransitionKind::Resume => {
+                self.intent.suspended_input_id = None;
+                self.intent.suspended_camera = None;
+            }
+            TransitionKind::Restore => {
+                self.rate_adapt_attempts = 0;
+                self.rate_adapt_last_failure = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn withdraw_rate_adaptation(&mut self) {
         self.intent
             .pending
@@ -455,16 +485,10 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             return;
         };
         inner.settle_claimed();
-        if request.kind == TransitionKind::Resume {
-            inner.intent.suspended_input_id = None;
-            inner.intent.suspended_camera = None;
-        }
+        inner.clear_after_commit(request.kind);
         inner.intent.suspension =
             suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
-        let capture_suspension = inner
-            .intent
-            .suspension
-            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        let capture_suspension = inner.intent.suspension.map(|s| inner.suspension_on_wire(s));
         if let Some(session) = inner.session.as_mut() {
             session.capture_suspension = capture_suspension;
         }
@@ -540,10 +564,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             }
             suspension
         });
-        let capture_suspension = inner
-            .intent
-            .suspension
-            .map(|s| s.on_wire(inner.intent.resume_attempts));
+        let capture_suspension = inner.intent.suspension.map(|s| inner.suspension_on_wire(s));
         if let Some(session) = inner.session.as_mut() {
             session.capture_suspension = capture_suspension;
         }

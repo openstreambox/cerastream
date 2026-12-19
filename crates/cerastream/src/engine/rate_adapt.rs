@@ -94,11 +94,9 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
             inner.rate_adapt_dwell = None;
             match suspension.kind {
                 TransitionKind::SafeHarbor if inner.rate_adapt_restore_pending => {
-                    inner.intent.resume_attempts += 1;
+                    inner.rate_adapt_attempts += 1;
                     inner.rate_adapt_last_failure = Some(now);
-                    // Another feature may already have pushed the shared
-                    // counter past the cap; the notice must still go out.
-                    let exhausted = inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS;
+                    let exhausted = inner.rate_adapt_attempts >= MAX_RESUME_ATTEMPTS;
                     inner.rate_adapt_restore_pending = false;
                     if let Some(projection) = inner
                         .rate_adapt_projection
@@ -121,7 +119,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                     })
                 }
                 TransitionKind::Adapt => {
-                    if inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS {
+                    if inner.rate_adapt_attempts >= MAX_RESUME_ATTEMPTS {
                         let refill = inner
                             .rate_adapt_last_failure
                             .is_some_and(|at| now.saturating_duration_since(at) >= RESTORE_REFILL);
@@ -129,7 +127,7 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                             return None;
                         }
                         // One more try per quiet period, not a fresh budget.
-                        inner.intent.resume_attempts = MAX_RESUME_ATTEMPTS - 1;
+                        inner.rate_adapt_attempts = MAX_RESUME_ATTEMPTS - 1;
                     }
                     let intended = inner.intent.intended.as_ref()?;
                     let id = intended
@@ -159,12 +157,6 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
         }
         Some(_) => None,
         None => {
-            // A projection still set means a rate-adapted suspension just
-            // resolved: the original mode is back, so the budget starts over.
-            if inner.rate_adapt_projection.is_some() {
-                inner.intent.resume_attempts = 0;
-                inner.rate_adapt_last_failure = None;
-            }
             inner.rate_adapt_restore_pending = false;
             inner.rate_adapt_projection = None;
             inner.rate_adapt_origin = None;

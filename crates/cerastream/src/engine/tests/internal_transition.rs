@@ -803,3 +803,28 @@ async fn shutdown_cancels_a_pending_internal_transition() {
     engine.internal_transition_tick(&tokio::runtime::Handle::current());
     assert_eq!(counts.builds.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_restore_resets_the_rate_adapt_budget() {
+    let (engine, counts, _rx) = streaming(vec![Plan::healthy(); 2]).await;
+    {
+        let mut inner = engine.inner.lock();
+        inner.intent.suspension = Some(Suspension {
+            kind: TransitionKind::Adapt,
+            suspension_kind: SuspensionKind::RateAdapted,
+            since_ms: 1,
+        });
+        inner.rate_adapt_attempts = 2;
+        inner.rate_adapt_last_failure = Some(Instant::now());
+        inner.intent.resume_attempts = 2;
+    }
+    transition(&engine, &counts, TransitionKind::Restore, 2).await;
+    let inner = engine.inner.lock();
+    assert!(inner.intent.suspension.is_none(), "the restore committed");
+    assert_eq!(inner.rate_adapt_attempts, 0);
+    assert!(inner.rate_adapt_last_failure.is_none());
+    assert_eq!(
+        inner.intent.resume_attempts, 2,
+        "the shared counter is not ours"
+    );
+}
