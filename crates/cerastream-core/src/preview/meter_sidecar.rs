@@ -160,8 +160,10 @@ mod live {
         Closed,
         /// The pipeline confirmed PLAYING and holds the device.
         Open,
-        /// A release overran [`RELEASE_TIMEOUT`] and its worker is still running;
-        /// the retained receiver is the only way to learn the outcome.
+        /// A release overran [`RELEASE_TIMEOUT`], or a start overran
+        /// [`REACQUIRE_TIMEOUT`] and its starter will release it once the start
+        /// ends; that worker is still running, and the retained receiver is the
+        /// only way to learn the outcome.
         ReleaseInFlight(std::sync::mpsc::Receiver<bool>),
         /// A release ended without reaching NULL: it failed, or its worker was lost.
         /// Nothing is in flight, and nothing says the device was let go either.
@@ -184,6 +186,18 @@ mod live {
 
     /// Starts driving a pipeline to NULL and returns where the outcome will arrive.
     type ReleaseWorker = fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<bool>;
+
+    /// How a bounded start ended.
+    enum Start {
+        /// PLAYING with no error: the device is held.
+        Held,
+        /// The start failed within the bound, and the pipeline is the caller's to
+        /// release.
+        Failed,
+        /// The start request overran the bound and is still running; its starter
+        /// owns the release.
+        Overran,
+    }
 
     impl MeterSidecarPipeline {
         /// Realize the sidecar for `device` (`hw:CARD=…`) WITHOUT starting it.
@@ -277,33 +291,90 @@ mod live {
         /// # Errors
         /// [`GraphError::NotPlaying`] naming the device.
         fn confirm_initial_open(mut self) -> Result<Self, GraphError> {
-            if !self.play_bounded() {
-                self.release_failed_play();
-                return Err(GraphError::NotPlaying(format!(
-                    "meter sidecar on '{}'",
-                    self.device
-                )));
+            if self.play_settled() {
+                self.state = SidecarState::Open;
+                return Ok(self);
             }
-            self.state = SidecarState::Open;
-            Ok(self)
+            Err(GraphError::NotPlaying(format!(
+                "meter sidecar on '{}'",
+                self.device
+            )))
         }
 
-        /// Bring the pipeline to PLAYING within [`REACQUIRE_TIMEOUT`], returning
-        /// `true` only if it confirmed PLAYING with no `Busy`/error posted — the
-        /// device is held. A slow async preroll with no error also counts as held.
-        fn play_bounded(&mut self) -> bool {
-            let pipeline = self.realized.pipeline().clone();
-            if pipeline.set_state(gst::State::Playing).is_err() {
-                return false;
+        /// [`Self::play_bounded`], with a failed start already on its way to NULL:
+        /// released in the bound when it failed in time, or left in flight with
+        /// its starter when it overran.
+        fn play_settled(&mut self) -> bool {
+            match self.play_bounded() {
+                Start::Held => true,
+                Start::Failed => {
+                    self.release_failed_play();
+                    false
+                }
+                Start::Overran => false,
+            }
+        }
+
+        /// Bring the pipeline to PLAYING within [`REACQUIRE_TIMEOUT`]: `Held` only
+        /// if it confirmed PLAYING with no `Busy`/error posted. A slow async preroll
+        /// with no error also counts as held.
+        fn play_bounded(&mut self) -> Start {
+            match self.start_within(REACQUIRE_TIMEOUT) {
+                None => return Start::Overran,
+                Some(false) => return Start::Failed,
+                Some(true) => {}
             }
             let clock = gst::ClockTime::from_nseconds(
                 u64::try_from(REACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
             );
-            let (res, current, _) = pipeline.state(clock);
-            if res.is_ok() && current == gst::State::Playing {
-                return true;
+            let (res, current, _) = self.realized.pipeline().state(clock);
+            if (res.is_ok() && current == gst::State::Playing) || !self.take_error() {
+                Start::Held
+            } else {
+                Start::Failed
             }
-            !self.take_error()
+        }
+
+        /// Request PLAYING on a scratch thread and wait at most `budget` for the
+        /// request to return, with whether it succeeded.
+        ///
+        /// The request itself is not bounded by GStreamer: `pipewiresrc` waits up to
+        /// 30 s inside its READY to PAUSED change for a stream that does not
+        /// connect, and the engine opens the meter from its supervision thread
+        /// while it holds the meter, so every control request that needs the meter
+        /// would wait that long too. On an overrun this returns `None` with the
+        /// sidecar fenced as [`SidecarState::ReleaseInFlight`]: the starter keeps
+        /// the pipeline's transitions, and once its request has ended it releases
+        /// the pipeline through the sidecar's release and reports that outcome.
+        /// Nothing starts a second transition meanwhile.
+        fn start_within(&mut self, budget: Duration) -> Option<bool> {
+            let pipeline = self.realized.pipeline().clone();
+            let release = self.release;
+            let (started_tx, started) = std::sync::mpsc::channel();
+            let (kept, kept_rx) = std::sync::mpsc::channel::<()>();
+            let (released_tx, released) = std::sync::mpsc::channel();
+            let starter = std::thread::Builder::new()
+                .name("meter-start".into())
+                .spawn(move || {
+                    let _ = started_tx.send(pipeline.set_state(gst::State::Playing).is_ok());
+                    // The caller gave up on this start: no one else may touch the
+                    // pipeline until it is back at NULL.
+                    if kept_rx.recv().is_err() {
+                        let reached = release(&pipeline).recv().unwrap_or(false);
+                        let _ = released_tx.send(reached);
+                    }
+                });
+            if starter.is_err() {
+                // No transition was requested: the pipeline is where it was.
+                return Some(false);
+            }
+            if let Ok(started) = started.recv_timeout(budget) {
+                let _ = kept.send(());
+                return Some(started);
+            }
+            drop(kept);
+            self.state = SidecarState::ReleaseInFlight(released);
+            None
         }
 
         /// GstBin undoes a failed transition only to the state that step began in,
@@ -479,13 +550,11 @@ mod live {
             // disappeared would otherwise still be queued and `take_device_error`
             // would tear the fresh handle straight back down.
             self.flush_bus();
-            if self.play_bounded() {
+            let held = self.play_settled();
+            if held {
                 self.state = SidecarState::Open;
-                true
-            } else {
-                self.release_failed_play();
-                false
             }
+            held
         }
 
         fn close(&mut self) -> bool {
@@ -978,6 +1047,9 @@ mod live {
             assert!(sidecar.is_open());
         }
     }
+
+    #[cfg(test)]
+    mod stalled_start_tests;
 }
 
 #[cfg(test)]
