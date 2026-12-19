@@ -386,7 +386,11 @@ fn an_alsa_meter_release_sends_no_eos() {
     source.imp().gate().bypass = true;
     assert!(sidecar.open(), "the mock reaches PLAYING");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !source.imp().gate().created && Instant::now() < deadline {
+    while !source.imp().gate().created {
+        assert!(
+            Instant::now() < deadline,
+            "the streaming thread enters create, so the release has a running source to end"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 

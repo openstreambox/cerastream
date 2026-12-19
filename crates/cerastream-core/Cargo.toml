@@ -13,7 +13,7 @@ authors.workspace = true
 # Gated so the spec/signature/builder layer and the 126-fixture equivalence
 # corpus compile and run hermetically with no GStreamer present.
 default = ["gst", "preview"]
-gst = ["dep:gstreamer", "dep:gstreamer-app"]
+gst = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-base"]
 # On-demand H.264 preview leg: WS media server + JSON metadata + audio levels
 # (Task 27, ADR-0002). The gst preview leg additionally requires `gst`.
 preview = [
@@ -46,6 +46,10 @@ libc = "0.2"
 # GStreamer 1.22 (gst-plugins-rs fallbackswitch pin + bookworm image runtime).
 gstreamer = { version = "0.25", optional = true, features = ["v1_22"] }
 gstreamer-app = { version = "0.25", optional = true, features = ["v1_22"] }
+# Already linked through gstreamer-app; named so the meter sidecar's teardown test
+# can subclass `GstPushSrc` (`preview/meter_sidecar/live/pipewire_teardown_tests.rs`)
+# without making the hermetic no-GStreamer test build need GStreamer.
+gstreamer-base = { version = "0.25", optional = true, features = ["v1_22"] }
 # WebRTC remote-preview tier (Task 30): SDP/ICE types + webrtcbin signal payloads.
 # Link against the system gstreamer-webrtc-1.0 / gstreamer-sdp-1.0 dev libs (the
 # webrtcbin *element* is a runtime gst-plugins-bad dependency, gated separately).
@@ -58,9 +62,6 @@ tokio-tungstenite = { version = "0.30", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
-# A `GstPushSrc` subclass that replays `pipewiresrc`'s unlock contract, for the
-# meter sidecar's teardown test (`preview/meter_sidecar/live/pipewire_teardown_tests.rs`).
-gstreamer-base = { version = "0.25", features = ["v1_22"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "test-util"] }
 tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
