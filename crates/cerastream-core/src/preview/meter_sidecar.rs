@@ -751,7 +751,11 @@ mod live {
                 bus.set_flushing(true);
             }
             let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            held.retain(|kept| !(super::at_null(kept) && kept.ref_count() == 1));
+            // Sole ownership first: once no worker or starter holds a reference,
+            // nothing can move the pipeline any more, so NULL read then stays true.
+            // Read the other way round, a starter could reach PLAYING and drop its
+            // reference between the two checks.
+            held.retain(|kept| !(kept.ref_count() == 1 && super::at_null(kept)));
             held.push(pipeline);
             crate::jlog!(
                 Warning,
