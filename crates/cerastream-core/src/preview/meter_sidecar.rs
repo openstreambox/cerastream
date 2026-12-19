@@ -711,8 +711,44 @@ mod live {
     }
 
     impl Drop for MeterSidecarPipeline {
+        /// Release within the bound; a pipeline still above NULL afterwards is held
+        /// rather than disposed (see [`unreleased`]).
         fn drop(&mut self) {
-            let _ = self.release_bounded();
+            if self.release_bounded() {
+                return;
+            }
+            let pipeline = self.realized.pipeline();
+            if !at_null(pipeline) {
+                unreleased::hold(pipeline.clone());
+            }
+        }
+    }
+
+    /// Pipelines that dropped sidecars could not bring to NULL.
+    ///
+    /// Disposing a pipeline that is still above NULL is a GStreamer-CRITICAL, and
+    /// its streaming threads keep running against elements that are being
+    /// finalized, which can crash the process. A release that did not confirm
+    /// (its worker reported failure or vanished, or it overran the bound) leaves
+    /// the pipeline in that state, so a dropped sidecar parks its reference here
+    /// instead. Each new hold lets go of entries that have since reached NULL. The
+    /// list only grows while releases keep failing, one pipeline per failure.
+    mod unreleased {
+        use std::sync::{Mutex, PoisonError};
+
+        use gstreamer as gst;
+
+        static HELD: Mutex<Vec<gst::Pipeline>> = Mutex::new(Vec::new());
+
+        pub(super) fn hold(pipeline: gst::Pipeline) {
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|kept| !super::at_null(kept));
+            held.push(pipeline);
+            crate::jlog!(
+                Warning,
+                "meter-sidecar-unreleased: a dropped meter pipeline is above NULL; held {}",
+                held.len()
+            );
         }
     }
 
@@ -1016,6 +1052,70 @@ mod live {
                 assert!(sidecar.poll_release(), "{outcome}: NULL is verified");
                 assert!(!sidecar.may_hold_device(), "{outcome}");
             }
+        }
+
+        /// Messages queued on the bus hold references to the pipeline that posted
+        /// them, which would keep it alive however `Drop` behaves. Flush them so a
+        /// test sees exactly what `Drop` keeps.
+        fn let_bus_go(sidecar: &MeterSidecarPipeline) {
+            sidecar
+                .pipeline()
+                .bus()
+                .expect("a pipeline has a bus")
+                .set_flushing(true);
+        }
+
+        /// A sidecar dropped after its release went unconfirmed must not dispose a
+        /// pipeline that is still PLAYING: GStreamer refuses to tear down a running
+        /// bin (GStreamer-CRITICAL), and its streaming thread can then crash the
+        /// process.
+        #[test]
+        fn sidecar_drop_after_refused_null_never_disposes_playing() {
+            for (outcome, release) in UNCONFIRMED {
+                let Some(sidecar) = unconfirmed_tone(release) else {
+                    return;
+                };
+                let weak = sidecar.pipeline().downgrade();
+                let_bus_go(&sidecar);
+                drop(sidecar);
+                let held = weak
+                    .upgrade()
+                    .unwrap_or_else(|| panic!("{outcome}: a PLAYING pipeline was disposed"));
+                assert_eq!(held.current_state(), gst::State::Playing, "{outcome}");
+                held.set_state(gst::State::Null)
+                    .expect("the pipeline reaches NULL");
+            }
+        }
+
+        /// A pipeline held for being above NULL is let go once it has reached NULL.
+        #[test]
+        fn held_pipeline_is_let_go_once_null() {
+            let Some(first) = unconfirmed_tone(reports_failure) else {
+                return;
+            };
+            let first_weak = first.pipeline().downgrade();
+            let_bus_go(&first);
+            drop(first);
+            first_weak
+                .upgrade()
+                .expect("held while PLAYING")
+                .set_state(gst::State::Null)
+                .expect("the pipeline reaches NULL");
+            let Some(second) = unconfirmed_tone(reports_failure) else {
+                return;
+            };
+            let second_weak = second.pipeline().downgrade();
+            let_bus_go(&second);
+            drop(second);
+            assert!(
+                first_weak.upgrade().is_none(),
+                "a held pipeline at NULL is let go by the next hold"
+            );
+            second_weak
+                .upgrade()
+                .expect("held while PLAYING")
+                .set_state(gst::State::Null)
+                .expect("the pipeline reaches NULL");
         }
 
         #[test]
