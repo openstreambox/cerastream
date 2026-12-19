@@ -702,3 +702,6 @@ mod ended;
 
 #[path = "busy_meter/offload.rs"]
 mod offload;
+
+#[path = "busy_meter/stalled_open.rs"]
+mod stalled_open;
