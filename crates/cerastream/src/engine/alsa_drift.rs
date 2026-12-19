@@ -32,7 +32,9 @@ struct Drift {
     last_update: gst::ClockTime,
     filtered_phase: f32,
     rate: f32,
-    outside_since: Option<gst::ClockTime>,
+    /// When the error left the threshold, and whether capture was ahead then. A
+    /// reversal (a burst's lead followed by a stall) restarts the window.
+    outside_since: Option<(gst::ClockTime, bool)>,
     shedding: bool,
     resyncs: u32,
 }
@@ -76,10 +78,17 @@ impl Drift {
                 self.rate = 1.0;
                 resumed = true;
             } else if behind > RESYNC_THRESHOLD || ahead > RESYNC_THRESHOLD {
-                let since = *self.outside_since.get_or_insert(now);
+                let is_ahead = ahead > RESYNC_THRESHOLD;
+                let since = match self.outside_since {
+                    Some((since, was_ahead)) if was_ahead == is_ahead => since,
+                    _ => {
+                        self.outside_since = Some((now, is_ahead));
+                        now
+                    }
+                };
                 if now.saturating_sub(since) >= RESYNC_CONFIRM {
                     let resyncs = self.resyncs.saturating_add(1);
-                    if ahead > RESYNC_THRESHOLD {
+                    if is_ahead {
                         // PTS must never step back: drop whole buffers until the
                         // clock has caught up with what was delivered.
                         self.resyncs = resyncs;
@@ -446,6 +455,52 @@ mod tests {
             ));
         }
         assert_eq!(drift.resyncs, 0);
+    }
+
+    #[test]
+    fn reversed_error_restarts_the_confirm_window() {
+        let mut drift = Drift::default();
+        let mut now = gst::ClockTime::ZERO;
+        for _ in 0..1_000 {
+            now += MS10;
+            drift.step(now, MS10);
+        }
+        // A burst puts capture 240 ms ahead; it stays there for 450 ms, short of
+        // the confirm window.
+        for _ in 0..24 {
+            assert!(matches!(
+                drift.step(now, MS10),
+                Timing::Stamp { discont: false, .. }
+            ));
+        }
+        for _ in 0..45 {
+            now += MS10;
+            assert!(matches!(
+                drift.step(now, MS10),
+                Timing::Stamp { discont: false, .. }
+            ));
+        }
+        // Then capture stalls 800 ms and lands 560 ms behind. The lead never
+        // confirmed, so the lag needs its own full window before a re-anchor.
+        now += gst::ClockTime::from_mseconds(800);
+        let resumed_at = now;
+        let mut reanchored = None;
+        while now < resumed_at + gst::ClockTime::from_seconds(2) {
+            let Timing::Stamp { discont, .. } = drift.step(now, MS10) else {
+                panic!("shed while behind");
+            };
+            if discont {
+                reanchored = Some(now - resumed_at);
+                break;
+            }
+            now += MS10;
+        }
+        let waited = reanchored.expect("never re-anchored a 560 ms lag");
+        assert!(
+            waited >= RESYNC_CONFIRM,
+            "re-anchored {waited} after the lag began"
+        );
+        assert_eq!(drift.resyncs, 1);
     }
 
     #[test]
