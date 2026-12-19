@@ -14,8 +14,8 @@ use gstreamer::prelude::*;
 
 use super::super::names;
 use super::{build_meter_sidecar_spec, MeterSidecarPipeline, REACQUIRE_TIMEOUT};
-use crate::graph::spec::ElementSpec;
 use crate::config::AudioBackend;
+use crate::graph::spec::ElementSpec;
 use crate::preview::audio_meter::MeterSidecar;
 
 /// How long the stand-in holds its start: far past the bound `open` keeps.
