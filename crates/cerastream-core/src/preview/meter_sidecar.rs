@@ -711,16 +711,15 @@ mod live {
     }
 
     impl Drop for MeterSidecarPipeline {
-        /// Release within the bound; a pipeline still above NULL afterwards is held
-        /// rather than disposed (see [`unreleased`]).
+        /// Release within the bound; a pipeline whose release is not confirmed is
+        /// held rather than disposed (see [`unreleased`]). That includes one at NULL
+        /// whose release is still in flight: the worker or starter thread can
+        /// still move it above NULL and then drop the last reference there.
         fn drop(&mut self) {
             if self.release_bounded() {
                 return;
             }
-            let pipeline = self.realized.pipeline();
-            if !at_null(pipeline) {
-                unreleased::hold(pipeline.clone());
-            }
+            unreleased::hold(self.realized.pipeline().clone());
         }
     }
 
@@ -731,24 +730,41 @@ mod live {
     /// finalized, which can crash the process. A release that did not confirm
     /// (its worker reported failure or vanished, or it overran the bound) leaves
     /// the pipeline in that state, so a dropped sidecar parks its reference here
-    /// instead. Each new hold lets go of entries that have since reached NULL. The
-    /// list only grows while releases keep failing, one pipeline per failure.
+    /// instead. Its bus is flushed first: nothing reads it any more, and a PLAYING
+    /// meter would otherwise queue ten `level` messages a second on it for as long
+    /// as it is held. Each new hold lets go of entries that have reached NULL and
+    /// that no release worker or starter thread still references. The list only
+    /// grows while releases keep failing, one pipeline per failure; the engine's
+    /// meter quarantine already refuses to reopen a target while its release is
+    /// outstanding, so a wedged device adds at most one entry per retirement it
+    /// gives up on.
     mod unreleased {
         use std::sync::{Mutex, PoisonError};
 
         use gstreamer as gst;
+        use gstreamer::prelude::*;
 
         static HELD: Mutex<Vec<gst::Pipeline>> = Mutex::new(Vec::new());
 
         pub(super) fn hold(pipeline: gst::Pipeline) {
+            if let Some(bus) = pipeline.bus() {
+                bus.set_flushing(true);
+            }
             let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            held.retain(|kept| !super::at_null(kept));
+            held.retain(|kept| !(super::at_null(kept) && kept.ref_count() == 1));
             held.push(pipeline);
             crate::jlog!(
                 Warning,
                 "meter-sidecar-unreleased: a dropped meter pipeline is above NULL; held {}",
                 held.len()
             );
+        }
+
+        #[cfg(test)]
+        pub(super) fn holds(pipeline: &gst::Pipeline) -> bool {
+            HELD.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(pipeline)
         }
     }
 
@@ -1054,21 +1070,11 @@ mod live {
             }
         }
 
-        /// Messages queued on the bus hold references to the pipeline that posted
-        /// them, which would keep it alive however `Drop` behaves. Flush them so a
-        /// test sees exactly what `Drop` keeps.
-        fn let_bus_go(sidecar: &MeterSidecarPipeline) {
-            sidecar
-                .pipeline()
-                .bus()
-                .expect("a pipeline has a bus")
-                .set_flushing(true);
-        }
-
         /// A sidecar dropped after its release went unconfirmed must not dispose a
         /// pipeline that is still PLAYING: GStreamer refuses to tear down a running
         /// bin (GStreamer-CRITICAL), and its streaming thread can then crash the
-        /// process.
+        /// process. Nothing reads the held pipeline's bus, so `level` messages must
+        /// not pile up on it.
         #[test]
         fn sidecar_drop_after_refused_null_never_disposes_playing() {
             for (outcome, release) in UNCONFIRMED {
@@ -1076,12 +1082,16 @@ mod live {
                     return;
                 };
                 let weak = sidecar.pipeline().downgrade();
-                let_bus_go(&sidecar);
                 drop(sidecar);
                 let held = weak
                     .upgrade()
                     .unwrap_or_else(|| panic!("{outcome}: a PLAYING pipeline was disposed"));
                 assert_eq!(held.current_state(), gst::State::Playing, "{outcome}");
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(
+                    !held.bus().expect("a pipeline has a bus").have_pending(),
+                    "{outcome}: the held pipeline's bus is flushed"
+                );
                 held.set_state(gst::State::Null)
                     .expect("the pipeline reaches NULL");
             }
@@ -1094,7 +1104,6 @@ mod live {
                 return;
             };
             let first_weak = first.pipeline().downgrade();
-            let_bus_go(&first);
             drop(first);
             first_weak
                 .upgrade()
@@ -1105,13 +1114,64 @@ mod live {
                 return;
             };
             let second_weak = second.pipeline().downgrade();
-            let_bus_go(&second);
             drop(second);
             assert!(
                 first_weak.upgrade().is_none(),
                 "a held pipeline at NULL is let go by the next hold"
             );
             second_weak
+                .upgrade()
+                .expect("held while PLAYING")
+                .set_state(gst::State::Null)
+                .expect("the pipeline reaches NULL");
+        }
+
+        /// A starter or release worker that still has the pipeline can take it
+        /// above NULL and drop the last reference there, so a sidecar dropped with
+        /// its release in flight holds the pipeline even at NULL, and no later hold
+        /// lets go of it while that thread still references it.
+        #[test]
+        fn a_release_in_flight_holds_the_pipeline_until_its_thread_lets_go() {
+            let Some(mut sidecar) = sidecar_with(
+                ElementSpec::new("audiotestsrc").prop("is-live", "true"),
+                "audiotestsrc",
+            ) else {
+                return;
+            };
+            let worker = sidecar.pipeline().clone();
+            let (_report, in_flight) = std::sync::mpsc::channel::<Released>();
+            sidecar.state = SidecarState::ReleaseInFlight(in_flight);
+            let weak = sidecar.pipeline().downgrade();
+            drop(sidecar);
+            assert!(
+                unreleased::holds(&weak.upgrade().expect("the worker still has it")),
+                "held although at NULL"
+            );
+
+            let Some(other) = unconfirmed_tone(reports_failure) else {
+                return;
+            };
+            let other_weak = other.pipeline().downgrade();
+            drop(other);
+            assert!(
+                unreleased::holds(&weak.upgrade().expect("the worker still has it")),
+                "not let go while the worker references it"
+            );
+
+            drop(worker);
+            other_weak
+                .upgrade()
+                .expect("held while PLAYING")
+                .set_state(gst::State::Null)
+                .expect("the pipeline reaches NULL");
+            let Some(third) = unconfirmed_tone(reports_failure) else {
+                return;
+            };
+            let third_weak = third.pipeline().downgrade();
+            drop(third);
+            assert!(weak.upgrade().is_none(), "let go once only the list has it");
+            assert!(other_weak.upgrade().is_none());
+            third_weak
                 .upgrade()
                 .expect("held while PLAYING")
                 .set_state(gst::State::Null)
