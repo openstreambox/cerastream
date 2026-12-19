@@ -18,6 +18,10 @@
 //! Without the EOS the probe sends before NULL, the streaming thread re-enters
 //! `create` with `flushing` cleared and the teardown blocks in
 //! `gst_pad_stop_task` for good.
+//!
+//! The source can also hold READY -> PAUSED until the test lets it go, so a
+//! verified probe's deadline lapses while its worker is still opening: that
+//! worker then goes PLAYING and NULL on its own, after the caller gave up.
 
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -31,7 +35,9 @@ use gstreamer_base as gst_base;
 
 use cerastream_core::config::AudioBackend;
 
-use super::{probe_audio_open_with_factory, AudioSourceFactory};
+use super::{
+    probe_audio_open_with_factory, probe_verified_audio, AudioSourceFactory, CaptureRelease,
+};
 
 mod imp {
     use std::str::FromStr;
@@ -52,6 +58,9 @@ mod imp {
     /// the untimed wait in `create` is the only unbounded one, as in the original.
     const STAGE_WAIT: Duration = Duration::from_secs(5);
 
+    /// The longest the source holds READY -> PAUSED for a test that asked it to.
+    const HOLD_WAIT: Duration = Duration::from_secs(30);
+
     #[derive(Default)]
     pub struct Gate {
         flushing: bool,
@@ -66,6 +75,10 @@ mod imp {
         /// `create` was entered after both teardown unlocks with `flushing`
         /// cleared: the stranding order really happened.
         pub(super) staged: bool,
+        /// Hold READY -> PAUSED until [`StrandingSrc::release_ready`].
+        pub(super) hold_ready: bool,
+        /// READY -> PAUSED was entered while `hold_ready` was set.
+        pub(super) held: bool,
     }
 
     #[derive(Default)]
@@ -81,12 +94,26 @@ mod imp {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
+        pub(super) fn release_ready(&self) {
+            self.gate().hold_ready = false;
+            self.cond.notify_all();
+        }
+
         fn wait_until<'a>(
             &'a self,
-            mut gate: MutexGuard<'a, Gate>,
+            gate: MutexGuard<'a, Gate>,
             done: impl Fn(&Gate) -> bool,
         ) -> MutexGuard<'a, Gate> {
-            let deadline = Instant::now() + STAGE_WAIT;
+            self.wait_for(gate, STAGE_WAIT, done)
+        }
+
+        fn wait_for<'a>(
+            &'a self,
+            mut gate: MutexGuard<'a, Gate>,
+            limit: Duration,
+            done: impl Fn(&Gate) -> bool,
+        ) -> MutexGuard<'a, Gate> {
+            let deadline = Instant::now() + limit;
             while !done(&gate) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -139,6 +166,13 @@ mod imp {
             &self,
             transition: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+            if transition == gst::StateChange::ReadyToPaused {
+                let mut gate = self.gate();
+                if gate.hold_ready {
+                    gate.held = true;
+                    drop(self.wait_for(gate, HOLD_WAIT, |gate| !gate.hold_ready));
+                }
+            }
             if transition == gst::StateChange::PausedToPlaying {
                 self.gate().armed = true;
             }
@@ -171,6 +205,7 @@ mod imp {
             let mut gate = self.gate();
             *gate = Gate {
                 staged: gate.staged,
+                held: gate.held,
                 ..Gate::default()
             };
             Ok(())
@@ -276,6 +311,80 @@ fn a_pipewire_probe_torn_down_inside_the_deferred_unlock_stop_window_still_retur
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .expect("the probe built the source");
+    assert!(
+        source.imp().gate().staged,
+        "create must have been re-entered after both teardown unlocks with flushing cleared"
+    );
+}
+
+#[test]
+fn a_verified_pipewire_probe_whose_deadline_lapses_while_opening_still_releases() {
+    if gst::init().is_err()
+        || ["audioconvert", "audioresample", "capsfilter", "fakesink"]
+            .into_iter()
+            .any(|factory| gst::ElementFactory::find(factory).is_none())
+    {
+        eprintln!("SKIP verified PipeWire probe teardown: GStreamer factories unavailable");
+        return;
+    }
+    // Given a stranding source that holds READY -> PAUSED until released.
+    let made = Arc::new(std::sync::Mutex::new(None::<StrandingSrc>));
+    let made_by_factory = Arc::clone(&made);
+    let factory: Arc<AudioSourceFactory> = Arc::new(move |_spec| {
+        let source = glib::Object::new::<StrandingSrc>();
+        source.imp().gate().hold_ready = true;
+        *made_by_factory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source.clone());
+        Ok(source.upcast())
+    });
+    let release = Arc::new(CaptureRelease::default());
+
+    // When the verified probe's deadline lapses while the source is still at READY.
+    let (tx, rx) = mpsc::channel();
+    let probing = Arc::clone(&release);
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let outcome = probe_verified_audio(
+            AudioBackend::Pipewire,
+            "present",
+            deadline,
+            factory,
+            &probing,
+        );
+        let _ = tx.send(outcome);
+    });
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the caller returns at its deadline");
+    assert!(outcome.is_err(), "a probe that did not open in time fails");
+    let source = made
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("the probe built the source");
+    assert!(
+        source.imp().gate().held,
+        "the deadline lapsed inside READY -> PAUSED"
+    );
+    assert!(
+        !release.can_open(),
+        "the abandoned worker still owns the probe"
+    );
+
+    // And the worker, let go, reaches PLAYING and tears down inside the window.
+    source.imp().release_ready();
+
+    // Then its NULL transition completes and the release frees the device.
+    let freed = std::time::Instant::now() + Duration::from_secs(30);
+    while !release.can_open() {
+        assert!(
+            std::time::Instant::now() < freed,
+            "the abandoned worker must finish its NULL transition: a source whose late \
+             unlock_stop cleared flushing stays parked in create unless it was sent EOS first"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(
         source.imp().gate().staged,
         "create must have been re-entered after both teardown unlocks with flushing cleared"

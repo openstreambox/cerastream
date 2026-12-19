@@ -179,6 +179,11 @@ pub(in crate::engine) fn probe_verified_audio(
         release.retain(&pipeline);
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let cancel = release.cancel();
+        // The worker sends the EOS itself, after every PLAYING attempt: when the
+        // caller's deadline lapses first, this worker outlives it and drives the
+        // pipeline to NULL on its own (`CaptureRelease::run_owned`), so an EOS sent
+        // by the caller could find the source still at READY and skip it.
+        let ending = matches!(backend, AudioBackend::Pipewire).then(|| pipeline.clone());
         let playing = release.transition(&pipeline, remaining, move |pipeline| {
             if cancel
                 .as_ref()
@@ -186,18 +191,18 @@ pub(in crate::engine) fn probe_verified_audio(
             {
                 return None;
             }
-            if pipeline.set_state(gst::State::Playing).is_err() {
-                return Some(false);
+            let playing = pipeline.set_state(gst::State::Playing).is_ok() && {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
+                    u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
+                ));
+                status.is_ok() && current == gst::State::Playing
+            };
+            if let Some(pipeline) = &ending {
+                end_open_sources(pipeline);
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let (status, current, _) = pipeline.state(gst::ClockTime::from_nseconds(
-                u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX),
-            ));
-            Some(status.is_ok() && current == gst::State::Playing)
+            Some(playing)
         });
-        if matches!(backend, AudioBackend::Pipewire) {
-            end_open_sources(&pipeline);
-        }
         if !release.close(&pipeline) || std::time::Instant::now() >= deadline {
             return Err(super::super::mic_routes::unavailable());
         }
