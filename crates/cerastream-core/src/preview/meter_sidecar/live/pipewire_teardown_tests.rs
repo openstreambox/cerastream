@@ -280,7 +280,10 @@ fn ready() -> bool {
     .into_iter()
     .find(|factory| gst::ElementFactory::find(factory).is_none());
     if let Some(factory) = missing {
-        crate::jlog!(Warning, "SKIP meter sidecar teardown: '{factory}' is not installed");
+        crate::jlog!(
+            Warning,
+            "SKIP meter sidecar teardown: '{factory}' is not installed"
+        );
     }
     missing.is_none()
 }

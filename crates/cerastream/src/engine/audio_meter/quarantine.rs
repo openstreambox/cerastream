@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
+use cerastream_core::preview::audio_lease::RELEASE_TIMEOUT;
 use cerastream_core::preview::MeterSidecar;
 use cerastream_core::sources::AlsaPcmSpec;
 
@@ -91,6 +92,7 @@ fn release_key(backend: AudioBackend, device: &str) -> (&'static str, String) {
 pub(super) struct Quarantined<S> {
     sidecar: S,
     route: CaptureRoute,
+    retired_at: Instant,
 }
 
 /// A target's recent release history: how many retirements in a row failed to
@@ -127,7 +129,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let released_cleanly = sidecar.poll_release();
         self.record_release_outcome(&route, released_cleanly, now);
         if !released_cleanly {
-            self.quarantine.push(Quarantined { sidecar, route });
+            self.quarantine.push(Quarantined {
+                sidecar,
+                route,
+                retired_at: now,
+            });
         }
     }
 
@@ -135,9 +141,26 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// completed. Called on every tick so a transition that eventually
     /// finishes is reclaimed promptly rather than sitting quarantined for the
     /// life of the process.
-    pub(super) fn poll_quarantine(&mut self) {
-        self.quarantine
-            .retain_mut(|quarantined| !quarantined.sidecar.poll_release());
+    ///
+    /// The retire-time poll never waits, so a live pipeline's ordinary NULL
+    /// transition is always still in flight there and was counted as a failure.
+    /// One that completes within [`RELEASE_TIMEOUT`], the bound a blocking
+    /// `close()` would have waited, was a clean release after all and clears the
+    /// target's streak. Only a release that overran the bound, or never ends, keeps
+    /// counting toward the backoff, so routine swaps between cards never trip it.
+    pub(super) fn poll_quarantine(&mut self, now: Instant) {
+        let mut quarantine = std::mem::take(&mut self.quarantine);
+        quarantine.retain_mut(|held| {
+            if !held.sidecar.poll_release() {
+                return true;
+            }
+            if now.saturating_duration_since(held.retired_at) <= RELEASE_TIMEOUT {
+                self.release_health
+                    .remove(&release_key(held.route.backend, &held.route.device));
+            }
+            false
+        });
+        self.quarantine = quarantine;
     }
 
     /// Give every quarantined capture the program in flight bars its bounded release;

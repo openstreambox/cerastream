@@ -1,4 +1,5 @@
 use super::*;
+use cerastream_core::preview::audio_lease::RELEASE_TIMEOUT;
 use cerastream_ipc::events::MeterUnavailableReason;
 
 const ALIAS: &str = "plughw:CARD=DJIPocket3,DEV=0";
@@ -193,6 +194,9 @@ fn assert_program_level(rig: &mut Rig) -> Event {
 
 #[test]
 fn release_backoff_follows_the_endpoint_across_address_changes_not_address_reuse() {
+    // Each release is confirmed only after the bound a blocking close would have
+    // waited: slow, not routine, so the streak counts.
+    let overran = (RELEASE_TIMEOUT.as_millis() / TICK.as_millis()) as u32 + 1;
     let (mut rig, first_ack) = Rig::new();
     let mut first_ack = Some(first_ack);
     for _ in 0..3 {
@@ -206,7 +210,7 @@ fn release_backoff_follows_the_endpoint_across_address_changes_not_address_reuse
         assert!(rig.first_held.get(), "DJI opened before retirement");
         rig.meter
             .set_targets(&[target("unused", "hw:CARD=not-present")]);
-        rig.tick(1);
+        rig.tick(1 + overran);
         assert!(
             rig.first_held.get(),
             "retirement did not verify release yet"

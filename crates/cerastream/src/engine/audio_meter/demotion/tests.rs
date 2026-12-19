@@ -15,17 +15,27 @@ use cerastream_ipc::events::Event;
 
 use super::super::tests::{registry, TICK};
 use super::super::{AudioMeter, SidecarFactory};
-use super::{SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
+use super::{PREFERENCE_PROBE_MAX, SILENT_PROBE_WINDOW, SILENT_RETRY_WINDOW};
 
 const HDMI: &str = "hw:CARD=hdmirx";
 const ANALOG: &str = "hw:CARD=es8316";
 
+/// Every open the factory was asked for: the card, and when.
+type Opens = Vec<(String, Option<Instant>)>;
+
 #[derive(Default)]
 struct Bench {
     signal: Rc<Cell<bool>>,
-    opened: Rc<RefCell<Vec<String>>>,
+    opened: Rc<RefCell<Opens>>,
     alive: Rc<Cell<usize>>,
     most_alive: Rc<Cell<usize>>,
+    now: Cell<Option<Instant>>,
+    /// Every release needs a second poll, as a live pipeline's NULL transition does.
+    slow_release: Cell<bool>,
+    /// The HDMI pipeline never reaches NULL.
+    hdmi_release_stuck: Cell<bool>,
+    /// The factory cannot realize the HDMI pipeline.
+    hdmi_open_fails: Cell<bool>,
 }
 
 struct Factory(Rc<Bench>);
@@ -36,6 +46,7 @@ struct Sidecar {
     open: bool,
     lived_through_gap: bool,
     gave_stale_level: bool,
+    release_polled: bool,
 }
 
 fn level() -> AudioLevel {
@@ -51,6 +62,15 @@ impl MeterSidecar for Sidecar {
     fn close(&mut self) -> bool {
         self.open = false;
         true
+    }
+
+    fn poll_release(&mut self) -> bool {
+        self.open = false;
+        if self.hdmi && self.bench.hdmi_release_stuck.get() {
+            return false;
+        }
+        let first = !std::mem::replace(&mut self.release_polled, true);
+        !(first && self.bench.slow_release.get())
     }
 
     fn poll_level(&mut self) -> Option<AudioLevel> {
@@ -92,7 +112,13 @@ impl SidecarFactory for Factory {
 
     fn open(&mut self, _: AudioBackend, device: &str) -> Result<Sidecar, Option<Sidecar>> {
         let bench = &self.0;
-        bench.opened.borrow_mut().push(device.to_string());
+        bench
+            .opened
+            .borrow_mut()
+            .push((device.to_string(), bench.now.get()));
+        if device == HDMI && bench.hdmi_open_fails.get() {
+            return Err(None);
+        }
         bench.alive.set(bench.alive.get() + 1);
         bench
             .most_alive
@@ -103,6 +129,7 @@ impl SidecarFactory for Factory {
             open: true,
             lived_through_gap: false,
             gave_stale_level: false,
+            release_polled: false,
         })
     }
 }
@@ -112,7 +139,13 @@ struct Run {
     bench: Rc<Bench>,
     registry: DeviceRegistry,
     now: Instant,
+    /// Every published level: when, and from which card.
+    levels: Vec<(Instant, Option<String>)>,
 }
+
+/// The longest pause between two levels of a card that is metering; the fake
+/// delivers on every poll, so anything longer is a meter that stopped.
+const MAX_LEVEL_GAP: Duration = Duration::from_millis(600);
 
 impl Run {
     fn new(backend: AudioBackend, cards: &[(&str, &str)], preferred: Option<&str>) -> Self {
@@ -126,7 +159,16 @@ impl Run {
             bench,
             registry: registry(cards, now),
             now,
+            levels: Vec::new(),
         }
+    }
+
+    fn two_cards(backend: AudioBackend) -> Self {
+        Self::new(
+            backend,
+            &[("a-analog", "es8316"), ("b-hdmi", "hdmirx")],
+            Some(HDMI),
+        )
     }
 
     /// Tick for `span`, returning the card of every published level and whether
@@ -137,6 +179,7 @@ impl Run {
         let end = self.now + span;
         while self.now < end {
             self.now += TICK;
+            self.bench.now.set(Some(self.now));
             for event in self.meter.tick(&self.registry, self.now) {
                 if let Event::AudioLevel {
                     source,
@@ -147,7 +190,9 @@ impl Run {
                 {
                     unavailable |= gone == Some(true);
                     if channels.is_some() {
-                        cards.push(source.and_then(|source| source.identity));
+                        let card = source.and_then(|source| source.identity);
+                        self.levels.push((self.now, card.clone()));
+                        cards.push(card);
                     }
                 }
             }
@@ -163,10 +208,12 @@ impl Run {
     }
 
     /// How long after the signal returns the meter shows HDMI and keeps showing it,
-    /// with no level from any other card or `unavailable`, for `hold`.
+    /// with no level from any other card, no `unavailable` and no pause longer
+    /// than [`MAX_LEVEL_GAP`], for `hold`.
     fn time_to_sustained_hdmi(&mut self, watch: Duration, hold: Duration) -> Option<Duration> {
         let started = self.now;
         let mut held_since: Option<Instant> = None;
+        let mut last_hdmi: Option<Instant> = None;
         while self.now.duration_since(started) < watch {
             let tick_start = self.now;
             let (cards, unavailable) = self.ticks(TICK);
@@ -176,19 +223,44 @@ impl Run {
                     .iter()
                     .all(|card| card.as_deref() == Some("card:hdmirx"));
             if hdmi_only {
+                last_hdmi = Some(self.now);
                 let since = *held_since.get_or_insert(tick_start);
                 if self.now.duration_since(since) >= hold {
                     return Some(since.duration_since(started));
                 }
-            } else if !cards.is_empty() || unavailable {
+            } else if !cards.is_empty()
+                || unavailable
+                || last_hdmi.is_none_or(|at| self.now.duration_since(at) > MAX_LEVEL_GAP)
+            {
                 held_since = None;
             }
         }
         None
     }
 
+    /// The longest stretch without any published level since `from`.
+    fn longest_silence_since(&self, from: Instant) -> Duration {
+        let mut previous = from;
+        let mut longest = Duration::ZERO;
+        for (at, _) in self.levels.iter().filter(|(at, _)| *at > from) {
+            longest = longest.max(at.duration_since(previous));
+            previous = *at;
+        }
+        longest.max(self.now.duration_since(previous))
+    }
+
     fn opens(&self) -> usize {
         self.bench.opened.borrow().len()
+    }
+
+    /// When each open of `device` was attempted after `from`.
+    fn opens_of(&self, device: &str, from: Instant) -> Vec<Instant> {
+        self.bench
+            .opened
+            .borrow()
+            .iter()
+            .filter_map(|(opened, at)| at.filter(|at| opened == device && *at > from))
+            .collect()
     }
 }
 
@@ -225,6 +297,26 @@ fn a_sole_pipewire_hdmi_meter_realizes_a_fresh_sidecar_after_a_reconnect() {
     assert_eq!(run.bench.most_alive.get(), 1, "never two pipelines at once");
 }
 
+/// The one level a held pipeline gives after the reconnect counts even when the
+/// next tick comes a whole probe window later (a busy engine thread).
+#[test]
+fn a_returning_level_seen_on_a_late_tick_still_earns_a_fresh_sidecar() {
+    let mut run = Run::new(AudioBackend::Pipewire, &[("a-hdmi", "hdmirx")], Some(HDMI));
+    run.ticks(secs(5));
+    run.gap(secs(10));
+    let opens_through_gap = run.opens();
+    let (returned, _) = run.ticks(TICK);
+    assert_eq!(returned.len(), 1, "the held pipeline's one level");
+
+    run.now += SILENT_PROBE_WINDOW + secs(1);
+
+    assert!(
+        run.time_to_sustained_hdmi(secs(40), secs(10)).is_some(),
+        "the late tick must still see the return"
+    );
+    assert_eq!(run.opens(), opens_through_gap + 1);
+}
+
 /// A long gap costs nothing beyond the first retry: the silent sidecar is held,
 /// not reopened every window, until the source comes back.
 #[test]
@@ -244,16 +336,13 @@ fn a_sole_pipewire_hdmi_meter_does_not_reopen_while_the_signal_stays_off() {
 #[test]
 fn a_demoted_preferred_hdmi_card_wins_the_meter_back_after_a_reconnect() {
     for backend in [AudioBackend::Pipewire, AudioBackend::Alsa] {
-        let mut run = Run::new(
-            backend,
-            &[("a-analog", "es8316"), ("b-hdmi", "hdmirx")],
-            Some(HDMI),
-        );
+        let mut run = Run::two_cards(backend);
         let (before, _) = run.ticks(secs(5));
         assert_eq!(
             before.last().cloned().flatten().as_deref(),
             Some("card:hdmirx")
         );
+        let gap_start = run.now;
         run.gap(secs(10));
 
         let back = run.time_to_sustained_hdmi(secs(60), secs(10));
@@ -263,13 +352,16 @@ fn a_demoted_preferred_hdmi_card_wins_the_meter_back_after_a_reconnect() {
             back <= SILENT_RETRY_WINDOW + SILENT_PROBE_WINDOW * 2 + secs(1),
             "{backend:?}: back within one retry cycle, took {back:?}"
         );
-        assert!(
-            run.bench
-                .opened
-                .borrow()
-                .iter()
-                .any(|device| device == ANALOG),
-            "{backend:?}: the analog jack stood in during the gap"
+        let retries = usize::from(backend == AudioBackend::Pipewire);
+        assert_eq!(
+            run.opens_of(ANALOG, gap_start).len(),
+            1,
+            "{backend:?}: the analog jack stood in once"
+        );
+        assert_eq!(
+            run.opens_of(HDMI, gap_start).len(),
+            1 + retries,
+            "{backend:?}: one probe brought HDMI back"
         );
         assert_eq!(
             run.bench.most_alive.get(),
@@ -279,37 +371,140 @@ fn a_demoted_preferred_hdmi_card_wins_the_meter_back_after_a_reconnect() {
     }
 }
 
-/// While the preferred card stays off, the re-probe costs a bounded number of
-/// opens: one of each card per retry cycle, never one per tick.
+/// While the preferred card stays off, each probe costs one open of each card,
+/// and each probe that stays silent doubles the wait before the next, up to
+/// [`PREFERENCE_PROBE_MAX`]. The analog jack meters between probes.
 #[test]
-fn a_preferred_card_that_stays_off_is_reprobed_on_the_retry_cadence_only() {
-    let mut run = Run::new(
-        AudioBackend::Pipewire,
-        &[("a-analog", "es8316"), ("b-hdmi", "hdmirx")],
-        Some(HDMI),
-    );
+fn a_preferred_card_that_stays_off_is_reprobed_on_a_backed_off_cadence() {
+    let mut run = Run::two_cards(AudioBackend::Pipewire);
     run.ticks(secs(5));
+    let off = run.now;
     run.bench.signal.set(false);
-    let (cards, _) = run.ticks(secs(120));
+    run.ticks(secs(600));
 
-    let hdmi_probes = run
-        .bench
-        .opened
-        .borrow()
-        .iter()
-        .filter(|device| *device == HDMI)
-        .count();
-    let cycle = SILENT_RETRY_WINDOW + SILENT_PROBE_WINDOW;
-    let most = usize::try_from(secs(120).as_millis() / cycle.as_millis()).unwrap_or(0) + 3;
+    // The first HDMI open after the signal went is the fresh-proxy retry.
+    let probes = run.opens_of(HDMI, off)[1..].to_vec();
+    let analog = run.opens_of(ANALOG, off);
     assert!(
-        (5..=most).contains(&hdmi_probes),
-        "HDMI re-probed every cycle, at most {most}, got {hdmi_probes}"
+        (5..=600 / 60 + 4).contains(&probes.len()),
+        "probes over 600 s: {}",
+        probes.len()
+    );
+    let mut previous_wait = Duration::ZERO;
+    for pair in probes.windows(2) {
+        let wait = pair[1].duration_since(pair[0]);
+        assert!(
+            wait + TICK >= previous_wait,
+            "the wait never shrinks: {wait:?}"
+        );
+        assert!(wait <= PREFERENCE_PROBE_MAX + SILENT_PROBE_WINDOW + secs(1));
+        assert_eq!(
+            analog
+                .iter()
+                .filter(|at| (pair[0]..pair[1]).contains(at))
+                .count(),
+            1,
+            "one analog open per cycle"
+        );
+        previous_wait = wait;
+    }
+    assert!(
+        previous_wait >= PREFERENCE_PROBE_MAX,
+        "the wait reaches the cap"
     );
     assert!(
-        cards
-            .iter()
-            .any(|card| card.as_deref() == Some("card:es8316")),
-        "the analog jack still meters between probes"
+        run.longest_silence_since(probes[0]) <= SILENT_PROBE_WINDOW + secs(1),
+        "the analog jack meters between probes"
     );
     assert_eq!(run.bench.most_alive.get(), 1);
+}
+
+/// Stand in with the analog jack, then let a probe find HDMI still off.
+fn stand_in(backend: AudioBackend) -> Run {
+    let mut run = Run::two_cards(backend);
+    run.ticks(secs(5));
+    run.bench.signal.set(false);
+    run.ticks(secs(30));
+    run
+}
+
+/// A probe's HDMI pipeline that never reaches NULL blocks the next probe. The
+/// analog jack keeps metering instead of being retired for a probe that cannot
+/// open.
+#[test]
+fn a_preferred_card_blocked_by_its_own_release_leaves_the_stand_in_metering() {
+    for backend in [AudioBackend::Pipewire, AudioBackend::Alsa] {
+        let mut run = stand_in(backend);
+        run.bench.hdmi_release_stuck.set(true);
+        run.ticks(secs(60));
+
+        let watched = run.now;
+        run.ticks(secs(180));
+
+        assert!(run.opens_of(HDMI, watched).is_empty(), "{backend:?}");
+        assert!(
+            run.opens_of(ANALOG, watched).is_empty(),
+            "{backend:?}: the stand-in is never retired"
+        );
+        assert!(
+            run.longest_silence_since(watched) <= MAX_LEVEL_GAP,
+            "{backend:?}: the analog jack meters throughout"
+        );
+    }
+}
+
+/// A probe the factory cannot open leaves HDMI demoted: the analog jack is back
+/// on the same tick and the next attempt waits for the backed-off cadence.
+#[test]
+fn a_preferred_card_that_fails_to_open_returns_the_meter_to_the_stand_in() {
+    for backend in [AudioBackend::Pipewire, AudioBackend::Alsa] {
+        let mut run = stand_in(backend);
+        run.bench.hdmi_open_fails.set(true);
+        let watched = run.now;
+        run.ticks(secs(180));
+
+        let attempts = run.opens_of(HDMI, watched).len();
+        assert!(
+            (2..=180 / 20).contains(&attempts),
+            "{backend:?}: backed-off attempts, got {attempts}"
+        );
+        assert!(
+            run.longest_silence_since(watched) <= MAX_LEVEL_GAP,
+            "{backend:?}: the analog jack meters throughout"
+        );
+    }
+}
+
+/// A live pipeline's release always needs a second poll. Routine swaps between
+/// the two cards over a long gap must not trip the release backoff, which would
+/// lock both cards out for five minutes and leave nothing metering.
+#[test]
+fn routine_releases_over_many_probe_cycles_never_lock_a_card_out() {
+    let mut run = Run::two_cards(AudioBackend::Pipewire);
+    run.bench.slow_release.set(true);
+    run.ticks(secs(5));
+    run.bench.signal.set(false);
+    run.ticks(secs(60));
+    let watched = run.now;
+    run.ticks(secs(540));
+
+    assert!(
+        run.longest_silence_since(watched) <= SILENT_PROBE_WINDOW + secs(1),
+        "the analog jack meters between probes"
+    );
+    let probes = run.opens_of(HDMI, watched).len();
+    assert!(
+        probes >= 540 / 62 - 1,
+        "HDMI is still probed on its cadence, not locked out: {probes} probes"
+    );
+    assert!(
+        run.opens_of(ANALOG, watched).len() >= probes,
+        "and the analog jack is reopened after each"
+    );
+    run.bench.signal.set(true);
+    assert!(
+        run.time_to_sustained_hdmi(PREFERENCE_PROBE_MAX + secs(15), secs(10))
+            .is_some(),
+        "HDMI comes back at the next probe"
+    );
 }

@@ -27,6 +27,11 @@ pub(super) const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 /// on — no operator action, no restart.
 pub(super) const SILENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
+/// The longest wait between re-probes of a demoted preferred card whose source
+/// stays off. Bounds how long a returning source waits for the meter, and keeps
+/// the stand-in's interruptions to one probe window a minute.
+pub(super) const PREFERENCE_PROBE_MAX: Duration = Duration::from_secs(60);
+
 /// The live meter for one selected device.
 pub(super) struct Live<S: MeterSidecar> {
     pub(super) host: AudioMeterHost<S>,
@@ -79,20 +84,25 @@ impl<F: SidecarFactory> AudioMeter<F> {
             self.silent_retained_since = None;
             return false;
         };
-        if live.is_untriggered(now) {
-            self.silent_retained_since.get_or_insert(now);
-            live.host.note_sidecar_unavailable();
-            return true;
-        }
-        let returned = self.silent_retained_since.take().is_some_and(|since| {
+        // Checked before the silence: a tick that comes a probe window or more
+        // after the one returning level must still see it.
+        let returned = self.silent_retained_since.is_some_and(|since| {
             live.host
                 .last_sidecar_delivery()
                 .is_some_and(|delivered| delivered >= since)
         });
         if returned {
+            self.silent_retained_since = None;
             self.pipewire_retried_targets
                 .remove(&live.route.capture_target);
+            return false;
         }
+        if live.is_untriggered(now) {
+            self.silent_retained_since.get_or_insert(now);
+            live.host.note_sidecar_unavailable();
+            return true;
+        }
+        self.silent_retained_since = None;
         false
     }
 
@@ -176,42 +186,70 @@ impl<F: SidecarFactory> AudioMeter<F> {
     }
 
     /// The operator's preferred card was demoted while another card delivers: give
-    /// it a fresh probe every [`SILENT_RETRY_WINDOW`]. Without this a preferred HDMI
+    /// it a fresh probe on a backed-off cadence. Without this a preferred HDMI
     /// input that went silent for a few seconds (a source switched off, a cable
     /// reseated) stayed demoted for as long as the stand-in card delivered, so the
-    /// meter never returned to it. The probe lifts only the demotion: `reconcile`
-    /// then retires the stand-in through the quarantine and realizes a fresh
-    /// sidecar for the preferred card, and a probe that stays silent for
-    /// [`SILENT_PROBE_WINDOW`] demotes it again. That bounds the cost of a source
-    /// that stays off to one open of each card per cycle.
+    /// meter never returned to it.
+    ///
+    /// The stand-in is retired only for a probe that can run: a preferred target
+    /// still blocked by its own release keeps the stand-in metering, and a probe
+    /// the factory cannot open leaves the card demoted, so `reconcile` restores the
+    /// stand-in. A probe that stays silent for [`SILENT_PROBE_WINDOW`] demotes the
+    /// card again. The first probe comes [`SILENT_RETRY_WINDOW`] after the
+    /// demotion; each probe that does not deliver doubles the wait, up to
+    /// [`PREFERENCE_PROBE_MAX`], until the card delivers again. A source that
+    /// stays off costs one open of each card per cycle and a growing cycle.
     pub(super) fn reprobe_demoted_preference(&mut self, candidates: &[MeterTarget], now: Instant) {
-        let demoted_preference = candidates
-            .first()
-            .filter(|candidate| {
-                self.is_preferred(candidate) && self.untriggered.contains(&candidate.device)
-            })
-            .map(|candidate| candidate.device.clone());
+        let Some(preferred) = candidates.first().filter(|c| self.is_preferred(c)) else {
+            self.preference_retry_at = None;
+            self.preference_probes = 0;
+            return;
+        };
+        if !self.untriggered.contains(&preferred.device) {
+            self.preference_retry_at = None;
+            let delivered = self.live.as_ref().is_some_and(|live| {
+                live.route.device == preferred.device && live.host.last_sidecar_delivery().is_some()
+            });
+            if delivered {
+                self.preference_probes = 0;
+            }
+            return;
+        }
         let stand_in = candidates
             .iter()
             .any(|candidate| !self.untriggered.contains(&candidate.device));
-        let Some(device) = demoted_preference.filter(|_| stand_in) else {
+        if !stand_in {
             self.preference_retry_at = None;
             return;
-        };
-        match self.preference_retry_at {
-            None => self.preference_retry_at = Some(now + SILENT_RETRY_WINDOW),
-            Some(at)
-                if now >= at
-                    && self
-                        .live
-                        .as_ref()
-                        .is_none_or(|live| live.host.is_idle_stable()) =>
-            {
-                self.untriggered.remove(&device);
-                self.preference_retry_at = None;
-            }
-            Some(_) => {}
         }
+        let interval = self.preference_probe_interval();
+        let due = *self.preference_retry_at.get_or_insert(now + interval);
+        let idle = self
+            .live
+            .as_ref()
+            .is_none_or(|live| live.host.is_idle_stable());
+        if now < due || !idle {
+            return;
+        }
+        self.preference_probes = self.preference_probes.saturating_add(1);
+        self.preference_retry_at = Some(now + self.preference_probe_interval());
+        if self.target_blocked(self.backend, preferred, now) {
+            return;
+        }
+        self.retire_live(now);
+        if let Some(probe) = self.build_live(preferred, now) {
+            self.untriggered.remove(&preferred.device);
+            self.preference_retry_at = None;
+            self.live = Some(probe);
+        }
+    }
+
+    /// The wait before the next re-probe of the demoted preferred card.
+    fn preference_probe_interval(&self) -> Duration {
+        let doublings = self.preference_probes.min(3);
+        SILENT_RETRY_WINDOW
+            .saturating_mul(1 << doublings)
+            .min(PREFERENCE_PROBE_MAX)
     }
 }
 

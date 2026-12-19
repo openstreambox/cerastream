@@ -130,6 +130,9 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     /// When to re-probe the operator's preferred card, set only while it is demoted
     /// and another card stands in for it (see [`demotion`]).
     preference_retry_at: Option<Instant>,
+    /// Re-probes of the preferred card since it last delivered; each one that
+    /// stays silent doubles the wait before the next (see [`demotion`]).
+    preference_probes: u32,
     /// When the live PipeWire sidecar was first held open silent after its retry;
     /// a delivery after this instant means its source came back (see [`demotion`]).
     silent_retained_since: Option<Instant>,
@@ -196,6 +199,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             pipewire_retried_targets: BTreeSet::new(),
             retry_at: None,
             preference_retry_at: None,
+            preference_probes: 0,
             silent_retained_since: None,
             preferred: None,
             streaming_device: None,
@@ -220,6 +224,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
         self.preference_retry_at = None;
+        self.preference_probes = 0;
         self.silent_retained_since = None;
         self.regroup_targets();
     }
@@ -253,6 +258,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
         self.preference_retry_at = None;
+        self.preference_probes = 0;
         self.silent_retained_since = None;
     }
 
@@ -340,7 +346,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// it runs without the registry lock. The program is reported by
     /// [`Self::tick_report`], after the Stop fence.
     pub(super) fn tick_with(&mut self, registry: &MeterCandidates, now: Instant) -> Vec<Event> {
-        self.poll_quarantine();
+        self.poll_quarantine(now);
         self.expire_barrier(now);
         self.drain_retiring_targets(now);
         let selected = registry.of(self.backend);
@@ -713,6 +719,8 @@ mod tests {
     use cerastream_core::sources::{DiscoveredDevice, NullSink, PipeWireNodeIdentity};
     use cerastream_core::{config::AudioBackend, preview::AudioLevel};
     use cerastream_ipc::events::MeterOwner as WireOwner;
+
+    use cerastream_core::preview::audio_lease::RELEASE_TIMEOUT;
 
     use super::barrier::LAUNCH_BARRIER_MAX;
     use super::*;
@@ -1295,6 +1303,9 @@ mod tests {
         let t0 = Instant::now();
         let target = MeterTarget::opaque(DJI.to_string());
 
+        // Each release completes on its second poll, but only after the bound a
+        // blocking close would have waited: slow, not routine.
+        let overran = RELEASE_TIMEOUT + TICK;
         for i in 0..3 {
             let sidecar = FailsOnceThenReleases {
                 polls: Cell::new(0),
@@ -1304,7 +1315,7 @@ mod tests {
                 CaptureRoute::new(AudioBackend::Alsa, &target),
                 t0 + TICK * i,
             );
-            meter.poll_quarantine();
+            meter.poll_quarantine(t0 + TICK * i + overran);
         }
         assert!(
             meter.quarantine.is_empty(),
@@ -1324,6 +1335,35 @@ mod tests {
             !meter.target_blocked(AudioBackend::Alsa, &target, t0 + Duration::from_secs(301)),
             "but clear once the window has elapsed, so a target that recovers \
              is retried again rather than staying blocked for the process's life",
+        );
+    }
+
+    /// A live pipeline's NULL transition is never done at the retire-time poll,
+    /// which does not wait. One that completes within [`RELEASE_TIMEOUT`] is an
+    /// ordinary release: however many swaps a card goes through, it never backs off.
+    #[test]
+    fn releases_that_complete_within_the_bound_never_trip_the_backoff() {
+        let mut meter: AudioMeter<FailsOnceThenReleasesFactory> =
+            AudioMeter::with_factory(AudioBackend::Alsa, FailsOnceThenReleasesFactory);
+        let t0 = Instant::now();
+        let target = MeterTarget::opaque(DJI.to_string());
+
+        for i in 0..10 {
+            let retired = t0 + TICK * (2 * i);
+            meter.retire_sidecar(
+                FailsOnceThenReleases {
+                    polls: Cell::new(0),
+                },
+                CaptureRoute::new(AudioBackend::Alsa, &target),
+                retired,
+            );
+            meter.poll_quarantine(retired + TICK);
+        }
+
+        assert!(meter.quarantine.is_empty());
+        assert!(
+            !meter.target_blocked(AudioBackend::Alsa, &target, t0 + TICK * 20),
+            "ten timely releases in a row are not a failure streak"
         );
     }
 

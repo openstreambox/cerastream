@@ -117,7 +117,7 @@ fn start_is_refused_until_null_is_verified(release: Release, holder: Holder) {
             pipeline.current_state()
         );
         meter.confirm_stream(false, clock.now());
-        meter.poll_quarantine();
+        meter.poll_quarantine(clock.now());
     }
 
     tone.stop();
