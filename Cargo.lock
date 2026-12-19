@@ -196,6 +196,7 @@ dependencies = [
  "futures-util",
  "gstreamer",
  "gstreamer-app",
+ "gstreamer-base",
  "gstreamer-sdp",
  "gstreamer-webrtc",
  "libc",

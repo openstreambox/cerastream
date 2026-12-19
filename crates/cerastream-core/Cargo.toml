@@ -58,6 +58,9 @@ tokio-tungstenite = { version = "0.30", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
+# A `GstPushSrc` subclass that replays `pipewiresrc`'s unlock contract, for the
+# meter sidecar's teardown test (`preview/meter_sidecar/live/pipewire_teardown_tests.rs`).
+gstreamer-base = { version = "0.25", features = ["v1_22"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "test-util"] }
 tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

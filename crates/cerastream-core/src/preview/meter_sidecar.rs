@@ -203,6 +203,7 @@ mod live {
             device: &str,
         ) -> Result<Self, GraphError> {
             Self::realize_spec(
+                backend,
                 &build_meter_sidecar_spec_with_backend(backend, device),
                 device,
             )
@@ -214,11 +215,26 @@ mod live {
         /// # Errors
         /// Propagates [`GraphError`] from realization.
         pub fn realize_pinned(backend: AudioBackend, device: &str) -> Result<Self, GraphError> {
-            Self::realize_spec(&build_pinned_meter_sidecar_spec(backend, device), device)
+            Self::realize_spec(
+                backend,
+                &build_pinned_meter_sidecar_spec(backend, device),
+                device,
+            )
         }
 
-        fn realize_spec(spec: &GraphSpec, device: &str) -> Result<Self, GraphError> {
-            Self::realize_with_release_for_test(spec, device, Self::spawn_release)
+        /// Realize `spec` with the release worker its capture `backend` needs: a
+        /// PipeWire source is sent EOS before NULL (see [`end_open_sources`]), an
+        /// ALSA source is not.
+        fn realize_spec(
+            backend: AudioBackend,
+            spec: &GraphSpec,
+            device: &str,
+        ) -> Result<Self, GraphError> {
+            let release: ReleaseWorker = match backend {
+                AudioBackend::Pipewire => Self::spawn_release_ending_sources,
+                AudioBackend::Alsa => Self::spawn_release,
+            };
+            Self::realize_with_release_for_test(spec, device, release)
         }
 
         /// Realize `spec` with a scripted release outcome. Exposed as
@@ -402,12 +418,34 @@ mod live {
         }
 
         fn spawn_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+            Self::release_on_worker(pipeline, false)
+        }
+
+        fn spawn_release_ending_sources(
+            pipeline: &gst::Pipeline,
+        ) -> std::sync::mpsc::Receiver<bool> {
+            Self::release_on_worker(pipeline, true)
+        }
+
+        /// Drive `pipeline` to NULL on a named scratch thread, first ending its open
+        /// sources when `end_sources` is set. A thread that cannot be started drops
+        /// the sender, which [`resolve_release`] reads as an unconfirmed release.
+        fn release_on_worker(
+            pipeline: &gst::Pipeline,
+            end_sources: bool,
+        ) -> std::sync::mpsc::Receiver<bool> {
             let pipeline = pipeline.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let reached = pipeline.set_state(gst::State::Null).is_ok() && at_null(&pipeline);
-                let _ = tx.send(reached);
-            });
+            let _ = std::thread::Builder::new()
+                .name("meter-release".into())
+                .spawn(move || {
+                    if end_sources {
+                        end_open_sources(&pipeline);
+                    }
+                    let reached =
+                        pipeline.set_state(gst::State::Null).is_ok() && at_null(&pipeline);
+                    let _ = tx.send(reached);
+                });
             rx
         }
 
@@ -445,6 +483,35 @@ mod live {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 (false, SidecarState::Unconfirmed)
+            }
+        }
+    }
+
+    /// Send EOS to every source of `pipeline` that is at PAUSED or PLAYING, so a
+    /// `pipewiresrc` cannot strand its streaming thread when the release follows
+    /// PLAYING closely.
+    ///
+    /// `GstBaseSrc` defers the `unlock_stop` of PAUSED -> PLAYING to the streaming
+    /// thread's next `create`. When the NULL transition's two `unlock`s run before
+    /// that deferred call, it clears `pipewiresrc`'s flushing flag again, `create`
+    /// waits for a buffer with no timeout, and the release worker blocks in
+    /// `gst_pad_stop_task` for good: two threads lost, the source's streaming thread
+    /// and the worker. `pipewiresrc` handles EOS itself, without chaining up to
+    /// `GstBaseSrc`: it sets a flag that `create` checks before every wait and only
+    /// `stop` clears, so the late `unlock_stop` cannot undo it. ALSA sources are
+    /// deliberately not sent EOS: `GstBaseSrc`'s own EOS handling waits for `create`
+    /// to return, which an `alsasrc` stuck in its read retry loop never does.
+    ///
+    /// `pipewiresrc`'s EOS handler takes the event and never releases it, so each
+    /// release leaks one EOS event (about a hundred bytes). It is not released here:
+    /// a plugin that does release it would then free it twice.
+    fn end_open_sources(pipeline: &gst::Pipeline) {
+        for source in pipeline.iterate_sources().into_iter().flatten() {
+            if matches!(
+                source.current_state(),
+                gst::State::Paused | gst::State::Playing
+            ) {
+                let _ = source.send_event(gst::event::Eos::new());
             }
         }
     }
@@ -524,6 +591,9 @@ mod live {
     }
 
     #[cfg(test)]
+    mod pipewire_teardown_tests;
+
+    #[cfg(test)]
     mod tests {
         use std::time::{Duration, Instant};
 
@@ -571,7 +641,7 @@ mod live {
             }
             let mut spec = build_meter_sidecar_spec("unused");
             spec.elements[0] = src;
-            MeterSidecarPipeline::realize_spec(&spec, device).ok()
+            MeterSidecarPipeline::realize_spec(AudioBackend::Alsa, &spec, device).ok()
         }
 
         /// The properties must reach `pipewiresrc` as the string fields it copies onto
