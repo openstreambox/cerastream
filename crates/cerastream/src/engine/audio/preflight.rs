@@ -32,6 +32,7 @@ use super::super::encode::{link, make};
 use super::super::mic_routes::CaptureRelease;
 use super::{program_audio_source_spec, AudioSourceFactory};
 use cerastream_core::config::AudioBackend;
+use cerastream_core::preview::end_open_sources;
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 
 mod alsa_retry;
@@ -147,6 +148,9 @@ fn probe_audio_open_once(
         }
         Err(audio_device_unavailable(backend, device))
     })();
+    // A probe that goes PLAYING -> NULL at once can leave `pipewiresrc` parked in an
+    // untimed buffer wait, and `set_state(Null)` then never returns. End-of-stream
+    // releases that wait; see `end_open_sources`.
     if matches!(backend, AudioBackend::Pipewire) {
         end_open_sources(&pipeline);
     }
@@ -212,38 +216,6 @@ pub(in crate::engine) fn probe_verified_audio(
             retry_while_unavailable(window, ALSA_BUSY_RETRY_INTERVAL, probe)
         }
         AudioBackend::Pipewire => probe(),
-    }
-}
-
-/// Mark every running source of the probe at end-of-stream before it is torn down.
-///
-/// `pipewiresrc` (1.4.2 on the device image, unchanged through 1.6 and PipeWire
-/// master) waits for a buffer in `create` with an untimed `pw_thread_loop_wait` and
-/// leaves that wait only on `flushing` or `eos`. A live `GstBaseSrc` going to PLAYING
-/// defers its `unlock_stop` until the streaming thread next enters `create`; when the
-/// probe's immediate PLAYING -> NULL lands first, both teardown `unlock`s set
-/// `flushing`, the late `unlock_stop` clears it again, and the buffer wait then runs
-/// on a stream that was already made inactive. The thread never returns, so
-/// `set_state(Null)` blocks for good in `gst_pad_stop_task` and the engine stops
-/// answering. `eos` has no such race: `pipewiresrc` sets it under the loop lock,
-/// checks it before every buffer wait and clears it only in `stop`, which runs after
-/// the streaming task has been stopped. (The earlier format negotiation wait in
-/// `create` does not look at `eos`, but it is timed.)
-///
-/// The stream is opened at NULL -> READY; only a source at PAUSED or above has a
-/// streaming thread that can be parked in that wait, so those are the ones marked.
-///
-/// `pipewiresrc`'s EOS handler takes the event and never releases it, so each call
-/// leaks one EOS event (a few hundred bytes per probe). It is not released here: a
-/// plugin that does release it would then free it twice.
-fn end_open_sources(pipeline: &gst::Pipeline) {
-    for source in pipeline.iterate_sources().into_iter().flatten() {
-        if matches!(
-            source.current_state(),
-            gst::State::Paused | gst::State::Playing
-        ) {
-            let _ = source.send_event(gst::event::Eos::new());
-        }
     }
 }
 

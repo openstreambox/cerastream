@@ -75,7 +75,7 @@ pub use idle::{IdleMseMuxer, IdlePreviewPipeline, PlayOutcome};
 pub use leg::PreviewLeg;
 
 #[cfg(feature = "gst")]
-pub use meter_sidecar::MeterSidecarPipeline;
+pub use meter_sidecar::{end_open_sources, MeterSidecarPipeline};
 
 #[cfg(feature = "webrtc")]
 pub use webrtc::{

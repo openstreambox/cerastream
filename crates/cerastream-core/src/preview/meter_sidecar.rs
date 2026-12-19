@@ -100,7 +100,7 @@ pub fn build_pinned_meter_sidecar_spec(backend: AudioBackend, device: &str) -> G
 }
 
 #[cfg(feature = "gst")]
-pub use live::MeterSidecarPipeline;
+pub use live::{end_open_sources, MeterSidecarPipeline};
 
 #[cfg(feature = "gst")]
 mod live {
@@ -488,24 +488,32 @@ mod live {
     }
 
     /// Send EOS to every source of `pipeline` that is at PAUSED or PLAYING, so a
-    /// `pipewiresrc` cannot strand its streaming thread when the release follows
-    /// PLAYING closely.
+    /// `pipewiresrc` cannot strand its streaming thread when the pipeline goes to NULL
+    /// soon after PLAYING. The meter's release worker and the engine's audio probes
+    /// both call it, for the PipeWire backend only.
     ///
-    /// `GstBaseSrc` defers the `unlock_stop` of PAUSED -> PLAYING to the streaming
-    /// thread's next `create`. When the NULL transition's two `unlock`s run before
-    /// that deferred call, it clears `pipewiresrc`'s flushing flag again, `create`
-    /// waits for a buffer with no timeout, and the release worker blocks in
-    /// `gst_pad_stop_task` for good: two threads lost, the source's streaming thread
-    /// and the worker. `pipewiresrc` handles EOS itself, without chaining up to
-    /// `GstBaseSrc`: it sets a flag that `create` checks before every wait and only
-    /// `stop` clears, so the late `unlock_stop` cannot undo it. ALSA sources are
-    /// deliberately not sent EOS: `GstBaseSrc`'s own EOS handling waits for `create`
-    /// to return, which an `alsasrc` stuck in its read retry loop never does.
+    /// `pipewiresrc` (1.4.2 on the device image, unchanged through 1.6 and PipeWire
+    /// master) waits for a buffer in `create` with an untimed `pw_thread_loop_wait` and
+    /// leaves that wait only on `flushing` or `eos`. `GstBaseSrc` defers the
+    /// `unlock_stop` of PAUSED -> PLAYING to the streaming thread's next `create`. When
+    /// the NULL transition's two `unlock`s run before that deferred call, it clears the
+    /// flushing flag again, `create` waits on a stream that was already made inactive,
+    /// and `set_state(Null)` blocks for good in `gst_pad_stop_task`: two threads lost,
+    /// the source's streaming thread and the one tearing it down. `pipewiresrc` handles
+    /// EOS itself, without chaining up to `GstBaseSrc`: it sets the flag under the loop
+    /// lock, checks it before every buffer wait and clears it only in `stop`, after the
+    /// streaming task has ended, so no unlock order can undo it. (The earlier format
+    /// negotiation wait in `create` does not look at `eos`, but it is timed.)
     ///
-    /// `pipewiresrc`'s EOS handler takes the event and never releases it, so each
-    /// release leaks one EOS event (about a hundred bytes). It is not released here:
-    /// a plugin that does release it would then free it twice.
-    fn end_open_sources(pipeline: &gst::Pipeline) {
+    /// The stream is opened at NULL -> READY; only a source at PAUSED or above has a
+    /// streaming thread that can be parked in that wait, so those are the ones marked.
+    /// ALSA sources must not be sent EOS: `GstBaseSrc`'s own EOS handling waits for
+    /// `create` to return, which an `alsasrc` stuck in its read retry loop never does.
+    ///
+    /// `pipewiresrc`'s EOS handler takes the event and never releases it, so each call
+    /// leaks one EOS event (about a hundred bytes). It is not released here: a plugin
+    /// that does release it would then free it twice.
+    pub fn end_open_sources(pipeline: &gst::Pipeline) {
         for source in pipeline.iterate_sources().into_iter().flatten() {
             if matches!(
                 source.current_state(),
