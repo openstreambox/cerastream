@@ -47,7 +47,7 @@ const B_RMS: f64 = -30.0;
 const PICK_A: &str = "hw:CARD=e3picka";
 const PICK_B: &str = "hw:CARD=e3pickb";
 
-type Release = fn(&gst::Pipeline) -> mpsc::Receiver<bool>;
+type Release = fn(&gst::Pipeline) -> mpsc::Receiver<Option<Instant>>;
 
 struct Rig {
     engine: Arc<Engine>,
@@ -285,10 +285,12 @@ fn targets(device: &str) -> Value {
 }
 
 /// A release that completes at once, as a healthy card's does.
-fn released(pipeline: &gst::Pipeline) -> mpsc::Receiver<bool> {
+fn released(pipeline: &gst::Pipeline) -> mpsc::Receiver<Option<Instant>> {
     pipeline.set_state(gst::State::Null).expect("NULL");
     let (released, ack) = mpsc::channel();
-    released.send(true).expect("release receiver");
+    released
+        .send(Some(Instant::now()))
+        .expect("release receiver");
     ack
 }
 

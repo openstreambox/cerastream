@@ -379,7 +379,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         events.extend(self.tick_targets(registry, targeted, now));
         // A release retired this tick can finish while a bounded open blocks the
-        // tick; judge it at the tick's time, not after the next tick's wait.
+        // tick; reap it now rather than after the next tick's wait. It is judged by
+        // when it reached NULL, so the blocked open neither hides nor adds delay.
         self.poll_quarantine(now);
         events
     }

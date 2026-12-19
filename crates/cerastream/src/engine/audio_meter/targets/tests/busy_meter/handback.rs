@@ -24,9 +24,9 @@ pub(super) fn state(line: &Value) -> (Value, Value) {
 }
 
 /// A release the device never acknowledges, so the card cannot be handed over.
-pub(super) fn unacknowledged(_: &gst::Pipeline) -> mpsc::Receiver<bool> {
+pub(super) fn unacknowledged(_: &gst::Pipeline) -> mpsc::Receiver<Option<Instant>> {
     let (acknowledged, ack) = mpsc::channel();
-    acknowledged.send(false).expect("release receiver");
+    acknowledged.send(None).expect("release receiver");
     ack
 }
 

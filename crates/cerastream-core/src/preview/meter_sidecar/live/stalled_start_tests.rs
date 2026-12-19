@@ -156,7 +156,7 @@ fn a_quick_failing_start_is_refused_and_released_inside_the_call() {
 
 static RELEASES: AtomicUsize = AtomicUsize::new(0);
 
-fn counted_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+fn counted_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<Option<Instant>> {
     RELEASES.fetch_add(1, Ordering::SeqCst);
     MeterSidecarPipeline::spawn_release(pipeline)
 }

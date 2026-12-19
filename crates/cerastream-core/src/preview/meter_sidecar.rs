@@ -104,7 +104,7 @@ pub use live::{end_open_sources, MeterSidecarPipeline};
 
 #[cfg(feature = "gst")]
 mod live {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -164,7 +164,7 @@ mod live {
         /// [`REACQUIRE_TIMEOUT`] and its starter will release it once the start
         /// ends; that worker is still running, and the retained receiver is the
         /// only way to learn the outcome.
-        ReleaseInFlight(std::sync::mpsc::Receiver<bool>),
+        ReleaseInFlight(std::sync::mpsc::Receiver<Released>),
         /// A release ended without reaching NULL: it failed, or its worker was lost.
         /// Nothing is in flight, and nothing says the device was let go either.
         Unconfirmed,
@@ -181,11 +181,18 @@ mod live {
         device: String,
         release: ReleaseWorker,
         state: SidecarState,
+        /// When the last confirmed release reached NULL, as its worker saw it.
+        released_at: Option<Instant>,
         drain: BusDrain,
     }
 
+    /// What a release worker reports: when the pipeline reached NULL, or `None`
+    /// when it did not. The worker takes the time itself, so a caller that could
+    /// only look later still learns how long the release really took.
+    type Released = Option<Instant>;
+
     /// Starts driving a pipeline to NULL and returns where the outcome will arrive.
-    type ReleaseWorker = fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<bool>;
+    type ReleaseWorker = fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<Released>;
 
     /// How a bounded start ended.
     enum Start {
@@ -292,13 +299,14 @@ mod live {
         pub fn realize_with_release_for_test(
             spec: &GraphSpec,
             device: &str,
-            release: fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<bool>,
+            release: fn(&gst::Pipeline) -> std::sync::mpsc::Receiver<Option<Instant>>,
         ) -> Result<Self, GraphError> {
             Ok(Self {
                 realized: RealizedGraph::realize(spec)?,
                 release,
                 device: device.to_string(),
                 state: SidecarState::Closed,
+                released_at: None,
                 drain: BusDrain::default(),
             })
         }
@@ -409,8 +417,8 @@ mod live {
                 // The caller gave up on this start: no one else may touch the
                 // pipeline until it is back at NULL.
                 if kept_rx.recv().is_err() {
-                    let reached = release(&pipeline).recv().unwrap_or(false);
-                    let _ = released_tx.send(reached);
+                    let released = release(&pipeline).recv().unwrap_or(None);
+                    let _ = released_tx.send(released);
                 }
             });
             if starter.is_err() {
@@ -504,9 +512,12 @@ mod live {
                     (self.release)(self.realized.pipeline())
                 }
             };
-            let (reached, state) = resolve_release(rx, budget);
+            let (released, state) = resolve_release(rx, budget);
             self.state = state;
-            reached || self.verify_unconfirmed()
+            if released.is_some() {
+                self.released_at = released;
+            }
+            released.is_some() || self.verify_unconfirmed()
         }
 
         /// Whether a release that ended unconfirmed is now verified at NULL, the only
@@ -516,17 +527,18 @@ mod live {
                 && at_null(self.realized.pipeline());
             if verified {
                 self.state = SidecarState::Closed;
+                self.released_at = Some(Instant::now());
             }
             verified
         }
 
-        fn spawn_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+        fn spawn_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<Released> {
             Self::release_on_worker(pipeline, false)
         }
 
         fn spawn_release_ending_sources(
             pipeline: &gst::Pipeline,
-        ) -> std::sync::mpsc::Receiver<bool> {
+        ) -> std::sync::mpsc::Receiver<Released> {
             Self::release_on_worker(pipeline, true)
         }
 
@@ -536,7 +548,7 @@ mod live {
         fn release_on_worker(
             pipeline: &gst::Pipeline,
             end_sources: bool,
-        ) -> std::sync::mpsc::Receiver<bool> {
+        ) -> std::sync::mpsc::Receiver<Released> {
             let pipeline = pipeline.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new()
@@ -547,7 +559,7 @@ mod live {
                     }
                     let reached =
                         pipeline.set_state(gst::State::Null).is_ok() && at_null(&pipeline);
-                    let _ = tx.send(reached);
+                    let _ = tx.send(reached.then(Instant::now));
                 });
             rx
         }
@@ -575,17 +587,17 @@ mod live {
     /// whose worker vanished, is `Unconfirmed`, which waits on nothing and acknowledges
     /// nothing.
     fn resolve_release(
-        rx: std::sync::mpsc::Receiver<bool>,
+        rx: std::sync::mpsc::Receiver<Released>,
         budget: std::time::Duration,
-    ) -> (bool, SidecarState) {
+    ) -> (Released, SidecarState) {
         match rx.recv_timeout(budget) {
-            Ok(true) => (true, SidecarState::Closed),
-            Ok(false) => (false, SidecarState::Unconfirmed),
+            Ok(Some(at)) => (Some(at), SidecarState::Closed),
+            Ok(None) => (None, SidecarState::Unconfirmed),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                (false, SidecarState::ReleaseInFlight(rx))
+                (None, SidecarState::ReleaseInFlight(rx))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                (false, SidecarState::Unconfirmed)
+                (None, SidecarState::Unconfirmed)
             }
         }
     }
@@ -670,6 +682,11 @@ mod live {
 
         fn poll_release(&mut self) -> bool {
             self.release_within(Duration::ZERO)
+        }
+
+        fn released_at(&self) -> Option<Instant> {
+            self.released_at
+                .filter(|_| matches!(self.state, SidecarState::Closed))
         }
 
         fn poll_level(&mut self) -> Option<AudioLevel> {
@@ -920,40 +937,47 @@ mod live {
         /// receiver must be retained instead, and the outstanding release resumed.
         #[test]
         fn a_timed_out_release_retains_its_handle_and_is_resumed_not_restarted() {
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, rx) = std::sync::mpsc::channel::<Released>();
 
             let (reached, state) = resolve_release(rx, Duration::from_millis(20));
-            assert!(!reached, "an unfinished release is never reported released");
+            assert!(
+                reached.is_none(),
+                "an unfinished release is never reported released"
+            );
             let SidecarState::ReleaseInFlight(retained) = state else {
                 panic!("a timed-out release must retain its receiver");
             };
 
             // The original worker finally finishes: the RETAINED handle is what
             // learns it, which is the whole point of keeping it.
-            tx.send(true).expect("the worker reports its outcome");
+            tx.send(Some(Instant::now()))
+                .expect("the worker reports its outcome");
             let (reached, state) = resolve_release(retained, Duration::from_millis(500));
-            assert!(reached, "the resumed release reports the real outcome");
+            assert!(
+                reached.is_some(),
+                "the resumed release reports the real outcome"
+            );
             assert!(matches!(state, SidecarState::Closed));
         }
 
         /// A vanished worker is neither in flight nor confirmed released.
         #[test]
         fn a_release_worker_that_disappears_is_unconfirmed_rather_than_in_flight() {
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, rx) = std::sync::mpsc::channel::<Released>();
             drop(tx);
             let (reached, state) = resolve_release(rx, Duration::from_secs(5));
-            assert!(!reached);
+            assert!(reached.is_none());
             assert!(matches!(state, SidecarState::Unconfirmed));
         }
 
         /// The two ways a release can end without a positive acknowledgement.
-        fn reports_failure(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+        fn reports_failure(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<Released> {
             let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(false).expect("the receiver is alive");
+            tx.send(None).expect("the receiver is alive");
             rx
         }
 
-        fn vanishes(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+        fn vanishes(_: &gst::Pipeline) -> std::sync::mpsc::Receiver<Released> {
             std::sync::mpsc::channel().1
         }
 
@@ -1063,7 +1087,7 @@ mod live {
             let Some(mut sidecar) = finite_tone_sidecar() else {
                 return;
             };
-            let (_tx, never_answers) = std::sync::mpsc::channel::<bool>();
+            let (_tx, never_answers) = std::sync::mpsc::channel::<Released>();
             sidecar.state = SidecarState::ReleaseInFlight(never_answers);
 
             assert!(!sidecar.is_open(), "an in-flight release holds no device");
@@ -1094,7 +1118,7 @@ mod live {
             let Some(mut sidecar) = finite_tone_sidecar() else {
                 return;
             };
-            let (_tx, never_answers) = std::sync::mpsc::channel::<bool>();
+            let (_tx, never_answers) = std::sync::mpsc::channel::<Released>();
             sidecar.state = SidecarState::ReleaseInFlight(never_answers);
 
             let started = Instant::now();
@@ -1125,13 +1149,14 @@ mod live {
             let Some(mut sidecar) = finite_tone_sidecar() else {
                 return;
             };
-            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, rx) = std::sync::mpsc::channel::<Released>();
             sidecar.state = SidecarState::ReleaseInFlight(rx);
 
             assert!(!MeterSidecar::poll_release(&mut sidecar));
             assert!(matches!(sidecar.state, SidecarState::ReleaseInFlight(_)));
 
-            tx.send(true).expect("the worker reports its outcome");
+            tx.send(Some(Instant::now()))
+                .expect("the worker reports its outcome");
             assert!(
                 MeterSidecar::poll_release(&mut sidecar),
                 "the now-finished release must be observed on the next poll"

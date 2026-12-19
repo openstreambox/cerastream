@@ -28,6 +28,13 @@ pub trait MeterSidecar {
     fn poll_release(&mut self) -> bool {
         self.close()
     }
+    /// When the release that [`Self::poll_release`] or [`Self::close`] confirmed
+    /// actually reached NULL, if the sidecar knows. A caller that could not poll
+    /// while a release finished (its loop was blocked) judges the release by this
+    /// rather than by when it looked. `None` for a fake that does not model it.
+    fn released_at(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// The latest level sample since the last poll, if any (meaningful only open).
     fn poll_level(&mut self) -> Option<AudioLevel>;
     /// Whether this sidecar currently holds the handle.

@@ -148,13 +148,19 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// `close()` would have waited, was a clean release after all and clears the
     /// target's streak. Only a release that overran the bound, or never ends, keeps
     /// counting toward the backoff, so routine swaps between cards never trip it.
+    ///
+    /// A release is judged by when it reached NULL, as the sidecar reports it, not
+    /// by when this poll saw it: a bounded open in the same tick can hold the loop
+    /// for longer than the bound, and the release may have finished early or late
+    /// within that wait. `now` stands in only for a sidecar that cannot tell.
     pub(super) fn poll_quarantine(&mut self, now: Instant) {
         let mut quarantine = std::mem::take(&mut self.quarantine);
         quarantine.retain_mut(|held| {
             if !held.sidecar.poll_release() {
                 return true;
             }
-            if now.saturating_duration_since(held.retired_at) <= RELEASE_TIMEOUT {
+            let released_at = held.sidecar.released_at().unwrap_or(now);
+            if released_at.saturating_duration_since(held.retired_at) <= RELEASE_TIMEOUT {
                 self.release_health
                     .remove(&release_key(held.route.backend, &held.route.device));
             }

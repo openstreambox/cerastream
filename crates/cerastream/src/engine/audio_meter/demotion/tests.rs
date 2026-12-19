@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
-use cerastream_core::preview::audio_lease::REACQUIRE_TIMEOUT;
+use cerastream_core::preview::audio_lease::{REACQUIRE_TIMEOUT, RELEASE_TIMEOUT};
 use cerastream_core::preview::{AudioLevel, MeterSidecar};
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
@@ -37,10 +37,14 @@ struct Bench {
     hdmi_release_stuck: Cell<bool>,
     /// The factory cannot realize the HDMI pipeline.
     hdmi_open_fails: Cell<bool>,
-    /// A failing HDMI open first runs out its whole start bound.
-    hdmi_open_times_out: Cell<bool>,
+    /// How long a failing HDMI open holds the meter's loop before it gives up.
+    /// The bench clock advances by this much inside the open.
+    hdmi_open_stall: Cell<Duration>,
     /// How long the open in this tick held the meter's loop.
     stalled: Cell<Duration>,
+    /// Every release reaches NULL this long after it began, on the bench clock,
+    /// and the sidecar reports when it did.
+    release_takes: Cell<Option<Duration>>,
 }
 
 struct Factory(Rc<Bench>);
@@ -52,6 +56,9 @@ struct Sidecar {
     lived_through_gap: bool,
     gave_stale_level: bool,
     release_polled: bool,
+    /// When this sidecar's release began and when it reaches NULL, under
+    /// `release_takes`.
+    release: Option<(Instant, Instant)>,
 }
 
 fn level() -> AudioLevel {
@@ -73,6 +80,11 @@ impl MeterSidecar for Sidecar {
         self.open = false;
         if self.hdmi && self.bench.hdmi_release_stuck.get() {
             return false;
+        }
+        if let Some(takes) = self.bench.release_takes.get() {
+            let now = self.bench.now.get().expect("the bench clock runs");
+            let (_, done) = *self.release.get_or_insert((now, now + takes));
+            return now >= done;
         }
         let first = !std::mem::replace(&mut self.release_polled, true);
         !(first && self.bench.slow_release.get())
@@ -104,6 +116,13 @@ impl MeterSidecar for Sidecar {
     fn is_open(&self) -> bool {
         self.open
     }
+
+    fn released_at(&self) -> Option<Instant> {
+        let now = self.bench.now.get()?;
+        self.release
+            .map(|(_, done)| done)
+            .filter(|done| now >= *done)
+    }
 }
 
 impl Drop for Sidecar {
@@ -122,9 +141,9 @@ impl SidecarFactory for Factory {
             .borrow_mut()
             .push((device.to_string(), bench.now.get()));
         if device == HDMI && bench.hdmi_open_fails.get() {
-            if bench.hdmi_open_times_out.get() {
-                bench.stalled.set(REACQUIRE_TIMEOUT);
-            }
+            let stall = bench.hdmi_open_stall.get();
+            bench.now.set(bench.now.get().map(|now| now + stall));
+            bench.stalled.set(stall);
             return Err(None);
         }
         bench.alive.set(bench.alive.get() + 1);
@@ -138,6 +157,7 @@ impl SidecarFactory for Factory {
             lived_through_gap: false,
             gave_stale_level: false,
             release_polled: false,
+            release: None,
         })
     }
 }
@@ -497,7 +517,7 @@ fn a_stand_in_released_during_a_timed_out_probe_keeps_metering_between_probes() 
     let mut run = stand_in(AudioBackend::Pipewire);
     run.bench.slow_release.set(true);
     run.bench.hdmi_open_fails.set(true);
-    run.bench.hdmi_open_times_out.set(true);
+    run.bench.hdmi_open_stall.set(REACQUIRE_TIMEOUT);
     let watched = run.now;
     run.ticks(secs(400));
 
@@ -513,6 +533,71 @@ fn a_stand_in_released_during_a_timed_out_probe_keeps_metering_between_probes() 
     assert!(
         run.longest_silence_since(watched) <= REACQUIRE_TIMEOUT + MAX_LEVEL_GAP,
         "the analog jack meters between probes"
+    );
+}
+
+/// A probe whose HDMI open fails only after both of its bounds (the PLAYING
+/// request, then the state wait) holds the meter's loop for twice the start
+/// bound. The analog jack retired for each probe releases `release` after
+/// retirement, on the clock that runs inside that open.
+fn stand_in_with_slow_probes(release: Duration) -> Run {
+    let run = stand_in(AudioBackend::Pipewire);
+    run.bench.release_takes.set(Some(release));
+    run.bench.hdmi_open_fails.set(true);
+    run.bench.hdmi_open_stall.set(2 * REACQUIRE_TIMEOUT);
+    run
+}
+
+/// A jack release that reaches NULL early in a long probe open was prompt, even
+/// though the loop sees it only once the open gives up, past the release bound.
+#[test]
+fn a_prompt_release_during_a_long_probe_open_stays_clean() {
+    let mut run = stand_in_with_slow_probes(RELEASE_TIMEOUT / 3);
+    let watched = run.now;
+    run.ticks(secs(400));
+
+    let probes = run.opens_of(HDMI, watched).len();
+    assert!(
+        probes >= 5,
+        "HDMI is probed on its cadence: {probes} probes"
+    );
+    assert!(
+        run.opens_of(ANALOG, watched).len() >= probes,
+        "the analog jack is reopened after every probe"
+    );
+    assert!(
+        run.longest_silence_since(watched) <= 2 * REACQUIRE_TIMEOUT + MAX_LEVEL_GAP,
+        "the analog jack meters between probes"
+    );
+}
+
+/// A jack release that overruns its bound fails, even when it ends inside the
+/// same probe open and the loop first sees it then. Three in a row back the
+/// jack off for five minutes.
+#[test]
+fn an_over_budget_release_during_a_long_probe_open_counts_toward_the_backoff() {
+    let mut run = stand_in_with_slow_probes(RELEASE_TIMEOUT + Duration::from_millis(500));
+    let watched = run.now;
+    run.ticks(secs(600));
+
+    let hdmi = run.opens_of(HDMI, watched);
+    let analog = run.opens_of(ANALOG, watched);
+    assert!(hdmi.len() >= 4, "HDMI is probed on its cadence: {hdmi:?}");
+    let reopened_between =
+        |from: Instant, to: Instant| analog.iter().any(|at| *at > from && *at < to);
+    assert!(
+        reopened_between(hdmi[0], hdmi[1]) && reopened_between(hdmi[1], hdmi[2]),
+        "the jack is reopened after its first two failed releases"
+    );
+    // The five-minute backoff, less a few seconds of slack.
+    let backoff = secs(295);
+    assert!(
+        !reopened_between(hdmi[2], hdmi[2] + backoff),
+        "the third failed release backs the jack off: {analog:?}"
+    );
+    assert!(
+        run.longest_silence_since(watched) >= backoff,
+        "the jack stays closed for the backoff window"
     );
 }
 

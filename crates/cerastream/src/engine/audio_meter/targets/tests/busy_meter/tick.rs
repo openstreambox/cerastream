@@ -19,7 +19,7 @@ pub(super) static GATED_TESTS: StdMutex<()> = StdMutex::new(());
 /// A release that, once the gate is armed, reports it was entered and waits for
 /// the gate to open: native device work the tick is held in. A failing test drops
 /// its end of the gate, which lets the tick go.
-pub(super) fn gated(pipeline: &gst::Pipeline) -> mpsc::Receiver<bool> {
+pub(super) fn gated(pipeline: &gst::Pipeline) -> mpsc::Receiver<Option<Instant>> {
     let armed = GATE.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some((entered, open)) = armed {
         let _ = entered.send(());

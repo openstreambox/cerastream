@@ -1,6 +1,7 @@
 //! A Start against a REAL sidecar pipeline whose release ended without a positive
 //! acknowledgement: the worker reported `false`, or was lost. Neither is a release.
 use std::sync::mpsc::{channel, Receiver};
+use std::time::Instant;
 
 use cerastream_core::graph::ElementSpec;
 use cerastream_core::preview::{build_meter_sidecar_spec, MeterSidecarPipeline};
@@ -9,15 +10,15 @@ use gstreamer::prelude::*;
 
 use super::*;
 
-type Release = fn(&gst::Pipeline) -> Receiver<bool>;
+type Release = fn(&gst::Pipeline) -> Receiver<Option<Instant>>;
 
-fn reports_failure(_: &gst::Pipeline) -> Receiver<bool> {
+fn reports_failure(_: &gst::Pipeline) -> Receiver<Option<Instant>> {
     let (tx, rx) = channel();
-    tx.send(false).expect("the receiver is alive");
+    tx.send(None).expect("the receiver is alive");
     rx
 }
 
-fn vanishes(_: &gst::Pipeline) -> Receiver<bool> {
+fn vanishes(_: &gst::Pipeline) -> Receiver<Option<Instant>> {
     channel().1
 }
 
@@ -237,7 +238,7 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
         release: |pipeline| {
             pipeline.set_state(gst::State::Null).expect("NULL");
             let (tx, rx) = channel();
-            tx.send(true).expect("release receiver");
+            tx.send(Some(Instant::now())).expect("release receiver");
             rx
         },
     };
