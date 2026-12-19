@@ -450,3 +450,134 @@ fn check_published_ceiling(standby: bool) {
     }
     handle.join().unwrap();
 }
+
+/// A link that carries `capacity_kbps`: above it the queue overflows past the
+/// latency line, below it the path is quiet.
+fn link_at(applied_kbps: u32, capacity_kbps: u32) -> TransportStats {
+    if applied_kbps > capacity_kbps {
+        TransportStats {
+            rtt_ms: 700.0,
+            send_buf_pkts: Some(2_000),
+            send_rate_mbps: f64::from(capacity_kbps) / 1000.0,
+            pkt_send_loss: Some(0),
+            peer_feedback_packets: None,
+        }
+    } else {
+        TransportStats {
+            rtt_ms: 40.0,
+            send_buf_pkts: Some(1),
+            send_rate_mbps: f64::from(applied_kbps) / 1000.0,
+            pkt_send_loss: Some(0),
+            peer_feedback_packets: None,
+        }
+    }
+}
+
+/// Run a loop that sits near 3800 kbps on a 6000 kbps link under an 8000 kbps
+/// ceiling, and enters and leaves standby on the schedule `standby_at(tick)`.
+/// Returns the applied rates and whether each tick was in standby.
+fn flapping_loop(
+    algorithm: BalancerAlgorithm,
+    ticks: usize,
+    mut standby_at: impl FnMut(usize, &LiveBitrateBounds) -> Option<bool>,
+) -> (Vec<u32>, Vec<bool>) {
+    let transport = Arc::new(SimulatedTransport::new(link_at(3_800, 6_000)));
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 3_800)));
+    let mut phases = vec![false];
+    let mut in_standby = false;
+    let applied = run_loop(
+        algorithm,
+        Arc::clone(&transport),
+        Arc::clone(&bounds),
+        |values| {
+            let tick = values.len();
+            *transport.stats.lock() = link_at(*values.last().unwrap(), 6_000);
+            if tick == 1 {
+                // Raise the ceiling past what the link carries; the controller
+                // keeps its rate and only grows additively.
+                bounds.set(BitrateBounds::new(300, 8_000));
+            } else if let Some(enter) = standby_at(tick, &bounds) {
+                in_standby = enter;
+            }
+            phases.push(in_standby);
+            tick == ticks
+        },
+    );
+    (applied, phases)
+}
+
+#[test]
+fn standby_flap_does_not_sawtooth() {
+    for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
+        // Five flaps: 5 ticks in standby, 25 ticks live.
+        let (applied, phases) = flapping_loop(algorithm, 160, |tick, bounds| match tick % 30 {
+            0 => {
+                bounds.standby(300, 8_000);
+                Some(true)
+            }
+            5 => {
+                bounds.set(BitrateBounds::new(300, 8_000));
+                Some(false)
+            }
+            _ => None,
+        });
+        let live_min = applied
+            .iter()
+            .zip(&phases)
+            .filter(|(_, standby)| !**standby)
+            .map(|(kbps, _)| *kbps)
+            .min()
+            .unwrap();
+        assert!(
+            live_min >= 3_000,
+            "{algorithm:?}: live rate fell to {live_min} kbps: {:?}",
+            changes(&applied)
+        );
+        assert!(phases.iter().filter(|s| **s).count() >= 20, "{algorithm:?}");
+    }
+}
+
+#[test]
+fn edit_during_standby_keeps_the_seed() {
+    for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
+        let (applied, phases) = flapping_loop(algorithm, 30, |tick, bounds| match tick {
+            10 => {
+                bounds.standby(300, 8_000);
+                Some(true)
+            }
+            // The operator edits the ceiling while the box is in standby.
+            13 => {
+                bounds.standby(300, 7_000);
+                Some(true)
+            }
+            16 => {
+                bounds.set(BitrateBounds::new(300, 7_000));
+                Some(false)
+            }
+            _ => None,
+        });
+        let before = applied[9];
+        let exit = phases.iter().rposition(|standby| *standby).unwrap() + 1;
+        assert!(phases[10..exit].iter().all(|standby| *standby));
+        let resumed = applied[exit];
+        assert!(
+            (3_000..=before).contains(&resumed),
+            "{algorithm:?}: resumed at {resumed}, was {before}: {:?}",
+            changes(&applied)
+        );
+    }
+}
+
+#[test]
+fn a_long_standby_restarts_fresh() {
+    let since = Some(1_000);
+    assert_eq!(
+        standby_seed(Some(4_000_000), since, 61_000),
+        Some(4_000_000)
+    );
+    assert_eq!(standby_seed(Some(4_000_000), since, 61_001), None);
+    assert_eq!(standby_seed(None, since, 2_000), None);
+    assert_eq!(standby_seed(Some(4_000_000), None, 2_000), None);
+    // A clock that reads earlier than the entry stamp is not a long standby.
+    assert_eq!(standby_seed(Some(4_000_000), since, 0), Some(4_000_000));
+}

@@ -58,6 +58,19 @@ impl Adaptive {
         self.cur_bitrate = self.cur_bitrate.min(max).max(min);
     }
 
+    /// Start from `bps` instead of the ceiling. No additive step in this tick or
+    /// before one full interval, so growth cannot undo the seed. Min-then-max, so an
+    /// inverted range does not panic.
+    pub(crate) fn seed(&mut self, bps: i32, ts: u64) {
+        self.cur_bitrate = bps.min(self.max_bitrate).max(self.min_bitrate);
+        self.next_bitrate_incr = ts.saturating_add(self.incr_interval.max(0) as u64);
+        // The throughput estimate starts at zero in a rebuilt controller, which puts
+        // the heavy-cut buffer limit (`rtt_to_bs`) at zero: every in-flight packet
+        // would read as congestion. Start it at the seeded rate, in the units `step`
+        // accumulates (bps / 1024).
+        self.throughput = f64::from(self.cur_bitrate.max(0)) / 1024.0;
+    }
+
     #[must_use]
     pub fn new(config: &BalancerConfig) -> Self {
         Self {

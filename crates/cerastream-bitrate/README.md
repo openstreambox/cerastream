@@ -112,6 +112,13 @@ For live edits, `retune` accepts the new limits in bps and clamps the internal
 target before rounding. Adaptive and AIMD keep their sample history and timers.
 Fixed takes the new maximum.
 
+`resume` leaves standby: it resets the controller like `update_bounds`, then starts
+it from a given rate instead of the ceiling. The seed is clamped min-then-max, no
+increase runs for one full interval, and adaptive also starts its throughput
+estimate at the seed, because a zero estimate puts the heavy-cut buffer limit at
+zero and the first in-flight packets would cut the seeded rate. Fixed ignores the
+seed. [`tests/standby_seed.rs`](tests/standby_seed.rs) covers it.
+
 ## Clock
 
 Timing is timestamp-driven (millisecond stamps on `BalancerInput`). The injectable

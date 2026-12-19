@@ -38,6 +38,14 @@ impl Aimd {
         self.cur_bitrate = self.cur_bitrate.min(max).max(min);
     }
 
+    /// Start from `bps` instead of the ceiling. No additive step in this tick or
+    /// before one full interval, so growth cannot undo the seed. Min-then-max, so an
+    /// inverted range does not panic.
+    pub(crate) fn seed(&mut self, bps: i32, ts: u64) {
+        self.cur_bitrate = bps.min(self.max_bitrate).max(self.min_bitrate);
+        self.next_incr = ts.saturating_add(self.incr_interval.max(0) as u64);
+    }
+
     #[must_use]
     pub fn new(config: &BalancerConfig) -> Self {
         Self {

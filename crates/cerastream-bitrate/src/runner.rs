@@ -120,6 +120,18 @@ impl BalancerRunner {
         self.state = BalancerState::new(self.kind, &self.config);
     }
 
+    /// Leave standby: new bounds and fresh congestion state, starting from the last
+    /// rate the link carried rather than from the ceiling.
+    pub fn resume(&mut self, min_bps: i32, max_bps: i32, seed_bps: Option<i32>, ts: u64) {
+        self.update_bounds(min_bps, max_bps);
+        let Some(bps) = seed_bps else { return };
+        match &mut self.state {
+            BalancerState::Adaptive(b) => b.seed(bps, ts),
+            BalancerState::Aimd(b) => b.seed(bps, ts),
+            BalancerState::Fixed(_) => {}
+        }
+    }
+
     #[must_use]
     pub fn name(&self) -> &'static str {
         self.kind.name()

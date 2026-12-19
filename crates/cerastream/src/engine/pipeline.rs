@@ -345,6 +345,22 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
     }
 }
 
+/// A rate saved before standby is trusted for this long; past it the link may
+/// have changed and the controller starts at the ceiling, as before.
+const STANDBY_SEED_TTL_MS: u64 = 60_000;
+
+/// The rate to resume from on leaving standby: the last live rate, if standby
+/// began at most [`STANDBY_SEED_TTL_MS`] ago.
+fn standby_seed(
+    last_live_bps: Option<i32>,
+    standby_since_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<i32> {
+    let fresh =
+        standby_since_ms.is_some_and(|since| now_ms.saturating_sub(since) <= STANDBY_SEED_TTL_MS);
+    last_live_bps.filter(|_| fresh)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
@@ -362,6 +378,11 @@ pub(crate) fn bitrate_loop(
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
     let mut live = None;
+    // The last rate applied outside standby, and when the current standby began
+    // (ms since `origin`). Leaving standby resumes from that rate, so a short
+    // standby does not restart the controller at the ceiling and collapse it.
+    let mut last_live_bps: Option<i32> = None;
+    let mut standby_since_ms: Option<u64> = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -389,20 +410,35 @@ pub(crate) fn bitrate_loop(
         if pending.is_some() || live != Some((current, standby)) {
             let min = current.min_bps_i32();
             let max = current.max_bps_i32();
-            if live.is_some_and(|(_, was_standby)| !was_standby && !standby) {
-                if let Some(clamp) = pending.filter(|range| *range != current) {
-                    runner.retune(clamp.min_bps_i32(), clamp.max_bps_i32());
+            match live {
+                Some((_, false)) if !standby => {
+                    if let Some(clamp) = pending.filter(|range| *range != current) {
+                        runner.retune(clamp.min_bps_i32(), clamp.max_bps_i32());
+                    }
+                    runner.retune(min, max);
                 }
-                runner.retune(min, max);
-            } else {
-                // Initial snapshot and standby transitions start a fresh run.
-                runner.update_bounds(min, max);
+                Some((_, true)) if !standby => {
+                    let seed = standby_seed(last_live_bps, standby_since_ms, input.timestamp);
+                    runner.resume(min, max, seed, input.timestamp);
+                    standby_since_ms = None;
+                }
+                _ => {
+                    // Initial snapshot, standby entry and edits made during standby
+                    // start a fresh run.
+                    if standby && standby_since_ms.is_none() {
+                        standby_since_ms = Some(input.timestamp);
+                    }
+                    runner.update_bounds(min, max);
+                }
             }
             live = Some((current, standby));
         }
         let min_kbps = current.min_kbps;
         let out = runner.step(&input);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
+        if !standby {
+            last_live_bps = Some(i32::try_from(u64::from(target_kbps) * 1000).unwrap_or(i32::MAX));
+        }
         if let Err(error) = apply_bitrate(target_kbps) {
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
