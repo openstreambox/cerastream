@@ -182,3 +182,17 @@ boot recovery on both shipped boards and both backends. It must include mixed
 HDMI/USB capture, a 44.1 kHz source when available, and Bluetooth on PipeWire.
 ALSA Bluetooth support is not expanded. Receiver behavior and audible artifacts
 on real program material are also outside this host fixture's proof.
+
+## Resync
+
+The proportional loop only corrects drift inside its 2000 ppm clamp, and its
+slew limit means a large phase error takes many minutes to remove: a 2-second
+capture stall would otherwise stay audible as A/V offset for about 17 minutes.
+The program audio adapter therefore re-anchors when capture stays more than
+200 ms off the pipeline clock for 500 ms. A capture that fell behind is
+re-stamped at the clock with the rate reset to nominal and the buffer marked
+DISCONT, so downstream sees one forward gap. A capture that ran ahead sheds
+whole buffers until it is back on the clock, so PTS never steps backwards.
+Short backlog bursts that settle inside the confirm window do not trigger it.
+Each resync logs `alsa-drift-resync` with a running count. How the mixer and
+encoder fill the forward gap is a bench question, not covered here.
