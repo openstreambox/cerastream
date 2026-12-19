@@ -61,33 +61,59 @@ impl<S: MeterSidecar> Live<S> {
 }
 
 impl<F: SidecarFactory> AudioMeter<F> {
+    /// Keep the sole PipeWire candidate's silent sidecar open once it has had its one
+    /// fresh-proxy retry, instead of reopening it every probe window.
+    ///
+    /// A retained sidecar that delivers again means its source came back (an HDMI
+    /// input after a reconnect). The retry mark is cleared at that point, so if the
+    /// sidecar stalls again (a pipewiresrc that outlived the gap gives one level and
+    /// then nothing) it earns a fresh sidecar rather than staying silent for good.
+    /// Opens stay bounded by how often the source returns, not by elapsed time.
     pub(super) fn retain_silent_pipewire_candidate(
         &mut self,
         candidates: &[MeterTarget],
         now: Instant,
     ) -> bool {
+        let retained = self.retainable_silent_pipewire_candidate(candidates);
+        let Some(live) = self.live.as_mut().filter(|_| retained) else {
+            self.silent_retained_since = None;
+            return false;
+        };
+        if live.is_untriggered(now) {
+            self.silent_retained_since.get_or_insert(now);
+            live.host.note_sidecar_unavailable();
+            return true;
+        }
+        let returned = self.silent_retained_since.take().is_some_and(|since| {
+            live.host
+                .last_sidecar_delivery()
+                .is_some_and(|delivered| delivered >= since)
+        });
+        if returned {
+            self.pipewire_retried_targets
+                .remove(&live.route.capture_target);
+        }
+        false
+    }
+
+    /// The live sidecar is the sole PipeWire candidate, owns its source and has
+    /// already had its fresh-proxy retry.
+    fn retainable_silent_pipewire_candidate(&self, candidates: &[MeterTarget]) -> bool {
         if self.backend != cerastream_core::config::AudioBackend::Pipewire {
             return false;
         }
         let [target] = candidates else {
             return false;
         };
-        let Some(live) = self.live.as_mut() else {
-            return false;
-        };
-        if live.route.device == target.device
-            && live.route.capture_target == target.capture_target
-            && live.host.is_metering()
-            && live.host.holds_device()
-            && live.is_untriggered(now)
-            && self
-                .pipewire_retried_targets
-                .contains(&live.route.capture_target)
-        {
-            live.host.note_sidecar_unavailable();
-            return true;
-        }
-        false
+        self.live.as_ref().is_some_and(|live| {
+            live.route.device == target.device
+                && live.route.capture_target == target.capture_target
+                && live.host.is_metering()
+                && live.host.holds_device()
+                && self
+                    .pipewire_retried_targets
+                    .contains(&live.route.capture_target)
+        })
     }
 
     /// Demote a device that has owned the handle for the whole probe window without
@@ -148,4 +174,46 @@ impl<F: SidecarFactory> AudioMeter<F> {
             Some(_) => {}
         }
     }
+
+    /// The operator's preferred card was demoted while another card delivers: give
+    /// it a fresh probe every [`SILENT_RETRY_WINDOW`]. Without this a preferred HDMI
+    /// input that went silent for a few seconds (a source switched off, a cable
+    /// reseated) stayed demoted for as long as the stand-in card delivered, so the
+    /// meter never returned to it. The probe lifts only the demotion: `reconcile`
+    /// then retires the stand-in through the quarantine and realizes a fresh
+    /// sidecar for the preferred card, and a probe that stays silent for
+    /// [`SILENT_PROBE_WINDOW`] demotes it again. That bounds the cost of a source
+    /// that stays off to one open of each card per cycle.
+    pub(super) fn reprobe_demoted_preference(&mut self, candidates: &[MeterTarget], now: Instant) {
+        let demoted_preference = candidates
+            .first()
+            .filter(|candidate| {
+                self.is_preferred(candidate) && self.untriggered.contains(&candidate.device)
+            })
+            .map(|candidate| candidate.device.clone());
+        let stand_in = candidates
+            .iter()
+            .any(|candidate| !self.untriggered.contains(&candidate.device));
+        let Some(device) = demoted_preference.filter(|_| stand_in) else {
+            self.preference_retry_at = None;
+            return;
+        };
+        match self.preference_retry_at {
+            None => self.preference_retry_at = Some(now + SILENT_RETRY_WINDOW),
+            Some(at)
+                if now >= at
+                    && self
+                        .live
+                        .as_ref()
+                        .is_none_or(|live| live.host.is_idle_stable()) =>
+            {
+                self.untriggered.remove(&device);
+                self.preference_retry_at = None;
+            }
+            Some(_) => {}
+        }
+    }
 }
+
+#[cfg(test)]
+mod tests;

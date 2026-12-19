@@ -127,6 +127,12 @@ pub(crate) struct AudioMeter<F: SidecarFactory = GstSidecarFactory> {
     pipewire_retried_targets: BTreeSet<String>,
     /// When to re-arm every demotion, set only while EVERY candidate is demoted.
     retry_at: Option<Instant>,
+    /// When to re-probe the operator's preferred card, set only while it is demoted
+    /// and another card stands in for it (see [`demotion`]).
+    preference_retry_at: Option<Instant>,
+    /// When the live PipeWire sidecar was first held open silent after its retry;
+    /// a delivery after this instant means its source came back (see [`demotion`]).
+    silent_retained_since: Option<Instant>,
     /// The device the operator picked in CeraUI's audio-source selector, which the
     /// meter should try FIRST. `None` = the picker is on Auto.
     preferred: Option<String>,
@@ -189,6 +195,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
             untriggered: BTreeSet::new(),
             pipewire_retried_targets: BTreeSet::new(),
             retry_at: None,
+            preference_retry_at: None,
+            silent_retained_since: None,
             preferred: None,
             streaming_device: None,
             streaming_identity: None,
@@ -211,6 +219,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
+        self.preference_retry_at = None;
+        self.silent_retained_since = None;
         self.regroup_targets();
     }
 
@@ -242,6 +252,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
         self.untriggered.clear();
         self.pipewire_retried_targets.clear();
         self.retry_at = None;
+        self.preference_retry_at = None;
+        self.silent_retained_since = None;
     }
 
     /// Move the operator's selected card to the head of the candidate list. Only
@@ -252,13 +264,8 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return;
         };
         match cerastream_core::sources::AlsaPcmSpec::classify(preferred) {
-            cerastream_core::sources::AlsaPcmSpec::Card { card_id, .. } => {
-                candidates.sort_by_key(|candidate| match &candidate.kind {
-                    MeterTargetKind::Card {
-                        card_id: candidate_id,
-                    } => candidate_id != &card_id,
-                    MeterTargetKind::Opaque => true,
-                });
+            cerastream_core::sources::AlsaPcmSpec::Card { .. } => {
+                candidates.sort_by_key(|candidate| !self.is_preferred(candidate));
             }
             cerastream_core::sources::AlsaPcmSpec::Opaque(device) => {
                 if !candidates
@@ -268,6 +275,21 @@ impl<F: SidecarFactory> AudioMeter<F> {
                     candidates.insert(0, MeterTarget::opaque(device));
                 }
             }
+        }
+    }
+
+    /// Whether `candidate` is the card the operator selected, matched on the card
+    /// identity like [`Self::preferred_first`].
+    fn is_preferred(&self, candidate: &MeterTarget) -> bool {
+        let Some(preferred) = self.preferred.as_deref() else {
+            return false;
+        };
+        match cerastream_core::sources::AlsaPcmSpec::classify(preferred) {
+            cerastream_core::sources::AlsaPcmSpec::Card { card_id, .. } => matches!(
+                &candidate.kind,
+                MeterTargetKind::Card { card_id: candidate_id } if candidate_id == &card_id
+            ),
+            cerastream_core::sources::AlsaPcmSpec::Opaque(device) => candidate.device == device,
         }
     }
 
@@ -595,6 +617,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         }
         self.demote_untriggered_live(now);
         self.rearm_when_no_candidate_can_deliver(candidates, now);
+        self.reprobe_demoted_preference(candidates, now);
 
         let target = candidates
             .iter()
