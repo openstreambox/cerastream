@@ -15,6 +15,7 @@ use gstreamer::prelude::*;
 use super::super::names;
 use super::{build_meter_sidecar_spec, MeterSidecarPipeline, REACQUIRE_TIMEOUT};
 use crate::graph::spec::ElementSpec;
+use crate::config::AudioBackend;
 use crate::preview::audio_meter::MeterSidecar;
 
 /// How long the stand-in holds its start: far past the bound `open` keeps.
@@ -44,7 +45,7 @@ fn stalling_sidecar(hold: Duration, fail: bool) -> Option<MeterSidecarPipeline> 
         return None;
     }
     Some(
-        MeterSidecarPipeline::realize_spec(&spec, "stalling")
+        MeterSidecarPipeline::realize_spec(AudioBackend::Alsa, &spec, "stalling")
             .unwrap_or_else(|e| panic!("the stalling sidecar realizes: {e:?}")),
     )
 }
