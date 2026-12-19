@@ -48,5 +48,15 @@ pub const AIMD_DEF_DECR_INTERVAL: i32 = 200;
 pub const AIMD_RTT_MULT: f64 = 1.5;
 pub const AIMD_RTT_BASELINE_EMA: f64 = 0.95;
 pub const AIMD_BS_THRESHOLD: i32 = 100;
+/// Smallest margin, in ms, by which an RTT sample must exceed the AIMD baseline to
+/// count as congestion. Not a ceracoder constant: see the README's deviations.
+pub const AIMD_RTT_MIN_MARGIN_MS: f64 = 3.0;
+/// Headroom over the packets in flight before the send buffer counts as a queue
+/// (`aimd_bdp_threshold`). Raised to `1 / decr_mult + 0.1` when that is larger, so
+/// one cut always clears the in-flight data that was there before it.
+pub const AIMD_BDP_HEADROOM: f64 = 1.5;
+/// Upward drift per step of AIMD's minimum-RTT tracker (doubles in about 14 s of
+/// 20 ms steps), so a path that really got longer is followed.
+pub const AIMD_RTT_MIN_DRIFT: f64 = 1.001;
 
 pub const BITRATE_ROUNDING_BPS: i32 = 100 * 1000;

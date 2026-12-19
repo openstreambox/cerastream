@@ -22,6 +22,11 @@ pub struct Aimd {
 
     rtt_baseline: f64,
 
+    srt_pkt_size: i32,
+    bdp_threshold: bool,
+    /// Path RTT without queueing: follows a lower sample at once, drifts up slowly.
+    rtt_min: f64,
+
     next_incr: u64,
     next_decr: u64,
 }
@@ -63,15 +68,44 @@ impl Aimd {
             },
 
             rtt_baseline: 0.0,
+            srt_pkt_size: config.srt_pkt_size,
+            bdp_threshold: config.aimd_bdp_threshold,
+            rtt_min: 0.0,
             next_incr: 0,
             next_decr: 0,
         }
     }
+
+    /// RTT above which a sample counts as congestion: 1.5 x the baseline, but at
+    /// least [`AIMD_RTT_MIN_MARGIN_MS`] above it. ceracoder truncates `1.5 x baseline`
+    /// to whole ms, which under a 2 ms baseline puts the threshold at or below the
+    /// baseline itself, so a LAN path reads congested on every sample.
+    fn rtt_threshold(&self) -> f64 {
+        (self.rtt_baseline * AIMD_RTT_MULT).max(self.rtt_baseline + AIMD_RTT_MIN_MARGIN_MS)
+    }
+
+    /// Send-buffer packets past which the buffer counts as a queue. `SRTO_SNDDATA`
+    /// includes the packets in flight, about rate x RTT, so ceracoder's fixed 100
+    /// reads any path above roughly 1 Mbit in flight as congested.
+    fn bs_threshold(&self) -> i32 {
+        if !self.bdp_threshold {
+            return AIMD_BS_THRESHOLD;
+        }
+        let pkt_bits = 8.0 * f64::from(self.srt_pkt_size.max(1));
+        let rate = f64::from(self.cur_bitrate.max(0));
+        let in_flight = rate * (self.rtt_min.max(0.0) / 1000.0) / pkt_bits;
+        // Never more than the emergency line (latency / 3) worth of data.
+        let ceiling = rate * (f64::from(self.srt_latency / 3) / 1000.0) / pkt_bits;
+        let headroom = AIMD_BDP_HEADROOM.max(1.0 / self.decr_mult.max(0.1) + 0.1);
+        // Every term is finite and `as` saturates.
+        ((in_flight * headroom).min(ceiling) as i32).max(AIMD_BS_THRESHOLD)
+    }
 }
 
 impl Balancer for Aimd {
-    // Parity port of `aimd_step`; the `rtt_baseline == 0.0` first-sample sentinel and
-    // the int truncations mirror the C exactly.
+    // Port of `aimd_step`; the `rtt_baseline == 0.0` first-sample sentinel and the
+    // bitrate truncations mirror the C. The RTT threshold and the optional send-buffer
+    // threshold are deliberate deviations (README).
     #[allow(clippy::float_cmp)]
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
         let rtt = input.rtt;
@@ -85,14 +119,21 @@ impl Balancer for Aimd {
                 self.rtt_baseline * AIMD_RTT_BASELINE_EMA + rtt * (1.0 - AIMD_RTT_BASELINE_EMA);
         }
 
+        if self.rtt_min == 0.0 || rtt < self.rtt_min {
+            self.rtt_min = rtt;
+        } else {
+            self.rtt_min *= AIMD_RTT_MIN_DRIFT;
+        }
+
         let mut congested = false;
-        let rtt_threshold = (self.rtt_baseline * AIMD_RTT_MULT) as i32;
+        let rtt_threshold = self.rtt_threshold();
+        let bs_threshold = self.bs_threshold();
 
         if rtt >= f64::from(self.srt_latency / 3) {
             self.cur_bitrate = self.min_bitrate;
             self.next_decr = input.timestamp + self.decr_interval as u64;
             congested = true;
-        } else if rtt > f64::from(rtt_threshold) || input.buffer_size > AIMD_BS_THRESHOLD {
+        } else if rtt > rtt_threshold || input.buffer_size > bs_threshold {
             congested = true;
         }
 
@@ -113,11 +154,11 @@ impl Balancer for Aimd {
             throughput: 0.0,
             rtt: rtt as i32,
             rtt_th_min: self.rtt_baseline as i32,
-            rtt_th_max: rtt_threshold,
+            rtt_th_max: rtt_threshold as i32,
             bs: input.buffer_size,
-            bs_th1: AIMD_BS_THRESHOLD,
-            bs_th2: AIMD_BS_THRESHOLD,
-            bs_th3: AIMD_BS_THRESHOLD,
+            bs_th1: bs_threshold,
+            bs_th2: bs_threshold,
+            bs_th3: bs_threshold,
         }
     }
 }

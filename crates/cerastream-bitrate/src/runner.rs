@@ -87,6 +87,7 @@ impl BalancerRunner {
             aimd_decr_mult: cfg.aimd.decr_mult,
             aimd_incr_interval: cfg.aimd.incr_interval,
             aimd_decr_interval: cfg.aimd.decr_interval,
+            aimd_bdp_threshold: cfg.aimd.bdp_threshold,
         };
 
         Ok(Self {

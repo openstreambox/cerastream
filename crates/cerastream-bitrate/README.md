@@ -58,6 +58,24 @@ Both change only the decisions made in congested steps; a later clean step can s
 because it starts from the state those decisions left. The eight cmocka cases are unchanged.
 [`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) covers all three deviations.
 
+**`aimd`: the RTT threshold keeps its fraction and a 3 ms margin.** The C controller
+truncates `1.5 x baseline` to whole milliseconds. Under a 2 ms baseline that puts the
+threshold at or below the baseline itself (a 0.6 ms baseline gives 0), so a quiet LAN
+path reads congested on almost every sample and AIMD sits at its floor. Here the
+threshold is `max(1.5 x baseline, baseline + 3 ms)` in `f64`. At a baseline of 6 ms or
+more it is the C's value without the truncation; `rtt_th_max` still reports it
+truncated. [`tests/aimd_thresholds.rs`](tests/aimd_thresholds.rs) covers it.
+
+**`aimd`: optional send-buffer threshold scaled by rate x RTT (`aimd_bdp_threshold`,
+off by default).** `SRTO_SNDDATA` counts the packets in flight as well as the queue, and
+in flight is about rate x RTT: 10 Mbps over 300 ms is 285 packets of 1316 bytes, so the
+fixed 100 cuts a healthy long path on every step. With the flag on the threshold is the
+in-flight count at the current rate and a minimum-RTT estimate, times
+`max(1.5, 1 / decr_mult + 0.1)` (so one cut clears the in-flight data from before it),
+capped at `latency / 3` worth of data and never below 100. The minimum-RTT estimate
+follows a lower sample at once and drifts up 0.1 % per step, so a standing queue does
+not raise its own threshold. Off, the output is the C's. The same test file covers it.
+
 Two structural notes that are *not* behaviour changes:
 
 - **`LinkStats.loss` → `pkt_loss_total` mapping.** The C controller takes

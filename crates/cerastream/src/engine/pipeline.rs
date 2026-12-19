@@ -522,6 +522,7 @@ pub(crate) fn bitrate_config(
             decr_mult: cfg.aimd.decr_mult,
             incr_interval: cfg.aimd.incr_interval as i32,
             decr_interval: cfg.aimd.decr_interval as i32,
+            bdp_threshold: cfg.aimd.bdp_threshold,
         },
     }
 }
