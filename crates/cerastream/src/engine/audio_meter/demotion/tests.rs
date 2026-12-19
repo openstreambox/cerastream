@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cerastream_core::config::AudioBackend;
+use cerastream_core::preview::audio_lease::REACQUIRE_TIMEOUT;
 use cerastream_core::preview::{AudioLevel, MeterSidecar};
 use cerastream_core::sources::DeviceRegistry;
 use cerastream_ipc::events::Event;
@@ -36,6 +37,10 @@ struct Bench {
     hdmi_release_stuck: Cell<bool>,
     /// The factory cannot realize the HDMI pipeline.
     hdmi_open_fails: Cell<bool>,
+    /// A failing HDMI open first runs out its whole start bound.
+    hdmi_open_times_out: Cell<bool>,
+    /// How long the open in this tick held the meter's loop.
+    stalled: Cell<Duration>,
 }
 
 struct Factory(Rc<Bench>);
@@ -117,6 +122,9 @@ impl SidecarFactory for Factory {
             .borrow_mut()
             .push((device.to_string(), bench.now.get()));
         if device == HDMI && bench.hdmi_open_fails.get() {
+            if bench.hdmi_open_times_out.get() {
+                bench.stalled.set(REACQUIRE_TIMEOUT);
+            }
             return Err(None);
         }
         bench.alive.set(bench.alive.get() + 1);
@@ -196,6 +204,7 @@ impl Run {
                     }
                 }
             }
+            self.now += self.bench.stalled.take();
         }
         (cards, unavailable)
     }
@@ -223,6 +232,9 @@ impl Run {
                     .iter()
                     .all(|card| card.as_deref() == Some("card:hdmirx"));
             if hdmi_only {
+                if last_hdmi.is_some_and(|at| self.now.duration_since(at) > MAX_LEVEL_GAP) {
+                    held_since = None;
+                }
                 last_hdmi = Some(self.now);
                 let since = *held_since.get_or_insert(tick_start);
                 if self.now.duration_since(since) >= hold {
@@ -473,6 +485,35 @@ fn a_preferred_card_that_fails_to_open_returns_the_meter_to_the_stand_in() {
             "{backend:?}: the analog jack meters throughout"
         );
     }
+}
+
+/// A probe whose HDMI start runs out its bound holds the meter's loop that long,
+/// and the analog jack retired for it reaches NULL meanwhile. That release was
+/// prompt: it must not count against the jack just because the loop could only
+/// look once the start gave up, or three such probes lock out the only card that
+/// works.
+#[test]
+fn a_stand_in_released_during_a_timed_out_probe_keeps_metering_between_probes() {
+    let mut run = stand_in(AudioBackend::Pipewire);
+    run.bench.slow_release.set(true);
+    run.bench.hdmi_open_fails.set(true);
+    run.bench.hdmi_open_times_out.set(true);
+    let watched = run.now;
+    run.ticks(secs(400));
+
+    let probes = run.opens_of(HDMI, watched).len();
+    assert!(
+        probes >= 5,
+        "HDMI is probed on its cadence: {probes} probes"
+    );
+    assert!(
+        run.opens_of(ANALOG, watched).len() >= probes,
+        "the analog jack is reopened after every probe"
+    );
+    assert!(
+        run.longest_silence_since(watched) <= REACQUIRE_TIMEOUT + MAX_LEVEL_GAP,
+        "the analog jack meters between probes"
+    );
 }
 
 /// A live pipeline's release always needs a second poll. Routine swaps between

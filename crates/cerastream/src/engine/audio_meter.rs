@@ -378,6 +378,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
             events = drain_events(&mut live.host);
         }
         events.extend(self.tick_targets(registry, targeted, now));
+        // A release retired this tick can finish while a bounded open blocks the
+        // tick; judge it at the tick's time, not after the next tick's wait.
+        self.poll_quarantine(now);
         events
     }
 
