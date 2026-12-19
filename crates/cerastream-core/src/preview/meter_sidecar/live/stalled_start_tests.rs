@@ -6,6 +6,7 @@
 //! the sidecar still fenced as holding the device, and the stalled start has to be
 //! taken to NULL once it ends.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -24,15 +25,28 @@ const SLACK: Duration = Duration::from_secs(1);
 
 /// The production sidecar with its capture source swapped for a stand-in whose
 /// READY to PAUSED change sleeps `hold` and then fails or succeeds.
+///
+/// `None` only when a stock element the sidecar needs is not installed; any other
+/// failure to build the fixture fails the test rather than passing it unexercised.
 fn stalling_sidecar(hold: Duration, fail: bool) -> Option<MeterSidecarPipeline> {
-    gst::init().ok()?;
+    gst::init().expect("GStreamer initializes");
     stalling::register();
     let mut spec = build_meter_sidecar_spec("unused");
     spec.elements[0] = ElementSpec::new(stalling::FACTORY)
         .with_name(names::SRC)
         .prop("hold-ms", hold.as_millis().to_string())
         .prop("fail", fail.to_string());
-    MeterSidecarPipeline::realize_spec(&spec, "stalling").ok()
+    if spec
+        .elements
+        .iter()
+        .any(|e| gst::ElementFactory::find(&e.factory).is_none())
+    {
+        return None;
+    }
+    Some(
+        MeterSidecarPipeline::realize_spec(&spec, "stalling")
+            .unwrap_or_else(|e| panic!("the stalling sidecar realizes: {e:?}")),
+    )
 }
 
 fn raised(sidecar: &MeterSidecarPipeline) -> Vec<String> {
@@ -137,6 +151,34 @@ fn a_quick_failing_start_is_refused_and_released_inside_the_call() {
     assert!(!sidecar.open());
     assert!(!sidecar.may_hold_device(), "the failed start was released");
     assert!(raised(&sidecar).is_empty());
+}
+
+static RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+fn counted_release(pipeline: &gst::Pipeline) -> std::sync::mpsc::Receiver<bool> {
+    RELEASES.fetch_add(1, Ordering::SeqCst);
+    MeterSidecarPipeline::spawn_release(pipeline)
+}
+
+/// With no thread to start on, nothing was requested: `open` fails at once, the
+/// pipeline never left NULL, and no release (which would need a thread too) runs.
+#[test]
+fn a_start_with_no_starter_thread_is_refused_without_a_release() {
+    let Some(mut sidecar) = stalling_sidecar(Duration::from_millis(100), false) else {
+        return;
+    };
+    sidecar.release = counted_release;
+    super::REFUSE_STARTER.with(|refuse| refuse.set(true));
+    let opened = sidecar.open();
+    super::REFUSE_STARTER.with(|refuse| refuse.set(false));
+
+    assert!(!opened, "a start that was never requested is not an open");
+    assert!(!sidecar.may_hold_device(), "nothing was acquired");
+    assert!(raised(&sidecar).is_empty());
+    assert_eq!(RELEASES.load(Ordering::SeqCst), 0, "no release was started");
+
+    assert!(sidecar.open(), "with a starter thread it opens");
+    assert!(sidecar.close());
 }
 
 mod stalling {

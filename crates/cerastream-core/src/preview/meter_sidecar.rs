@@ -197,6 +197,36 @@ mod live {
         /// The start request overran the bound and is still running; its starter
         /// owns the release.
         Overran,
+        /// No starter thread could be made, so nothing was requested and the
+        /// pipeline is still where it was.
+        NotStarted,
+    }
+
+    /// How the PLAYING request itself ended, before any state confirmation.
+    enum Begun {
+        /// The request returned within the budget, with whether it succeeded.
+        Returned(bool),
+        /// The request is still running past the budget; its starter releases it.
+        Overran,
+        /// No starter thread could be made, so nothing was requested.
+        NotStarted,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Lets a test make the starter thread fail to spawn on this thread.
+        static REFUSE_STARTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn spawn_starter(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if REFUSE_STARTER.with(std::cell::Cell::get) {
+            return Err(std::io::Error::other("starter refused by a test"));
+        }
+        std::thread::Builder::new()
+            .name("meter-start".into())
+            .spawn(work)
+            .map(drop)
     }
 
     impl MeterSidecarPipeline {
@@ -311,7 +341,7 @@ mod live {
                     self.release_failed_play();
                     false
                 }
-                Start::Overran => false,
+                Start::Overran | Start::NotStarted => false,
             }
         }
 
@@ -320,9 +350,10 @@ mod live {
         /// with no error also counts as held.
         fn play_bounded(&mut self) -> Start {
             match self.start_within(REACQUIRE_TIMEOUT) {
-                None => return Start::Overran,
-                Some(false) => return Start::Failed,
-                Some(true) => {}
+                Begun::NotStarted => return Start::NotStarted,
+                Begun::Overran => return Start::Overran,
+                Begun::Returned(false) => return Start::Failed,
+                Begun::Returned(true) => {}
             }
             let clock = gst::ClockTime::from_nseconds(
                 u64::try_from(REACQUIRE_TIMEOUT.as_nanos()).unwrap_or(u64::MAX),
@@ -338,6 +369,10 @@ mod live {
         /// Request PLAYING on a scratch thread and wait at most `budget` for the
         /// request to return, with whether it succeeded.
         ///
+        /// When no thread can be made, nothing is requested and the pipeline stays
+        /// at NULL, so the caller has nothing to release (and a release worker
+        /// would need a thread of its own).
+        ///
         /// The request itself is not bounded by GStreamer: `pipewiresrc` waits up to
         /// 30 s inside its READY to PAUSED change for a stream that does not
         /// connect, and the engine opens the meter from its supervision thread
@@ -347,34 +382,31 @@ mod live {
         /// the pipeline's transitions, and once its request has ended it releases
         /// the pipeline through the sidecar's release and reports that outcome.
         /// Nothing starts a second transition meanwhile.
-        fn start_within(&mut self, budget: Duration) -> Option<bool> {
+        fn start_within(&mut self, budget: Duration) -> Begun {
             let pipeline = self.realized.pipeline().clone();
             let release = self.release;
             let (started_tx, started) = std::sync::mpsc::channel();
             let (kept, kept_rx) = std::sync::mpsc::channel::<()>();
             let (released_tx, released) = std::sync::mpsc::channel();
-            let starter = std::thread::Builder::new()
-                .name("meter-start".into())
-                .spawn(move || {
-                    let _ = started_tx.send(pipeline.set_state(gst::State::Playing).is_ok());
-                    // The caller gave up on this start: no one else may touch the
-                    // pipeline until it is back at NULL.
-                    if kept_rx.recv().is_err() {
-                        let reached = release(&pipeline).recv().unwrap_or(false);
-                        let _ = released_tx.send(reached);
-                    }
-                });
+            let starter = spawn_starter(move || {
+                let _ = started_tx.send(pipeline.set_state(gst::State::Playing).is_ok());
+                // The caller gave up on this start: no one else may touch the
+                // pipeline until it is back at NULL.
+                if kept_rx.recv().is_err() {
+                    let reached = release(&pipeline).recv().unwrap_or(false);
+                    let _ = released_tx.send(reached);
+                }
+            });
             if starter.is_err() {
-                // No transition was requested: the pipeline is where it was.
-                return Some(false);
+                return Begun::NotStarted;
             }
             if let Ok(started) = started.recv_timeout(budget) {
                 let _ = kept.send(());
-                return Some(started);
+                return Begun::Returned(started);
             }
             drop(kept);
             self.state = SidecarState::ReleaseInFlight(released);
-            None
+            Begun::Overran
         }
 
         /// GstBin undoes a failed transition only to the state that step began in,
