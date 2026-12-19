@@ -245,3 +245,55 @@ fn standing_queue_does_not_raise_its_own_threshold() {
         "implied {last:.0} ms against a 400 ms standing RTT"
     );
 }
+
+/// Reduced mode sends each 1316-byte mux buffer as a 1128- and a 188-byte packet,
+/// 658 bytes per packet on average: twice the packets in flight that full-size
+/// packets would mean. With the send path set, that steady path holds.
+#[test]
+fn reduced_packets_count_against_their_real_size() {
+    const REDUCED_MEAN: i32 = 658;
+    let packets = |bps: i32| in_flight(bps, 300.0) * f64::from(PKT) / f64::from(REDUCED_MEAN);
+
+    let mut full_size = Aimd::new(&config(true, MBPS, 10 * MBPS, 0.0));
+    let outputs = run(&mut full_size, 10 * MBPS, 50, |_, bps| {
+        (300.0, (packets(bps) * 1.1) as i32)
+    });
+    assert!(
+        decreases(10 * MBPS, &outputs) > 0,
+        "full-size accounting reads a steady reduced-mode path as congested"
+    );
+
+    let mut aimd = Aimd::new(&config(true, MBPS, 10 * MBPS, 0.0));
+    aimd.set_send_path(LATENCY, REDUCED_MEAN);
+    let outputs = run(&mut aimd, 10 * MBPS, 500, |_, bps| {
+        (300.0, (packets(bps) * 1.1) as i32)
+    });
+    assert_eq!(decreases(10 * MBPS, &outputs), 0, "{:?}", &outputs[..3]);
+}
+
+/// The latency line follows the session's latency, not the config file's.
+#[test]
+fn the_latency_line_follows_the_session_latency() {
+    let mut aimd = Aimd::new(&config(true, MBPS, 10 * MBPS, 0.0));
+    aimd.set_send_path(900, PKT);
+    let out = aimd.step(&input(20, 400.0, 10));
+    assert_eq!(out.bs_th1, in_flight(10 * MBPS, 300.0) as i32);
+}
+
+/// A bounds change rebuilds the controller; the send path survives it.
+#[test]
+fn the_send_path_survives_a_bounds_change() {
+    use cerastream_bitrate::{BalancerKind, BalancerRunner, Config};
+    let mut cfg = Config {
+        balancer: BalancerKind::Aimd,
+        min_bitrate: 1_000,
+        max_bitrate: 10_000,
+        ..Config::default()
+    };
+    cfg.aimd.bdp_threshold = true;
+    let mut runner = BalancerRunner::new(&cfg, None, LATENCY, PKT).expect("aimd runner");
+    runner.set_send_path(900, PKT);
+    runner.update_bounds(MBPS, 10 * MBPS);
+    let out = runner.step(&input(20, 400.0, 10));
+    assert_eq!(out.bs_th1, in_flight(10 * MBPS, 300.0) as i32);
+}

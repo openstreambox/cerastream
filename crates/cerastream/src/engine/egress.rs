@@ -184,6 +184,28 @@ fn part_size(payload_size: usize) -> usize {
     payload_size.clamp(1, cerastream_transport::PAYLOAD_FULL)
 }
 
+/// Mean bytes per SRT packet: the mux emits 1316-byte buffers (`alignment=7`) and
+/// each goes out in [`part_size`] sends, so a 1128-byte payload sends 1128 + 188.
+pub(crate) fn mean_packet_bytes(payload_size: usize) -> i32 {
+    let buffer = cerastream_transport::PAYLOAD_FULL;
+    let parts = buffer.div_ceil(part_size(payload_size));
+    i32::try_from(buffer / parts).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod packet_size_tests {
+    use super::mean_packet_bytes;
+
+    #[test]
+    fn mean_packet_bytes_follows_the_payload_split() {
+        assert_eq!(mean_packet_bytes(1316), 1316);
+        assert_eq!(mean_packet_bytes(1128), 658);
+        assert_eq!(mean_packet_bytes(188), 188);
+        assert_eq!(mean_packet_bytes(0), 1);
+        assert_eq!(mean_packet_bytes(4096), 1316);
+    }
+}
+
 /// The per-session egress flags the worker, the bus-error classifier and the
 /// bounded shutdown all share. Grouped because they are created, cloned and torn
 /// down as one unit, and because five parallel `Arc<AtomicBool>` fields on

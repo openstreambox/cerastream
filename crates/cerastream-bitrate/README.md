@@ -74,7 +74,11 @@ in-flight count at the current rate and a minimum-RTT estimate, times
 `max(1.5, 1 / decr_mult + 0.1)` (so one cut clears the in-flight data from before it),
 capped at `latency / 3` worth of data and never below 100. The minimum-RTT estimate
 follows a lower sample at once and drifts up 0.1 % per step, so a standing queue does
-not raise its own threshold. Off, the output is the C's. The same test file covers it.
+not raise its own threshold. The engine gives this threshold the session's applied
+latency and the mean bytes per SRT packet (`BalancerRunner::set_send_path`): a reduced or
+FEC payload sends each 1316-byte mux buffer as two packets, 658 bytes on average, which
+doubles the packet count for the same data. Off, the output is the C's. The same test
+file covers it.
 
 Two structural notes that are *not* behaviour changes:
 

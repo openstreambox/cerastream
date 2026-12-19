@@ -712,13 +712,17 @@ impl Engine {
             let cfg = self.cfg.lock().clone();
             let live = session.bounds.get();
             let bitrate_cfg = bitrate_config(&cfg, live.min_kbps, live.max_kbps, algo);
-            let runner = BalancerRunner::new(
+            let mut runner = BalancerRunner::new(
                 &bitrate_cfg,
                 None,
                 cfg.srt.latency as i32,
                 PAYLOAD_FULL as i32,
             )
             .expect("balancer algorithm is a known kind");
+            runner.set_send_path(
+                session.transport_cfg.resolve_latency().applied,
+                super::egress::mean_packet_bytes(session.transport_cfg.effective_payload_size()),
+            );
 
             let transport = Arc::clone(&session.transport);
             let unit = session.bitrate_unit;

@@ -22,8 +22,11 @@ pub struct Aimd {
 
     rtt_baseline: f64,
 
-    srt_pkt_size: i32,
     bdp_threshold: bool,
+    /// Latency and mean bytes per SRT packet the send-buffer threshold uses; the
+    /// configured values until [`Self::set_send_path`] gives the session's.
+    bdp_latency: i32,
+    bdp_pkt_bytes: i32,
     /// Path RTT without queueing: follows a lower sample at once, drifts up slowly.
     rtt_min: f64,
 
@@ -44,6 +47,14 @@ impl Aimd {
     pub(crate) fn seed(&mut self, bps: i32, ts: u64) {
         self.cur_bitrate = bps.min(self.max_bitrate).max(self.min_bitrate);
         self.next_incr = ts.saturating_add(self.incr_interval.max(0) as u64);
+    }
+
+    /// The session's applied latency and mean bytes per SRT packet, for the
+    /// send-buffer threshold only (`aimd_bdp_threshold`). `SRTO_SNDDATA` counts
+    /// packets, and a reduced or FEC payload splits each mux buffer into more of them.
+    pub fn set_send_path(&mut self, latency_ms: i32, mean_pkt_bytes: i32) {
+        self.bdp_latency = latency_ms;
+        self.bdp_pkt_bytes = mean_pkt_bytes;
     }
 
     #[must_use]
@@ -76,8 +87,9 @@ impl Aimd {
             },
 
             rtt_baseline: 0.0,
-            srt_pkt_size: config.srt_pkt_size,
             bdp_threshold: config.aimd_bdp_threshold,
+            bdp_latency: config.srt_latency,
+            bdp_pkt_bytes: config.srt_pkt_size,
             rtt_min: 0.0,
             next_incr: 0,
             next_decr: 0,
@@ -99,11 +111,11 @@ impl Aimd {
         if !self.bdp_threshold {
             return AIMD_BS_THRESHOLD;
         }
-        let pkt_bits = 8.0 * f64::from(self.srt_pkt_size.max(1));
+        let pkt_bits = 8.0 * f64::from(self.bdp_pkt_bytes.max(1));
         let rate = f64::from(self.cur_bitrate.max(0));
         let in_flight = rate * (self.rtt_min.max(0.0) / 1000.0) / pkt_bits;
         // Never more than the emergency line (latency / 3) worth of data.
-        let ceiling = rate * (f64::from(self.srt_latency / 3) / 1000.0) / pkt_bits;
+        let ceiling = rate * (f64::from(self.bdp_latency.max(0) / 3) / 1000.0) / pkt_bits;
         let headroom = AIMD_BDP_HEADROOM.max(1.0 / self.decr_mult.max(0.1) + 0.1);
         // Every term is finite and `as` saturates.
         ((in_flight * headroom).min(ceiling) as i32).max(AIMD_BS_THRESHOLD)

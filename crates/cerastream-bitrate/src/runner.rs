@@ -56,6 +56,8 @@ pub struct BalancerRunner {
     kind: BalancerKind,
     config: BalancerConfig,
     state: BalancerState,
+    /// [`Aimd::set_send_path`], reapplied whenever the controller is rebuilt.
+    send_path: Option<(i32, i32)>,
 }
 
 impl BalancerRunner {
@@ -94,6 +96,7 @@ impl BalancerRunner {
             kind,
             state: BalancerState::new(kind, &config),
             config,
+            send_path: None,
         })
     }
 
@@ -125,6 +128,21 @@ impl BalancerRunner {
             (&mut self.state, &old)
         {
             new.keep_counter_baselines(old);
+        }
+        self.apply_send_path();
+    }
+
+    /// The session's applied latency and mean bytes per SRT packet, for AIMD's
+    /// send-buffer threshold. The other controllers keep the configured values.
+    pub fn set_send_path(&mut self, latency_ms: i32, mean_pkt_bytes: i32) {
+        self.send_path = Some((latency_ms, mean_pkt_bytes));
+        self.apply_send_path();
+    }
+
+    fn apply_send_path(&mut self) {
+        if let (Some((latency, bytes)), BalancerState::Aimd(b)) = (self.send_path, &mut self.state)
+        {
+            b.set_send_path(latency, bytes);
         }
     }
 
