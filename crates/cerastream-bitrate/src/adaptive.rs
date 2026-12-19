@@ -58,6 +58,12 @@ impl Adaptive {
         self.cur_bitrate = self.cur_bitrate.min(max).max(min);
     }
 
+    /// Take over the last cumulative loss and retransmit totals `old` saw.
+    pub(crate) fn keep_counter_baselines(&mut self, old: &Self) {
+        self.prev_pkt_loss = old.prev_pkt_loss;
+        self.prev_pkt_retrans = old.prev_pkt_retrans;
+    }
+
     /// Start from `bps` instead of the ceiling. No additive step in this tick or
     /// before one full interval, so growth cannot undo the seed. Min-then-max, so an
     /// inverted range does not panic.

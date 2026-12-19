@@ -361,6 +361,14 @@ fn standby_seed(
     last_live_bps.filter(|_| fresh)
 }
 
+/// Stamp the start of a standby the first time a tick sees it; later ticks keep
+/// the first stamp.
+fn note_standby_entry(since_ms: &mut Option<u64>, standby: bool, now_ms: u64) {
+    if standby {
+        since_ms.get_or_insert(now_ms);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
@@ -390,6 +398,14 @@ pub(crate) fn bitrate_loop(
         }
         next += interval;
 
+        // Before the stats read: a failed read skips the tick, and an entry first
+        // seen at the next readable tick would make the saved rate look younger
+        // than it is.
+        note_standby_entry(
+            &mut standby_since_ms,
+            bounds.snapshot().1.is_some(),
+            origin.elapsed().as_millis() as u64,
+        );
         let Ok(ts) = transport.stats() else {
             continue;
         };
@@ -420,18 +436,20 @@ pub(crate) fn bitrate_loop(
                 Some((_, true)) if !standby => {
                     let seed = standby_seed(last_live_bps, standby_since_ms, input.timestamp);
                     runner.resume(min, max, seed, input.timestamp);
-                    standby_since_ms = None;
                 }
                 _ => {
                     // Initial snapshot, standby entry and edits made during standby
                     // start a fresh run.
-                    if standby && standby_since_ms.is_none() {
-                        standby_since_ms = Some(input.timestamp);
-                    }
+                    note_standby_entry(&mut standby_since_ms, standby, input.timestamp);
                     runner.update_bounds(min, max);
                 }
             }
             live = Some((current, standby));
+        }
+        if !standby {
+            // Also drops the stamp of a standby that ended before any tick
+            // could read stats during it.
+            standby_since_ms = None;
         }
         let min_kbps = current.min_kbps;
         let out = runner.step(&input);

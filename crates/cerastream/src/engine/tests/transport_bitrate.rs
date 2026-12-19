@@ -581,3 +581,15 @@ fn a_long_standby_restarts_fresh() {
     // A clock that reads earlier than the entry stamp is not a long standby.
     assert_eq!(standby_seed(Some(4_000_000), since, 0), Some(4_000_000));
 }
+
+#[test]
+fn standby_is_stamped_once_from_its_first_tick() {
+    let mut since = None;
+    note_standby_entry(&mut since, false, 1_000);
+    assert_eq!(since, None);
+    note_standby_entry(&mut since, true, 2_000);
+    // A later tick, such as the first whose stats read succeeds, keeps it.
+    note_standby_entry(&mut since, true, 40_000);
+    assert_eq!(since, Some(2_000));
+    assert_eq!(standby_seed(Some(4_000_000), since, 62_001), None);
+}

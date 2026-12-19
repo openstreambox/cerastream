@@ -169,3 +169,38 @@ fn seeded_adaptive_does_not_cut_on_its_own_warmup() {
     }
     assert!(lowest >= 3_900_000, "cut to {lowest} on a quiet link");
 }
+
+/// SRT's loss and retransmit totals are cumulative for the socket. A controller
+/// rebuilt for standby or its exit must not read the whole history as fresh loss
+/// and cut the seeded rate on its first step.
+#[test]
+fn standby_exit_keeps_the_cumulative_loss_baseline() {
+    for balancer in [BalancerKind::Adaptive, BalancerKind::Aimd] {
+        let mut control = runner(balancer);
+        let lossy = |timestamp| BalancerInput {
+            pkt_loss_total: 6,
+            pkt_retrans_total: 0,
+            ..quiet(timestamp)
+        };
+        let mut ts = 0;
+        // Six packets lost long ago; the loss estimate has decayed since.
+        for _ in 0..500 {
+            ts += 20;
+            control.step(&lossy(ts));
+        }
+        control.update_bounds(300_000, 300_000);
+        ts += 20;
+        control.step(&lossy(ts));
+
+        ts += 20;
+        control.resume(1_000_000, 10_000_000, Some(4_000_000), ts);
+        for _ in 0..10 {
+            let rate = control.step(&lossy(ts)).new_bitrate;
+            assert!(
+                rate >= 3_900_000,
+                "{balancer:?}: old loss cut the seed to {rate}"
+            );
+            ts += 20;
+        }
+    }
+}

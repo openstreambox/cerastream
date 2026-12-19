@@ -114,10 +114,18 @@ impl BalancerRunner {
     }
 
     /// Mirrors `balancer_runner_update_bounds`: re-init with new bps bounds (drops state).
+    /// The baselines of SRT's cumulative loss and retransmit totals are kept: they
+    /// belong to the socket, and a rebuilt controller reading them from zero would
+    /// take the socket's whole loss history for loss in its first interval.
     pub fn update_bounds(&mut self, min_bitrate_bps: i32, max_bitrate_bps: i32) {
         self.config.min_bitrate = min_bitrate_bps;
         self.config.max_bitrate = max_bitrate_bps;
-        self.state = BalancerState::new(self.kind, &self.config);
+        let old = std::mem::replace(&mut self.state, BalancerState::new(self.kind, &self.config));
+        if let (BalancerState::Adaptive(new), BalancerState::Adaptive(old)) =
+            (&mut self.state, &old)
+        {
+            new.keep_counter_baselines(old);
+        }
     }
 
     /// Leave standby: new bounds and fresh congestion state, starting from the last
