@@ -64,6 +64,7 @@ fn record_operator_start(inner: &mut Inner, params: &StartParams) {
     inner.rate_adapt_projection = None;
     inner.rate_adapt_origin = None;
     inner.rate_adapt_restore_pending = false;
+    inner.rate_adapt_last_failure = None;
 }
 
 impl Inner {

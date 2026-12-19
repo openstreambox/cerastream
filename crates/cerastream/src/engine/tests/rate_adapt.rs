@@ -532,3 +532,120 @@ fn failed_restores_stop_after_three_attempts_and_keep_the_backup() {
     engine.rate_adapt_tick_at(now + Duration::from_millis(3_000));
     assert!(engine.inner.lock().intent.pending.is_none());
 }
+
+/// One failed rate-adapted restore at `at`: the transaction fell back to the
+/// backup, so the engine sits in a `SafeHarbor` with the restore armed.
+fn fail_restore(engine: &Engine, at: Instant) {
+    {
+        let mut inner = engine.inner.lock();
+        inner.intent.pending = None;
+        inner.intent.suspension = Some(Suspension {
+            kind: TransitionKind::SafeHarbor,
+            suspension_kind: SuspensionKind::RateAdapted,
+            since_ms: 1,
+        });
+        if inner.rate_adapt_projection.is_none() {
+            inner.rate_adapt_projection = inner.intent.intended.clone();
+        }
+        inner.rate_adapt_restore_pending = true;
+    }
+    engine.rate_adapt_tick_at(at);
+    engine.inner.lock().intent.pending = None;
+}
+
+/// Back on the adapted backup with the intended camera committed long ago,
+/// so only the restore budget can hold the restore back.
+fn adapted_and_stable(engine: &Engine, committed: Instant) {
+    let mut inner = engine.inner.lock();
+    inner.intent.suspension = Some(Suspension {
+        kind: TransitionKind::Adapt,
+        suspension_kind: SuspensionKind::RateAdapted,
+        since_ms: 1,
+    });
+    inner
+        .session
+        .as_mut()
+        .unwrap()
+        .rebind
+        .as_mut()
+        .unwrap()
+        .committed_at
+        .insert("chosen".into(), committed);
+}
+
+fn restore_queued(engine: &Engine) -> bool {
+    engine
+        .inner
+        .lock()
+        .intent
+        .pending
+        .as_ref()
+        .is_some_and(|request| request.kind == TransitionKind::Restore)
+}
+
+#[test]
+fn restore_budget_refills_after_ten_minutes() {
+    let engine = engine_with_backup(Some(FailoverRatePolicy::Adapt));
+    let start = Instant::now();
+    for attempt in 0..3 {
+        fail_restore(&engine, start + Duration::from_secs(attempt * 10));
+    }
+    let last_failure = start + Duration::from_secs(20);
+    adapted_and_stable(&engine, start);
+    engine.rate_adapt_tick_at(last_failure + Duration::from_secs(599));
+    assert!(!restore_queued(&engine), "budget spent: no restore yet");
+
+    engine.rate_adapt_tick_at(last_failure + Duration::from_secs(600));
+    assert!(restore_queued(&engine), "one attempt refills after 10 min");
+    assert_eq!(engine.inner.lock().intent.resume_attempts, 2);
+
+    // That attempt fails too: the next one waits another quiet period.
+    let refill_failure = last_failure + Duration::from_secs(605);
+    fail_restore(&engine, refill_failure);
+    assert_eq!(engine.inner.lock().intent.resume_attempts, 3);
+    adapted_and_stable(&engine, start);
+    engine.rate_adapt_tick_at(refill_failure + Duration::from_secs(60));
+    assert!(!restore_queued(&engine));
+    engine.rate_adapt_tick_at(refill_failure + Duration::from_secs(600));
+    assert!(restore_queued(&engine));
+}
+
+#[test]
+fn successful_restore_resets_attempts() {
+    let engine = engine_with_backup(Some(FailoverRatePolicy::Adapt));
+    let start = Instant::now();
+    fail_restore(&engine, start);
+    fail_restore(&engine, start + Duration::from_secs(10));
+    assert_eq!(engine.inner.lock().intent.resume_attempts, 2);
+
+    // The next restore holds: the suspension resolves.
+    engine.inner.lock().intent.suspension = None;
+    engine.rate_adapt_tick_at(start + Duration::from_secs(20));
+    {
+        let inner = engine.inner.lock();
+        assert_eq!(inner.intent.resume_attempts, 0);
+        assert!(inner.rate_adapt_last_failure.is_none());
+    }
+
+    // A later failover gets the full budget again: three failures before
+    // the restore stops, not one.
+    for attempt in 0..2 {
+        fail_restore(&engine, start + Duration::from_secs(100 + attempt * 10));
+    }
+    adapted_and_stable(&engine, start);
+    engine.rate_adapt_tick_at(start + Duration::from_secs(130));
+    assert!(restore_queued(&engine));
+}
+
+#[test]
+fn exhausted_notice_fires_when_counter_starts_above_three() {
+    let engine = engine_with_backup(Some(FailoverRatePolicy::Adapt));
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    engine.set_bus(bus);
+    // Passthrough or composition suspend already spent past the cap.
+    engine.inner.lock().intent.resume_attempts = 4;
+    fail_restore(&engine, Instant::now());
+    assert_eq!(engine.inner.lock().intent.resume_attempts, 5);
+    assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 1);
+}

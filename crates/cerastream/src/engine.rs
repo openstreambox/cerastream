@@ -703,6 +703,9 @@ pub(crate) struct Inner {
     rate_adapt_projection: Option<StartParams>,
     rate_adapt_origin: Option<capture_resilience::ActiveIntent>,
     rate_adapt_restore_pending: bool,
+    /// When the last rate-adapted restore failed; the exhausted budget
+    /// refills one attempt after `RESTORE_REFILL` without another failure.
+    rate_adapt_last_failure: Option<Instant>,
     /// The recovery claim and the stream it belongs to, across graph rebuilds.
     capture_transition: Option<internal_transition::ActiveTransition>,
     /// A tick already dispatched the pending request but its task has not yet
@@ -886,6 +889,7 @@ impl Engine {
                 rate_adapt_projection: None,
                 rate_adapt_origin: None,
                 rate_adapt_restore_pending: false,
+                rate_adapt_last_failure: None,
                 capture_transition: None,
                 transition_scheduled: false,
             })),

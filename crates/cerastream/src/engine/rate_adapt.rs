@@ -17,6 +17,9 @@ use super::session::resolve_overrides;
 use super::{Engine, Inner, Session, SessionMode};
 
 pub(super) const ADAPT_DWELL_MS: u64 = 5_000;
+/// After the restore budget is spent, one more attempt is allowed once this
+/// long has passed since the last failed restore.
+pub(super) const RESTORE_REFILL: Duration = Duration::from_secs(600);
 
 /// Set only by the successful automatic active-pad actuator, never by the
 /// operator's `switch-input` path. It is session-scoped and cannot outlive a rebuild.
@@ -92,7 +95,10 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
             match suspension.kind {
                 TransitionKind::SafeHarbor if inner.rate_adapt_restore_pending => {
                     inner.intent.resume_attempts += 1;
-                    let exhausted = inner.intent.resume_attempts == MAX_RESUME_ATTEMPTS;
+                    inner.rate_adapt_last_failure = Some(now);
+                    // Another feature may already have pushed the shared
+                    // counter past the cap; the notice must still go out.
+                    let exhausted = inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS;
                     inner.rate_adapt_restore_pending = false;
                     if let Some(projection) = inner
                         .rate_adapt_projection
@@ -116,7 +122,14 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
                 }
                 TransitionKind::Adapt => {
                     if inner.intent.resume_attempts >= MAX_RESUME_ATTEMPTS {
-                        return None;
+                        let refill = inner
+                            .rate_adapt_last_failure
+                            .is_some_and(|at| now.saturating_duration_since(at) >= RESTORE_REFILL);
+                        if !refill {
+                            return None;
+                        }
+                        // One more try per quiet period, not a fresh budget.
+                        inner.intent.resume_attempts = MAX_RESUME_ATTEMPTS - 1;
                     }
                     let intended = inner.intent.intended.as_ref()?;
                     let id = intended
@@ -146,6 +159,12 @@ fn rate_adapt_tick_locked(engine: &Engine, inner: &mut Inner, now: Instant) -> O
         }
         Some(_) => None,
         None => {
+            // A projection still set means a rate-adapted suspension just
+            // resolved: the original mode is back, so the budget starts over.
+            if inner.rate_adapt_projection.is_some() {
+                inner.intent.resume_attempts = 0;
+                inner.rate_adapt_last_failure = None;
+            }
             inner.rate_adapt_restore_pending = false;
             inner.rate_adapt_projection = None;
             inner.rate_adapt_origin = None;
