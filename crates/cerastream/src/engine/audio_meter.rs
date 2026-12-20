@@ -412,6 +412,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             live.note_owner_window(now);
             events = drain_events(&mut live.host);
         }
+        self.retire_stopped_pipewire_candidate(now);
         events.extend(self.tick_targets(registry, targeted, now));
         // A release retired this tick can finish while a bounded open blocks the
         // tick; reap it now rather than after the next tick's wait. It is judged by
@@ -986,6 +987,41 @@ mod tests {
         }
         assert!(!levels.is_empty() && !levels.iter().any(is_unavailable));
         assert_eq!(opened.borrow().len(), failed + 1);
+    }
+
+    /// The answer that counts is the one of the retry's own tick: a source that runs
+    /// again by then keeps the capture it has.
+    #[test]
+    fn a_stopped_sole_pipewire_source_that_runs_again_at_the_retry_is_not_reopened() {
+        const HDMI: &str = "hw:CARD=hdmirx";
+        // The tick in which each capture closed.
+        let closings = |recovers: Option<u32>| {
+            let t0 = Instant::now();
+            let registry = registry(&[("audio0", "hdmirx")], t0);
+            let factory = FakeFactory::default().with(HDMI, Card::DigitalSilence);
+            let running = Rc::clone(&factory.node_running);
+            running.borrow_mut().insert(HDMI.into(), false);
+            let closes = Rc::clone(&factory.close_calls);
+            let (mut meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+            let mut ticks = Vec::new();
+            for tick in 0..200 {
+                if recovers == Some(tick) {
+                    running.borrow_mut().insert(HDMI.into(), true);
+                }
+                meter.tick(&registry, t0 + TICK * tick);
+                if closes.get() > ticks.len() {
+                    ticks.push(tick);
+                }
+            }
+            ticks
+        };
+        // The second capture is the one fresh copy. It is retained for the slow retry.
+        let stopped = closings(None);
+        assert!(stopped.len() > 2, "{stopped:?}");
+        for before in 0..3 {
+            let recovers = stopped[1] - before;
+            assert_eq!(closings(Some(recovers)), stopped[..1], "{before} before");
+        }
     }
 
     /// Silence alone never costs a source its capture: one that runs, or whose node

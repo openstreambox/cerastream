@@ -172,10 +172,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// then nothing) it earns a fresh sidecar rather than staying silent for good.
     /// Opens stay bounded by how often the source returns, not by elapsed time.
     ///
-    /// The exception is a source node known to be stopped. PipeWire does not start
-    /// such a node again under a capture that stays linked to it, so waiting cannot
-    /// bring it back: it gets a fresh sidecar every [`SILENT_RETRY_WINDOW`]. A node
-    /// that runs silently, or whose state is unknown, is never reopened for that.
+    /// [`Self::retire_stopped_pipewire_candidate`] is the exception.
     pub(super) fn retain_silent_pipewire_candidate(
         &mut self,
         candidates: &[MeterTarget],
@@ -200,17 +197,35 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return false;
         }
         if live.is_untriggered(now) {
-            let since = *self.silent_retained_since.get_or_insert(now);
+            self.silent_retained_since.get_or_insert(now);
             live.host.note_sidecar_unavailable();
-            if live.node_stopped && now.saturating_duration_since(since) >= SILENT_RETRY_WINDOW {
-                self.silent_retained_since = None;
-                self.retire_live(now);
-                return false;
-            }
             return true;
         }
         self.silent_retained_since = None;
         false
+    }
+
+    /// A source node known to be stopped is not started again by PipeWire under a
+    /// capture that stays linked to it, so waiting cannot bring it back: a retained
+    /// sidecar gives way to a fresh one every [`SILENT_RETRY_WINDOW`]. A node that runs
+    /// silently, or whose state is unknown, is never reopened for that.
+    ///
+    /// Judged after this tick's own answer and levels, so that a source which runs
+    /// again by now keeps its sidecar.
+    pub(super) fn retire_stopped_pipewire_candidate(&mut self, now: Instant) {
+        let due = self
+            .silent_retained_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= SILENT_RETRY_WINDOW);
+        let stopped = self.live.as_ref().is_some_and(|live| {
+            live.route.backend == AudioBackend::Pipewire
+                && live.node_stopped
+                && live.host.is_metering()
+                && live.is_untriggered(now)
+        });
+        if due && stopped && !self.barred(self.backend) {
+            self.silent_retained_since = None;
+            self.retire_live(now);
+        }
     }
 
     /// The live sidecar is the sole PipeWire candidate, owns its source and has
