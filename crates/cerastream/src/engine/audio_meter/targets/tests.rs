@@ -26,6 +26,7 @@ use super::super::{AudioMeter, SidecarFactory};
 mod hydration;
 mod lease;
 mod ownership;
+mod pipewire_node;
 mod release;
 mod session;
 

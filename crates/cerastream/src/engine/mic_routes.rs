@@ -32,6 +32,7 @@ pub(super) use bound::BoundAudio;
 mod key;
 mod native;
 mod pipewire;
+pub(super) use pipewire::read_bounded;
 mod release;
 pub(super) use release::RELEASE_WAIT;
 pub(super) use release::{request_null, CaptureRelease};

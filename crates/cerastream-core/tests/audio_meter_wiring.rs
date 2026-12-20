@@ -590,6 +590,72 @@ fn mode_none_host_never_emits_a_fake_level() {
     );
 }
 
+// ---- a stopped source's zero-filled buffers are not a delivery ----
+
+#[test]
+fn a_stopped_source_drops_digital_silence_but_never_signal() {
+    /// A sidecar whose reading the test changes while the host owns it.
+    struct Reading(Rc<RefCell<AudioLevel>>);
+    impl MeterSidecar for Reading {
+        fn open(&mut self) -> bool {
+            true
+        }
+        fn close(&mut self) -> bool {
+            true
+        }
+        fn poll_level(&mut self) -> Option<AudioLevel> {
+            Some(self.0.borrow().clone())
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+    let zeros = AudioLevel::new(0, vec![f64::NEG_INFINITY; 2], vec![f64::NEG_INFINITY; 2]);
+    let reading = Rc::new(RefCell::new(zeros));
+    let mut h = AudioMeterHost::new(Reading(Rc::clone(&reading)), Some("usb:1:2:SN".into()));
+    let _ = h.drain();
+    let origin = Instant::now();
+
+    // A running source that is silent is still metered and counts as a delivery.
+    h.tick(origin);
+    assert!(
+        h.drain()
+            .iter()
+            .any(|o| matches!(o, MeterObservation::Level { .. })),
+        "a running silent source keeps its level"
+    );
+    assert_eq!(h.last_sidecar_delivery(), Some(origin));
+    assert_eq!(h.last_sidecar_signal(), None, "zeros are no signal");
+
+    // The caller learned the source node never started: its zero-filled buffers
+    // are neither emitted nor counted, so demotion sees no delivery.
+    h.set_source_stopped(true);
+    let later = origin + Duration::from_millis(500);
+    h.tick(later);
+    assert!(
+        h.drain().is_empty(),
+        "no level from a stopped source's zeros"
+    );
+    assert_eq!(
+        h.last_sidecar_delivery(),
+        Some(origin),
+        "zeros are no delivery"
+    );
+
+    // Real signal is never dropped, whatever the caller believes.
+    *reading.borrow_mut() = AudioLevel::new(0, vec![-30.0; 2], vec![-24.0; 2]);
+    let signal = origin + Duration::from_millis(1_000);
+    h.tick(signal);
+    assert!(
+        h.drain()
+            .iter()
+            .any(|o| matches!(o, MeterObservation::Level { .. })),
+        "signal from a source believed stopped is still metered"
+    );
+    assert_eq!(h.last_sidecar_delivery(), Some(signal));
+    assert_eq!(h.last_sidecar_signal(), Some(signal));
+}
+
 // ---- hydration snapshot for a late subscriber ----
 
 #[test]

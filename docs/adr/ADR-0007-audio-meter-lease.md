@@ -440,6 +440,39 @@ still posts `level` messages at the `-inf` floor; a card that opens but is never
 triggered posts nothing at all. So a genuinely quiet microphone is never demoted —
 only a card that is not running.
 
+**PipeWire addendum (2026-12-20): fabricated silence is not delivery.** Every
+PipeWire capture joins the `pipewire.dummy` node group (ADR-0010, "Capture clock
+and hand-over bound"), so the Dummy-Driver keeps scheduling the meter stream even
+when its source node failed to start. The stream then receives zero-filled buffers
+at the driver's quantum (about 47 a second, peak -350 dB, no GAP flag), and the
+link to the dead node stays `active`. Counting those as delivery kept a failed
+source on a permanent silent meter. A PipeWire capture that carries no recent
+signal therefore asks the factory for its source node's state, from its first
+tick on. Production reads it with one `pw-dump` of the target on its own thread,
+bounded by a kill timer and an output cap. Each answer carries the time its query
+started. Only an answer whose query started since the capture's owner window
+began counts, so a capture is never judged by a namesake from before a
+reconnect. The latest such answer stands from the moment it is collected,
+however long its query took, until a newer one replaces it; its age only decides
+when it is asked again: after one second while stopped or unknown,
+`SILENT_RETRY_WINDOW` while running. One query runs at a time and waiting
+targets are served in the order they first asked, so with several silent inputs
+each is answered within one query per input. While the node is known not to be
+`running`, and until the window's first answer, the host drops digitally silent
+readings (every peak below `DIGITAL_SILENCE_DB`, -100 dBFS) without publishing
+them or counting them as a delivery, and the rule above takes its usual course:
+one fresh-proxy retry, then the honest `unavailable`. Waiting for that first
+answer is not a failure to deliver: once a PipeWire capture's silence has been
+held back, its probe window starts when its node is first answered (or signal
+arrives), at most `NODE_ANSWER_WAIT` (5 s) into the owner window, so inputs
+queued behind a slow `pw-dump` are not demoted for the queue. A capture that
+received no buffer at all keeps the plain window. Signal is never dropped, and it
+shows the node running until the next answer. A running node that is silent keeps
+its level (after its first answer, normally tens of milliseconds), an unknown
+answer (including a query killed at its bound) counts every delivery, and the
+source meters again once its node runs. The per-input targets of §14 apply the
+same check.
+
 Three properties keep this amendment inside the FSM contract above rather than
 beside it:
 

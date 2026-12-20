@@ -14,6 +14,7 @@
 mod barrier;
 mod demotion;
 pub(super) mod mode;
+mod node_state;
 mod program_report;
 mod quarantine;
 mod targets;
@@ -70,6 +71,33 @@ pub(crate) trait SidecarFactory {
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
         self.open(backend, device)
     }
+
+    /// What is known of the PipeWire node `target` from answers read no earlier
+    /// than `since` (the asking capture's owner window). Asked about a PipeWire
+    /// capture that carries no recent signal (see [`demotion`]); a factory that
+    /// cannot tell answers [`SourceNode::Unknown`], which leaves every delivery
+    /// counted.
+    fn pipewire_source_node(
+        &mut self,
+        _target: &str,
+        _since: Instant,
+        _now: Instant,
+    ) -> SourceNode {
+        SourceNode::Unknown
+    }
+}
+
+/// What is known of a PipeWire capture's source node in one owner window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceNode {
+    /// Seen running: its silence is real.
+    Running,
+    /// Seen not running (suspended or in error): its buffers are zero-filled.
+    Stopped,
+    /// Nobody could tell: every delivery counts.
+    Unknown,
+    /// No answer yet in this window: silence waits for the first one.
+    Unanswered,
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
@@ -82,7 +110,9 @@ pub(crate) trait SidecarFactory {
 /// failed PLAYING attempt may still be releasing, and only the quarantine may own
 /// a release that has not finished.
 #[derive(Default)]
-pub(crate) struct GstSidecarFactory;
+pub(crate) struct GstSidecarFactory {
+    nodes: node_state::NodeStates,
+}
 
 fn opened<S: MeterSidecar, E>(realized: Result<S, E>) -> Result<S, Option<S>> {
     let mut sidecar = realized.map_err(|_| None)?;
@@ -110,6 +140,10 @@ impl SidecarFactory for GstSidecarFactory {
         device: &str,
     ) -> Result<Self::Sidecar, Option<Self::Sidecar>> {
         opened(MeterSidecarPipeline::realize_pinned(backend, device))
+    }
+
+    fn pipewire_source_node(&mut self, target: &str, since: Instant, now: Instant) -> SourceNode {
+        self.nodes.state(target, since, now)
     }
 }
 
@@ -181,7 +215,7 @@ impl<F: SidecarFactory + Default> Default for AudioMeter<F> {
 
 impl AudioMeter<GstSidecarFactory> {
     pub(crate) fn with_backend(backend: AudioBackend) -> Self {
-        Self::with_factory(backend, GstSidecarFactory)
+        Self::with_factory(backend, GstSidecarFactory::default())
     }
 }
 
@@ -369,6 +403,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
         let mut events = Vec::new();
         let engine_resolves_handoff = self.engine_resolves_handoff();
         if let Some(live) = self.live.as_mut() {
+            live.check_pipewire_source(&mut self.factory, now);
             // The barrier's own expiry is the liveness backstop for a caller that
             // never resolves the handoff.
             if !engine_resolves_handoff {
@@ -696,6 +731,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             host: AudioMeterHost::new(sidecar, target.identity.clone()),
             route: CaptureRoute::new(self.backend, target),
             owning_since: None,
+            node_answered: None,
         })
     }
 
@@ -921,6 +957,10 @@ mod tests {
         Producing,
         /// Delivers, but every channel peaks below the quiet floor.
         Quiet,
+        /// Delivers zero-filled buffers: every channel at the `-inf` floor.
+        DigitalSilence,
+        /// This many levels with signal, then zero-filled buffers.
+        SignalThenSilence(u32),
         StaleAfterReopen,
         ReadyOnSecondRealization,
         RecoversAfterLongPause,
@@ -942,6 +982,7 @@ mod tests {
         reopened: bool,
         live_instances: Rc<Cell<usize>>,
         delivered_once: bool,
+        signal_levels: u32,
     }
 
     impl MeterSidecar for FakeSidecar {
@@ -979,6 +1020,15 @@ mod tests {
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
                 Card::Quiet => Some(AudioLevel::new(0, vec![-72.0, -73.0], vec![-66.0, -67.0])),
+                Card::SignalThenSilence(levels) if self.signal_levels < levels => {
+                    self.signal_levels += 1;
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
+                Card::DigitalSilence | Card::SignalThenSilence(_) => Some(AudioLevel::new(
+                    0,
+                    vec![f64::NEG_INFINITY; 2],
+                    vec![f64::NEG_INFINITY; 2],
+                )),
                 Card::StaleAfterReopen if self.reopened => None,
                 Card::StaleAfterReopen => {
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
@@ -1008,12 +1058,33 @@ mod tests {
         level_polls: Rc<Cell<usize>>,
         live_instances: Rc<Cell<usize>>,
         overlapping_opens: Rc<Cell<usize>>,
+        /// The PipeWire node state the probe reports per capture target: `false` is a
+        /// source that never started (suspended or in error). Unlisted: unknown.
+        pub(super) node_running: Rc<RefCell<BTreeMap<String, bool>>>,
+        /// How often the coordinator asked for a node's state.
+        pub(super) node_probes: Rc<Cell<usize>>,
+        /// When set, node states come through the production cache and queue,
+        /// each answer arriving a delay after it was asked.
+        delayed_nodes: Option<node_state::NodeStates<node_state::DelayedProbe>>,
     }
 
     impl FakeFactory {
         pub(super) fn with(mut self, device: &str, card: Card) -> Self {
             self.cards.insert(device.to_string(), card);
             self
+        }
+
+        /// Answer node states from [`Self::node_running`] through the production
+        /// cache and queue, each answer `delay` after its query; returns the targets
+        /// in the order they were queried.
+        pub(super) fn with_node_delay(
+            mut self,
+            delay: Duration,
+        ) -> (Self, Rc<RefCell<Vec<String>>>) {
+            let probe = node_state::DelayedProbe::new(Rc::clone(&self.node_running), delay);
+            let asked = Rc::clone(&probe.asked);
+            self.delayed_nodes = Some(node_state::NodeStates::with_probe(probe));
+            (self, asked)
         }
     }
 
@@ -1053,6 +1124,7 @@ mod tests {
                 reopened: false,
                 live_instances: Rc::clone(&self.live_instances),
                 delivered_once: false,
+                signal_levels: 0,
             })
         }
 
@@ -1063,6 +1135,23 @@ mod tests {
         ) -> Result<FakeSidecar, Option<FakeSidecar>> {
             self.pinned.borrow_mut().push(device.to_string());
             self.open(backend, device)
+        }
+
+        fn pipewire_source_node(
+            &mut self,
+            target: &str,
+            since: Instant,
+            now: Instant,
+        ) -> SourceNode {
+            self.node_probes.set(self.node_probes.get() + 1);
+            if let Some(nodes) = self.delayed_nodes.as_mut() {
+                return nodes.state(target, since, now);
+            }
+            match self.node_running.borrow().get(target) {
+                Some(true) => SourceNode::Running,
+                Some(false) => SourceNode::Stopped,
+                None => SourceNode::Unknown,
+            }
         }
     }
 
@@ -2143,6 +2232,143 @@ mod tests {
         assert!(
             events.iter().any(is_unavailable),
             "two connected proxies that stop delivering must park honestly, got {events:?}"
+        );
+    }
+
+    /// A sole PipeWire candidate whose capture carries only digital silence, with
+    /// its node reported as `running` (`true`) or never started (`false`).
+    fn silent_pipewire_source(running: bool) -> (AudioMeter<FakeFactory>, FakeFactory) {
+        let factory = FakeFactory::default().with("hw:CARD=hdmirx", Card::DigitalSilence);
+        factory
+            .node_running
+            .borrow_mut()
+            .insert("hw:CARD=hdmirx".to_string(), running);
+        let handles = FakeFactory {
+            opened: Rc::clone(&factory.opened),
+            node_running: Rc::clone(&factory.node_running),
+            node_probes: Rc::clone(&factory.node_probes),
+            ..FakeFactory::default()
+        };
+        let (meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+        (meter, handles)
+    }
+
+    fn is_level(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::AudioLevel {
+                channels: Some(1..),
+                ..
+            }
+        )
+    }
+
+    fn tick_for(
+        meter: &mut AudioMeter<FakeFactory>,
+        registry: &DeviceRegistry,
+        from: u32,
+        ticks: u32,
+        t0: Instant,
+    ) -> Vec<Event> {
+        (from..from + ticks)
+            .flat_map(|i| meter.tick(registry, t0 + TICK * i))
+            .collect()
+    }
+
+    /// The field fault behind a meter that stays silently linked to a dead node: the
+    /// selected source fails to start (its ALSA PCM refuses the negotiated format,
+    /// the node is left suspended), yet the meter's stream, clocked by the
+    /// `pipewire.dummy` driver, keeps receiving zero-filled buffers. Those are not
+    /// samples from the source. The meter must say `unavailable`, not publish an
+    /// endless silent level that the client cannot tell from a quiet input.
+    #[test]
+    fn a_pipewire_source_that_never_started_reads_unavailable_not_silence() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-hdmi", "hdmirx")], t0);
+        let (mut meter, handles) = silent_pipewire_source(false);
+
+        let events = tick_for(&mut meter, &registry, 0, 60, t0);
+
+        let parked = events
+            .iter()
+            .rposition(is_unavailable)
+            .unwrap_or_else(|| panic!("a stopped source must read unavailable, got {events:?}"));
+        assert!(
+            !events[parked..].iter().any(is_level),
+            "no silent level may follow the unavailable marker, got {:?}",
+            &events[parked..]
+        );
+        assert_eq!(
+            *handles.opened.borrow(),
+            vec!["hw:CARD=hdmirx".to_string(), "hw:CARD=hdmirx".to_string()],
+            "a stopped source still earns exactly one fresh-proxy retry, then stays open"
+        );
+    }
+
+    /// The source starts after all (its producer released the device, the operator
+    /// fixed the format): the retained capture's buffers are real again and the
+    /// meter resumes without a reopen.
+    #[test]
+    fn a_stopped_pipewire_source_that_starts_resumes_metering() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-hdmi", "hdmirx")], t0);
+        let (mut meter, handles) = silent_pipewire_source(false);
+        let parked = tick_for(&mut meter, &registry, 0, 60, t0);
+        assert!(parked.iter().any(is_unavailable), "got {parked:?}");
+
+        handles
+            .node_running
+            .borrow_mut()
+            .insert("hw:CARD=hdmirx".to_string(), true);
+        let resumed = tick_for(&mut meter, &registry, 60, 75, t0);
+
+        assert!(
+            resumed.last().is_some_and(is_level),
+            "a source that started meters again, got {resumed:?}"
+        );
+        assert_eq!(
+            handles.opened.borrow().len(),
+            2,
+            "resumed on the retained capture"
+        );
+    }
+
+    /// Digital silence from a running source (an HDMI input with nothing playing) is
+    /// a real reading: it stays a level on the one capture.
+    #[test]
+    fn a_running_pipewire_source_that_is_silent_keeps_its_level() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-hdmi", "hdmirx")], t0);
+        let (mut meter, handles) = silent_pipewire_source(true);
+
+        let events = tick_for(&mut meter, &registry, 0, 60, t0);
+
+        assert!(!events.iter().any(is_unavailable), "got {events:?}");
+        assert!(events.last().is_some_and(is_level), "got {events:?}");
+        assert_eq!(handles.opened.borrow().len(), 1);
+        assert!(
+            handles.node_probes.get() > 0,
+            "a silent capture checks its node"
+        );
+    }
+
+    /// A capture carrying signal proves its source runs: past its first tick, before
+    /// any sample, the node is never queried again.
+    #[test]
+    fn a_pipewire_capture_carrying_signal_stops_querying_its_node() {
+        let t0 = Instant::now();
+        let registry = registry(&[("a-hdmi", "hdmirx")], t0);
+        let factory = FakeFactory::default().with("hw:CARD=hdmirx", Card::Producing);
+        let probes = Rc::clone(&factory.node_probes);
+        let (mut meter, _) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        let events = tick_for(&mut meter, &registry, 0, 60, t0);
+
+        assert!(events.last().is_some_and(is_level), "got {events:?}");
+        assert_eq!(
+            probes.get(),
+            1,
+            "asked once, on the tick before the first sample"
         );
     }
 

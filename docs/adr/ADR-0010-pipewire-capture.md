@@ -166,7 +166,7 @@ differs.
 | §7 `audio.mode` truth (`device`, embedded program audio, none/silence) | Signal-truth | Kept. `none` still publishes no synthetic program level; metered rows still use the program tail while live. Only the device row's exclusivity actions differ. |
 | §8 `audio-level` event shape, hydration, reasons, floor, and ≤10 Hz cadence | Signal-truth | Kept byte-identically; no IPC schema change. |
 | §9 lease/FSM table tests | Exclusivity-only | Stay green as the ALSA regression lock; they are not rewritten into a PipeWire machine. |
-| §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. |
+| §10 two-second delivery-confirmed demotion and ten-second re-arm | Signal-truth | Kept. The concurrently running sidecar still has to deliver samples; sharing does not make an untriggered node truthful. Zero-filled buffers the Dummy-Driver schedules for a source node that is not running are not delivery (ADR-0007 §10, PipeWire addendum). |
 | §11 operator preference orders candidates but never pins a dead one | Signal-truth | Kept unchanged on both arms. |
 | §12 candidate presence and honest unavailable parking | Signal-truth | Kept. ALSA uses the procfs reconciler; PipeWire uses its GStreamer provider's add/remove bus messages through the existing registry, whose production sink projects committed transitions onto the IPC `device` topic. |
 | §13 program-tail `level`, streaming delivery timeout, and program-device attribution | Signal-truth | Kept unchanged. The in-stream meter still reads the program tail; concurrent sidecar samples never overwrite the streaming source on the wire. |
@@ -348,6 +348,9 @@ The shared `audio_capture_source` constructor sets
 capture, including preflight, program inputs and the meter. No card, board,
 device-tree or transport name participates. The stock Dummy-Driver schedules both
 the stream and its source. That PipeWire change left ALSA capture policy unchanged.
+The grouping has one cost: a stream whose source node failed to start is still
+scheduled and receives zero-filled buffers. The meter therefore checks the source
+node's state before it trusts silence (ADR-0007 §10, PipeWire addendum).
 
 The former interaudio pair rewrote timestamps and retained about one second of
 pre-roll. Setting its buffer/latency/period properties to 100/20/10 ms still
