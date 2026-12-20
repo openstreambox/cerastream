@@ -255,7 +255,6 @@ fn the_egress_worker_follows_the_encoder_target() {
 fn the_balancer_is_told_what_became_of_the_media() {
     let egress = EgressHandles::for_session(2_000, 6_000_000);
     egress.ring.push(&[0x47; 1_316], 1_000);
-    egress.down.store(true, Ordering::Relaxed);
     let packets = DeliveryStats {
         connection: 6,
         sent_pkts: 1,
@@ -273,7 +272,6 @@ fn the_balancer_is_told_what_became_of_the_media() {
         delivery_reading(&stats, &egress, 1_750),
         Some(Delivery {
             connection: 6,
-            held: true,
             backlog_ms: 750,
             oldest_unacked_ms: 5,
             sent_pkts: 1,
@@ -322,6 +320,39 @@ fn a_dead_link_costs_no_bitrate_and_a_slow_one_does() {
 }
 
 #[test]
+fn a_dead_link_costs_no_bitrate_without_an_account_of_the_packets() {
+    let last_after = |held: bool| {
+        let transport = Arc::new(SimulatedTransport::new(TransportStats {
+            rtt_ms: 20.0,
+            send_buf_pkts: Some(1),
+            ..pressure()
+        }));
+        let egress = EgressHandles::for_session(2_000, 6_000_000);
+        let down = Arc::clone(&egress.down);
+        let applied = run_loop_with(
+            BalancerAlgorithm::Aimd,
+            Arc::clone(&transport),
+            Arc::new(LiveBitrateBounds::new(BitrateBounds::new(1_000, 6_000))),
+            egress,
+            |values| {
+                if values.len() == 5 {
+                    // The last reading of the link, which stays as it is from here.
+                    let mut stats = transport.stats.lock();
+                    stats.rtt_ms = 900.0;
+                    stats.send_buf_pkts = Some(1_000);
+                    down.store(held, Ordering::Relaxed);
+                }
+                values.len() == 100
+            },
+        );
+        *applied.last().unwrap()
+    };
+
+    assert_eq!(last_after(true), 6_000, "the egress holds the media back");
+    assert!(last_after(false) < 6_000, "the link is too slow");
+}
+
+#[test]
 fn the_link_shape_is_the_one_the_session_connects_with() {
     let cfg = TransportConfig::loopback(9_000).with_latency_ms(4_000);
     assert_eq!(
@@ -349,6 +380,19 @@ fn a_packet_is_counted_as_small_as_error_correction_makes_it() {
     cfg.receiver_supports_fec = true;
     assert!(cfg.effective_payload_size() < PAYLOAD_FULL);
     assert_eq!(LinkShape::of(&cfg).packet_bytes, 658);
+}
+
+#[test]
+fn a_packet_size_outside_the_usual_range_still_gives_a_shape() {
+    for (payload_size, packet_bytes) in [(188, 188), (0, 1), (4_096, 1_316)] {
+        let mut cfg = TransportConfig::loopback(9_000);
+        cfg.payload_size = payload_size;
+        assert_eq!(
+            LinkShape::of(&cfg).packet_bytes,
+            packet_bytes,
+            "{payload_size}"
+        );
+    }
 }
 
 /// Production's loop with the real runner and an `x264enc`, both started at the
@@ -437,7 +481,7 @@ fn live_ceiling_edits_preserve_backoff() {
                 match cut_at.map(|at| values.len() - at) {
                     Some(0) => bounds.set(BitrateBounds::new(300, 4_000)),
                     Some(1) => bounds.set(BitrateBounds::new(300, 8_000)),
-                    Some(2) => bounds.set(BitrateBounds::new(1_250, 8_000)),
+                    Some(2) => bounds.set(BitrateBounds::new(4_000, 8_000)),
                     _ => {}
                 }
                 // Without a cut the loop ends as well, and the test fails below.
@@ -448,11 +492,8 @@ fn live_ceiling_edits_preserve_backoff() {
         // Then: no edit undoes the cut, and only the raised minimum lifts the rate.
         let cut = cut_at.unwrap_or_else(|| panic!("{algorithm:?} never cut: {applied:?}"));
         let rate = applied[cut - 1];
-        assert_eq!(
-            applied[cut..],
-            [rate, rate, rate.max(1_250)],
-            "{algorithm:?}"
-        );
+        assert!(rate < 4_000);
+        assert_eq!(applied[cut..], [rate, rate, 4_000], "{algorithm:?}");
         assert_eq!(*transport.floors.lock(), pacing_floors(&applied));
     }
 }
@@ -474,9 +515,13 @@ fn restoring_the_ceiling_between_ticks_keeps_the_intervening_clamp() {
         let property = session.bitrate_property;
         encoder.set_property(property, 6_000_u32);
         let bounds = session.bounds.clone();
+        let egress = session.egress.clone();
+        let target_bps = Arc::clone(&egress.target_bps);
         engine.inner.lock().session = Some(session);
         let handle = thread::spawn(move || {
-            run_loop(algorithm, transport, bounds, |values| values.len() == 2)
+            run_loop_with(algorithm, transport, bounds, egress, |values| {
+                values.len() == 2
+            })
         });
         let resume = paused.recv_timeout(Duration::from_secs(3)).unwrap();
         for max_bitrate in [1_000, 6_000] {
@@ -485,6 +530,8 @@ fn restoring_the_ceiling_between_ticks_keeps_the_intervening_clamp() {
                 .unwrap();
         }
         assert_eq!(encoder.property::<u32>(property), 1_000);
+        // A release sizes its steps by this, and the loop's next tick may be far.
+        assert_eq!(target_bps.load(Ordering::Relaxed), 1_000_000);
         resume.send(()).unwrap();
         paused
             .recv_timeout(Duration::from_secs(3))

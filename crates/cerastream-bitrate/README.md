@@ -126,7 +126,7 @@ cargo test -p cerastream-bitrate          # parity, aimd, RTT trend, pathologica
 cargo clippy -p cerastream-bitrate -- -D warnings
 ```
 
-- [`tests/balancer_parity.rs`](tests/balancer_parity.rs) — the 8 transcribed cmocka cases.
+- [`tests/balancer_parity.rs`](tests/balancer_parity.rs) — the 6 transcribed cmocka cases.
 - [`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) — recovery from the floor at
   fractional RTTs, no increase on any step while the RTT climbs or the queue stays above
   the heavy threshold, and a heavy cut right after a light one.
@@ -137,7 +137,8 @@ cargo clippy -p cerastream-bitrate -- -D warnings
 
 ## Live limits
 
-`BalancerRunner::update_bounds` still resets the controller as in ceracoder.
+`BalancerRunner::update_bounds` still resets `adaptive` and `fixed` as in ceracoder,
+except for the baselines of SRT's cumulative loss counters. `aimd` keeps what it knows.
 For live edits, `retune` accepts the new limits in bps and clamps the internal
 target before rounding. Adaptive and AIMD keep their sample history and timers.
 Fixed takes the new maximum.

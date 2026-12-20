@@ -27,9 +27,9 @@ proptest! {
         steps in prop::collection::vec(
             (
                 (0i32..=10_000_000, 0.0f64..5000.0, 0.0f64..100.0, 0i64..=1000, 0i64..=1000, 1u64..=1000),
+                any::<bool>(),
                 // Totals, not steps: a replaced socket starts again at any lower value.
                 prop::option::of((
-                    any::<bool>(),
                     0u64..=20_000,
                     0u64..=20_000,
                     0u64..=1_000_000,
@@ -59,7 +59,7 @@ proptest! {
         let mut loss_total = 0i64;
         let mut retrans_total = 0i64;
 
-        for ((buffer_size, rtt, send_rate_mbps, loss_inc, retrans_inc, dt), delivery) in steps {
+        for ((buffer_size, rtt, send_rate_mbps, loss_inc, retrans_inc, dt), held, delivery) in steps {
             timestamp += dt;
             loss_total += loss_inc;
             retrans_total += retrans_inc;
@@ -73,9 +73,8 @@ proptest! {
                 pkt_retrans_total: retrans_total,
             };
             let delivery = delivery.map(
-                |(held, backlog_ms, oldest_unacked_ms, sent, retransmitted, acked, dropped)| Delivery {
+                |(backlog_ms, oldest_unacked_ms, sent, retransmitted, acked, dropped)| Delivery {
                     connection: timestamp / 5_000,
-                    held,
                     backlog_ms,
                     oldest_unacked_ms,
                     sent_pkts: sent,
@@ -84,7 +83,7 @@ proptest! {
                     dropped_pkts: dropped,
                 },
             );
-            let out = runner.step_with_delivery(&input, delivery.as_ref());
+            let out = runner.step_with_delivery(&input, delivery.as_ref(), held);
 
             prop_assert!(
                 out.new_bitrate >= min_bps,

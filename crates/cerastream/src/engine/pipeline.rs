@@ -404,7 +404,7 @@ impl LinkShape {
 }
 
 /// What became of the media so far: the transport's account of its packets, and
-/// what the egress holds back. Nothing for a transport that keeps no account.
+/// the backlog ahead of it. Nothing while the transport has no account.
 pub(crate) fn delivery_reading(
     stats: &TransportStats,
     egress: &EgressHandles,
@@ -413,7 +413,6 @@ pub(crate) fn delivery_reading(
     let packets = stats.delivery?;
     Some(Delivery {
         connection: packets.connection,
-        held: egress.down.load(Ordering::Relaxed),
         backlog_ms: egress.ring.backlog_age_ms(now_ms),
         oldest_unacked_ms: packets.oldest_unacked_ms,
         sent_pkts: packets.sent_pkts,
@@ -508,7 +507,8 @@ pub(crate) fn bitrate_loop(
             standby_since_ms = None;
         }
         let min_kbps = current.min_kbps;
-        let out = runner.step_with_delivery(&input, delivery.as_ref());
+        let held = egress.down.load(Ordering::Relaxed);
+        let out = runner.step_with_delivery(&input, delivery.as_ref(), held);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if !standby {
             last_live_bps = Some(i32::try_from(u64::from(target_kbps) * 1000).unwrap_or(i32::MAX));
@@ -517,6 +517,7 @@ pub(crate) fn bitrate_loop(
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
+        egress.set_target_kbps(target_kbps);
         // A live edit can publish its own event as soon as the writer is
         // released. Publish this tick first, before potentially slow pacing.
         if now.duration_since(last_pub) >= Duration::from_millis(1000) {
@@ -536,9 +537,6 @@ pub(crate) fn bitrate_loop(
             }
         }
         drop(writer);
-        egress
-            .target_bps
-            .store(u64::from(target_kbps) * 1_000, Ordering::Relaxed);
         // SRT paces at 1.2 x max(floor, measured input). Following the target down
         // keeps a weak bond's retransmissions within what the controller allows.
         transport.set_input_rate_floor(pacing_floor_kbps(target_kbps));

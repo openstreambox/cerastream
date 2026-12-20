@@ -42,11 +42,16 @@ impl BalancerState {
         }
     }
 
-    fn step(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) -> BalancerOutput {
+    fn step(
+        &mut self,
+        input: &BalancerInput,
+        delivery: Option<&Delivery>,
+        held: bool,
+    ) -> BalancerOutput {
         match self {
             Self::Adaptive(b) => b.step(input),
             Self::Fixed(b) => b.step(input),
-            Self::Aimd(b) => b.step_with_delivery(input, delivery),
+            Self::Aimd(b) => b.step_with_delivery(input, delivery, held),
         }
     }
 }
@@ -97,16 +102,18 @@ impl BalancerRunner {
     }
 
     pub fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.state.step(input, None)
+        self.state.step(input, None, false)
     }
 
-    /// [`Self::step`] with the sender's account of its packets. Only `aimd` reads it.
+    /// [`Self::step`] with the sender's account of its packets, and whether the
+    /// stream is held back because the peer doesn't answer. Only `aimd` reads them.
     pub fn step_with_delivery(
         &mut self,
         input: &BalancerInput,
         delivery: Option<&Delivery>,
+        held: bool,
     ) -> BalancerOutput {
-        self.state.step(input, delivery)
+        self.state.step(input, delivery, held)
     }
 
     /// Change the limits of a running controller without discarding its

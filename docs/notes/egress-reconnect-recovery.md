@@ -159,8 +159,8 @@ that asks for more doesn't change it.
 
 A chunk only goes when the socket has room for all its packets: two where the payload is
 reduced or error correction takes part of it. The release ends when fewer than eight
-chunks wait, after the latency (at least 4 s), when the socket had no room for 4 s, or
-at a new alarm. After one latency everything the hold kept is sent or too old. A backlog
+chunks wait, after the latency (at least 4 s), when the socket had no room for 4 s, at
+a new alarm, or when a send fails: from then on the reconnect rules keep the backlog. After one latency everything the hold kept is sent or too old. A backlog
 kept in the ring never gets deep enough for the detector, which is why the release has
 an end. A missing depth doesn't end it: one chunk goes every 5 ms until the depth is
 known again.

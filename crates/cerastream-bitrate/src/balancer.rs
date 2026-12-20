@@ -37,8 +37,6 @@ pub struct Delivery {
     /// Which connection the counters belong to: any number that a new connection
     /// changes.
     pub connection: u64,
-    /// The stream is held back because the peer doesn't answer.
-    pub held: bool,
     /// Age of the oldest media that waits ahead of the socket, in ms.
     pub backlog_ms: u64,
     /// Age of the oldest packet in the socket without an acknowledgement, in ms.

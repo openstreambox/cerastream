@@ -296,6 +296,7 @@ impl super::Engine {
                 session.bitrate_unit,
                 target,
             )?;
+            session.egress.set_target_kbps(target);
             target
         };
         inner.commit_live_bounds(

@@ -15,7 +15,9 @@ The transcode-session wire is:
    `SRTO_SNDDATA` from the local SRT socket.
 3. `engine/pipeline.rs::bitrate_loop` maps RTT in milliseconds, send-buffer depth
    in packets, send rate in Mbps and loss to `LinkStats`. Its conversion supplies
-   a millisecond timestamp to `BalancerRunner::step`.
+   a millisecond timestamp to `BalancerRunner::step_with_delivery`, with the
+   transport's `DeliveryStats` where it keeps them and, separately, whether the egress
+   holds the media back. Only AIMD reads those two.
 4. Each successful tick reads the floor, ceiling and standby flag together from
    `LiveBitrateBounds`. Initial setup and transitions into or out of standby use
    `runner.update_bounds`. Live edits use `runner.retune` so Adaptive and AIMD
@@ -25,7 +27,7 @@ The transcode-session wire is:
    The loop converts bps to Kbps and applies the floor
    before `set_encoder_bitrate` writes the encoder property.
 5. Commands and ticks publish the encoder target separately from the configured
-   ceiling. During standby, a live edit updates the reported ceiling and the
+   ceiling, and hand it to the egress worker, which sizes a paced release by it. During standby, a live edit updates the reported ceiling and the
    limits to restore without lifting the temporary floor.
 
 Passthrough has no encoder and starts no bitrate thread. A throttle is neither a

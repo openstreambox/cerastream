@@ -22,6 +22,8 @@ struct Line {
     rate: f64,
     input: BalancerInput,
     delivery: Delivery,
+    /// The stream is held back because the peer doesn't answer.
+    held: bool,
 }
 
 impl Line {
@@ -53,6 +55,7 @@ impl Line {
                 pkt_retrans_total: 0,
             },
             delivery: Delivery::default(),
+            held: false,
         }
     }
 
@@ -78,7 +81,7 @@ impl Line {
         self.input.timestamp = self.now;
         let out = self
             .runner
-            .step_with_delivery(&self.input, Some(&self.delivery));
+            .step_with_delivery(&self.input, Some(&self.delivery), self.held);
         self.rate = f64::from(out.new_bitrate);
         out
     }
@@ -102,14 +105,14 @@ impl Line {
     /// Nothing comes back for `ms`: the readings stand still and the buffer is full.
     fn cut(&mut self, ms: u64, held: bool) -> Vec<i32> {
         self.input.buffer_size = 1_000;
+        self.held = held;
         let targets = (0..ms / TICK_MS)
             .map(|_| {
-                self.delivery.held = held;
                 self.delivery.oldest_unacked_ms += TICK_MS;
                 self.control().new_bitrate / 1_000
             })
             .collect();
-        self.delivery.held = false;
+        self.held = false;
         targets
     }
 }
@@ -855,4 +858,67 @@ fn a_failed_reading_is_no_reason_to_grow() {
         let target = line.control().new_bitrate / 1_000;
         assert!(target <= before, "{target} after {before}");
     }
+}
+
+/// A library without the packet account still knows that the peer doesn't answer.
+/// The frozen round trip of the dead link is then no reason to cut, and a missing
+/// one no reason to grow.
+#[test]
+fn a_hold_counts_without_an_account_of_the_packets() {
+    let mut line = Line::new(8_000.0, 60.0);
+    line.run(10_000);
+    line.input.rtt = 900.0;
+    line.input.buffer_size = 1_000;
+    let held = |line: &mut Line, ms: u64| -> Vec<i32> {
+        (0..ms / TICK_MS)
+            .map(|_| {
+                line.now += TICK_MS;
+                line.input.timestamp = line.now;
+                let out = line.runner.step_with_delivery(&line.input, None, true);
+                out.new_bitrate / 1_000
+            })
+            .collect()
+    };
+    assert_eq!(lowest(&held(&mut line, 3_000)), 6_000);
+
+    let mut line = Line::new(4_000.0, 60.0);
+    line.run(30_000);
+    let before = line.rate as i32 / 1_000;
+    line.input.rtt = 0.0;
+    let during = held(&mut line, 10_000);
+    assert_eq!(during.iter().max(), Some(&before));
+}
+
+/// Growth speeds up while a line takes it. Time spent at the maximum is no growth.
+#[test]
+fn time_at_the_maximum_does_not_speed_up_growth() {
+    let first_raise = |at_maximum_ms| {
+        let mut line = Line::new(20_000.0, 60.0);
+        line.runner.update_bounds(300_000, 3_000_000);
+        line.run(at_maximum_ms);
+        line.runner
+            .resume(300_000, 3_000_000, Some(3_000_000), line.now);
+        line.run(at_maximum_ms);
+        line.runner.update_bounds(300_000, 12_000_000);
+        let after = line.run(5_000);
+        after
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .find(|raise| *raise > 0)
+    };
+    assert_eq!(first_raise(30_000), first_raise(1_000));
+}
+
+/// Counters and clocks come from the transport. None of them may overflow.
+#[test]
+fn counters_at_their_limit_are_survived() {
+    let mut line = Line::new(8_000.0, 60.0);
+    line.now = u64::MAX - 10_000;
+    line.run(5_000);
+    line.input.pkt_loss_total = i64::MAX;
+    line.delivery.dropped_pkts = u64::MAX;
+    // Too slow for the minimum, so the cuts go on until the clock ends.
+    line.capacity = 200_000.0;
+    let last = line.run((u64::MAX - line.now) / TICK_MS * TICK_MS);
+    assert_eq!(last.last(), Some(&300));
 }

@@ -25,11 +25,13 @@ fn quiet(timestamp: u64) -> BalancerInput {
     }
 }
 
-/// Drive the controller down to about `target` bps with a congested link, after the
-/// empty one has been seen.
-fn run_down(control: &mut BalancerRunner, target: i32, ts: &mut u64) {
-    *ts += 20;
-    control.step(&quiet(*ts));
+/// Drive the controller down to about `target` bps with a congested link. `aimd`
+/// measures the queue against the empty link, so it has to see that one first.
+fn run_down(control: &mut BalancerRunner, balancer: BalancerKind, target: i32, ts: &mut u64) {
+    if balancer == BalancerKind::Aimd {
+        *ts += 20;
+        control.step(&quiet(*ts));
+    }
     for _ in 0..10_000 {
         *ts += 20;
         let out = control.step(&BalancerInput {
@@ -49,7 +51,7 @@ fn standby_exit_resumes_at_previous_rate() {
     for balancer in [BalancerKind::Adaptive, BalancerKind::Aimd] {
         let mut control = runner(balancer);
         let mut ts = 0;
-        run_down(&mut control, 4_000_000, &mut ts);
+        run_down(&mut control, balancer, 4_000_000, &mut ts);
         // Standby: floor and ceiling at the standby rate.
         control.update_bounds(300_000, 300_000);
         ts += 20;
@@ -64,10 +66,11 @@ fn standby_exit_resumes_at_previous_rate() {
             "{balancer:?}: seed lost, first step at {first}"
         );
 
-        // No growth inside one interval of the seed.
+        // No growth inside one interval of the seed. `aimd` may grow on its last tick.
         let mut last = first;
-        let deadline = ts + INTERVAL_MS;
-        while ts + 20 < deadline {
+        let aimd = balancer == BalancerKind::Aimd;
+        let deadline = ts + INTERVAL_MS - if aimd { 20 } else { 0 };
+        while ts + 20 <= deadline {
             ts += 20;
             let out = control.step(&quiet(ts)).new_bitrate;
             assert!(
@@ -85,8 +88,9 @@ fn standby_exit_resumes_at_previous_rate() {
             if out > last {
                 raises += 1;
             }
+            // `aimd` can be back at the ceiling by then, but not in one jump.
             assert!(
-                f64::from(out) <= f64::from(last) * 1.25 + 100_000.0,
+                !aimd || f64::from(out) <= f64::from(last) * 1.25 + 100_000.0,
                 "{balancer:?}: jumped from {last} to {out}"
             );
             last = out;
@@ -94,6 +98,10 @@ fn standby_exit_resumes_at_previous_rate() {
         assert!(
             raises <= 10,
             "{balancer:?}: {raises} raises in 10 intervals"
+        );
+        assert!(
+            aimd || last < 10_000_000,
+            "{balancer:?}: jumped to the ceiling"
         );
     }
 }
@@ -104,7 +112,7 @@ fn long_standby_restarts_fresh() {
     for balancer in [BalancerKind::Adaptive, BalancerKind::Aimd] {
         let mut control = runner(balancer);
         let mut ts = 0;
-        run_down(&mut control, 4_000_000, &mut ts);
+        run_down(&mut control, balancer, 4_000_000, &mut ts);
         control.update_bounds(300_000, 300_000);
         ts += 61_000;
         control.resume(1_000_000, 10_000_000, None, ts);

@@ -271,6 +271,13 @@ impl EgressHandles {
         }
     }
 
+    /// Follows the encoder: call it with every rate the encoder took, while the
+    /// bounds' writer is held.
+    pub(crate) fn set_target_kbps(&self, kbps: u32) {
+        self.target_bps
+            .store(u64::from(kbps) * 1_000, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn reach_ring_drain_checkpoint(&self) {
         let checkpoint = self.ring_drain_checkpoint.lock().take();
@@ -387,22 +394,36 @@ impl Default for Releasing {
 }
 
 impl Releasing {
-    fn begin(&mut self, worker: &EgressWorker, now_ms: u64) {
+    /// Whether this dropped the first media of a backlog, as [`Self::drop_late`].
+    fn begin(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
         // A disk spool means completeness over liveness, so its backlog isn't
         // thinned out by a release.
         if worker.spool.is_some() {
-            return;
+            return false;
+        }
+        // The last reading is from before the hold, and the path may have changed.
+        if let Ok(stats) = worker.transport.stats() {
+            self.note_rtt(stats.rtt_ms);
         }
         self.release = Some(Release::starting_at(now_ms, worker.latency_ms));
         // The socket is back, and only a delivered chunk says so (§9.3): one goes
         // out however full the socket is. It must be one that can still arrive in
         // time.
         self.room = worker.packets_per_chunk() as i64;
-        self.drop_late(worker, now_ms, false);
+        self.drop_late(worker, now_ms, false)
     }
 
+    /// The socket is in trouble again. What it didn't take may have to be replayed
+    /// on a new one, so it's no longer judged by the latency.
     fn end(&mut self) {
         self.release = None;
+    }
+
+    /// The socket took a chunk, so it isn't stuck.
+    fn accepted(&mut self, now_ms: u64) {
+        if let Some(release) = self.release.as_mut() {
+            release.moved_on(now_ms);
+        }
     }
 
     fn note_rtt(&mut self, rtt_ms: f64) {
@@ -425,7 +446,7 @@ impl Releasing {
 
     /// Whether the next chunk has to wait until the socket has room for it.
     fn must_wait(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
-        let Some(release) = self.release.as_mut() else {
+        let Some(release) = self.release else {
             return false;
         };
         let packets_per_chunk = worker.packets_per_chunk();
@@ -445,7 +466,6 @@ impl Releasing {
                     if self.room < chunk_room {
                         return true;
                     }
-                    release.moved_on(now_ms);
                 }
                 // The depth is unknown for now: the alarm before this release took
                 // one, so the transport has it. One chunk may go: if the socket is
@@ -459,11 +479,20 @@ impl Releasing {
         false
     }
 
-    fn spend(&mut self, bytes: usize, payload_size: usize) {
+    /// Charges a chunk, and the marker that goes ahead of it as its own packet.
+    fn spend(&mut self, bytes: usize, payload_size: usize, marked: bool) {
         if self.release.is_some() {
-            self.room -= bytes.div_ceil(payload_size.max(1)) as i64;
+            self.room -= bytes.div_ceil(payload_size.max(1)) as i64 + i64::from(marked);
         }
     }
+}
+
+/// One line per backlog: the ring reports only its first loss.
+fn log_backlog_aged() {
+    cerastream_core::jlog!(
+        Info,
+        "egress backlog aged past the catch-up window; resuming at live"
+    );
 }
 
 /// The worker body. Event-driven throughout: there is deliberately NO per-tick
@@ -557,10 +586,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
 
         // §6.5 — evaluated on EVERY iteration, never on a timer.
         if releasing.drop_late(&worker, now_ms, spool_absorbing) {
-            cerastream_core::jlog!(
-                Info,
-                "egress backlog aged past the catch-up window; resuming at live"
-            );
+            log_backlog_aged();
         }
 
         // §9.1 — terminal reconnect leaves recovery to the watchdog.
@@ -594,7 +620,9 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     blocked = false;
                     worker.handles.down.store(false, Ordering::Release);
                     resume_pending = true;
-                    releasing.begin(&worker, now_ms);
+                    if releasing.begin(&worker, now_ms) {
+                        log_backlog_aged();
+                    }
                     drain_spool(&worker, &mut buf);
                 }
                 Some(EgressReconnectOutcome::Finished(ReconnectOutcome::Reconnected {
@@ -700,15 +728,16 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
         let Some(pending) = worker.handles.ring.next_unsent(&mut buf, idle) else {
             continue;
         };
-        releasing.spend(buf.len(), worker.payload_size);
         let marker = if pending.discontinuous {
             mark_chunk_discontinuous(&mut buf)
         } else {
             None
         };
+        releasing.spend(buf.len(), worker.payload_size, marker.is_some());
         match worker.send_pending(&buf, worker.age_of(&pending), marker.as_ref()) {
             EgressOutcome::Sent => {
                 worker.handles.ring.commit_sent(pending.seq);
+                releasing.accepted(now_ms);
                 log.note_up(now_ms);
                 blocked = false;
                 // §9.3 — a handshake alone never announces resumed delivery.
@@ -722,6 +751,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                     now_ms,
                     "transport send failed; the disk spool behind the ring is absorbing",
                 );
+                releasing.end();
                 worker.handles.down.store(true, Ordering::Release);
                 reconnecting = true;
             }
@@ -729,6 +759,7 @@ pub(crate) fn egress_loop(worker: EgressWorker) {
                 if let EgressOutcome::Partial(accepted) = failure {
                     worker.handles.ring.commit_prefix(pending.seq, accepted);
                 }
+                releasing.end();
                 log.note_down(now_ms, "transport send failed");
                 worker.handles.down.store(true, Ordering::Release);
                 reconnecting = true;

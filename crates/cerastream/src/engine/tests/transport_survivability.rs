@@ -2046,6 +2046,158 @@ fn a_release_leaves_room_for_every_packet_of_a_chunk() {
 }
 
 #[test]
+fn the_gap_marker_takes_its_place_in_a_step() {
+    if !gst_ready("the_gap_marker_takes_its_place_in_a_step") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let (worker, probes) = released_worker(&harness, 600, 0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+
+    // The old backlog expires while the socket is full, so the next step starts
+    // with the marker, and fresh media keeps the release going.
+    thread::sleep(Duration::from_millis(1_800));
+    let produced_ms = harness.engine.egress_ctx().now_ms();
+    for _ in 0..300 {
+        harness.ring.push(&ts_chunk(2), produced_ms);
+    }
+    thread::sleep(Duration::from_millis(300));
+    let before = harness.link.sent_len();
+    harness.link.set_snd_buf_pkts(0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= before + RELEASE_STEP_PKTS
+    }));
+    thread::sleep(Duration::from_millis(100));
+    harness.shutdown(worker);
+
+    let step = harness.link.sent().split_off(before);
+    assert_eq!(step[0].len(), TS_PACKET_LEN, "the marker goes first");
+    assert_eq!(step.len(), RELEASE_STEP_PKTS);
+}
+
+/// What a socket didn't take may be replayed on the next one, so a failure ends
+/// the release and with it the limit on the age of the media.
+#[test]
+fn a_failed_send_during_a_release_keeps_the_backlog() {
+    if !gst_ready("a_failed_send_during_a_release_keeps_the_backlog") {
+        return;
+    }
+    for partial in [false, true] {
+        let harness = Harness::new(true, None, None);
+        let mut worker = harness.worker();
+        worker.latency_ms = 500;
+        // No room yet, so one chunk goes out and the rest waits.
+        let (worker, _) = release_to(&harness, worker, 100, SND_BUF_ALARM_PKTS - 1);
+        assert!(wait_until(Duration::from_secs(5), || {
+            !harness.down.load(Ordering::Acquire)
+        }));
+        if partial {
+            *harness.link.next_acceptance.lock() = Some(TS_PACKET_LEN);
+            let link = Arc::downgrade(&harness.link);
+            *harness.link.on_send.lock() = Some(Box::new(move || {
+                if let Some(link) = link.upgrade() {
+                    link.set_up(false);
+                }
+                true
+            }));
+        } else {
+            harness.link.set_up(false);
+        }
+        harness.link.set_snd_buf_pkts(0);
+        assert!(wait_until(Duration::from_secs(5), || {
+            harness.down.load(Ordering::Acquire)
+        }));
+        harness.link.on_send.lock().take();
+
+        thread::sleep(Duration::from_millis(700));
+        let before = harness.link.sent_len();
+        harness.link.set_up(true);
+        let replayed = wait_until(Duration::from_secs(10), || {
+            harness.link.sent_len() >= before + 99
+        });
+        harness.shutdown(worker);
+        assert!(
+            replayed,
+            "partial {partial}: only {} of the backlog came back",
+            harness.link.sent_len() - before
+        );
+    }
+}
+
+/// The path can change during the hold. What the old round trip would give up can
+/// still arrive over a faster one.
+#[test]
+fn a_release_judges_the_backlog_by_the_round_trip_of_now() {
+    if !gst_ready("a_release_judges_the_backlog_by_the_round_trip_of_now") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.latency_ms = 1_000;
+    *harness.link.rtt_ms.lock() = 1_400.0;
+    harness.link.set_snd_buf_pkts(SND_BUF_ALARM_PKTS + 64);
+    harness.link.feedback_active.store(true, Ordering::Release);
+    harness.link.feedback_moving.store(false, Ordering::Release);
+    let worker = thread::spawn(move || egress_loop(worker));
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.down.load(Ordering::Acquire)
+    }));
+    // The probes of the hold take from the backlog too.
+    let sent = harness.link.sent_len();
+    let produced_ms = harness.engine.egress_ctx().now_ms();
+    for _ in 0..40 {
+        harness.ring.push(&ts_chunk(1), produced_ms);
+    }
+    // Too old for 1000 ms less half of 1400 ms, but not for less half of 40 ms.
+    thread::sleep(Duration::from_millis(450));
+    *harness.link.rtt_ms.lock() = 40.0;
+    harness.link.set_snd_buf_pkts(0);
+    harness.link.feedback_moving.store(true, Ordering::Release);
+    let all = wait_until(Duration::from_secs(3), || {
+        harness.link.sent_len() >= sent + 40
+    });
+    harness.shutdown(worker);
+    assert!(all, "sent {}", harness.link.sent_len() - sent);
+}
+
+#[test]
+fn a_long_release_with_an_unknown_depth_stays_a_release() {
+    if !gst_ready("a_long_release_with_an_unknown_depth_stays_a_release") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.latency_ms = 8_000;
+    let (worker, probes) = release_to(&harness, worker, 600, 0);
+    assert!(wait_until(Duration::from_secs(5), || {
+        harness.link.sent_len() >= probes + RELEASE_STEP_PKTS
+    }));
+    harness.link.depth_missing.store(true, Ordering::Release);
+
+    // Live media keeps the backlog long, so that sending all of it would show.
+    let started = Instant::now();
+    let mut last = harness.link.sent_len();
+    let mut largest = 0;
+    while started.elapsed() < Duration::from_millis(RELEASE_MAX_MS + 500) {
+        let now_ms = harness.engine.egress_ctx().now_ms();
+        for _ in 0..25 {
+            harness.ring.push(&ts_chunk(1), now_ms);
+        }
+        thread::sleep(Duration::from_millis(100));
+        let sent = harness.link.sent_len();
+        largest = largest.max(sent - last);
+        last = sent;
+    }
+    harness.shutdown(worker);
+    assert!(
+        largest <= 100,
+        "one chunk every few ms, not {largest} in a tenth of a second"
+    );
+}
+
+#[test]
 fn a_release_at_a_long_latency_goes_on_while_the_socket_drains() {
     if !gst_ready("a_release_at_a_long_latency_goes_on_while_the_socket_drains") {
         return;
@@ -2107,6 +2259,10 @@ fn a_release_sizes_its_steps_by_target_round_trip_and_depth() {
         Release::room_pkts(6_000_000, 70.0, 200, 1),
         240_000 / PAYLOAD_FULL as i64 - 200
     );
+    // A target too low for a whole chunk still gets one into an empty socket.
+    assert_eq!(Release::room_pkts(32_000, 5.0, 0, 1), 1);
+    assert_eq!(Release::room_pkts(32_000, 5.0, 0, 2), 2);
+    assert!(Release::room_pkts(32_000, 5.0, 1, 2) < 2);
     // No round trip measured yet.
     assert_eq!(
         Release::room_pkts(6_000_000, f64::INFINITY, 0, 1),

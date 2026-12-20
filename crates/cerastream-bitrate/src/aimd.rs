@@ -260,17 +260,22 @@ impl Aimd {
     }
 
     /// One control step. Without `delivery` the queueing delay is the only signal.
+    /// `held` says that the stream is held back because the peer doesn't answer. It
+    /// comes on its own, as a broken account is no sign of a live line.
     pub fn step_with_delivery(
         &mut self,
         input: &BalancerInput,
         delivery: Option<&Delivery>,
+        held: bool,
     ) -> BalancerOutput {
         let now = input.timestamp;
         let rtt = input.rtt;
         let last_step = self.last_step.replace(now);
         if rtt <= 0.0 {
-            // A transport that measures nothing gives no reason to stay low.
-            if delivery.is_none() {
+            if held {
+                self.interrupt(now);
+            } else if delivery.is_none() {
+                // A transport that measures nothing gives no reason to stay low.
                 self.raise(now, 0);
             }
             return self.output(input, 0.0, 0.0, 0.0);
@@ -286,11 +291,8 @@ impl Aimd {
         }
         let paused = last_step.is_some_and(|last| now.saturating_sub(last) > STEP_GAP_MS);
         let silent = self.is_silent(input, delivery);
-        if replaced || paused || silent {
-            self.interrupted = Some(now);
-            self.draining = true;
-            self.congested_since = None;
-            self.history.clear();
+        if replaced || paused || silent || held {
+            self.interrupt(now);
             return self.output(input, self.base_ms(), 0.0, 0.0);
         }
 
@@ -350,6 +352,14 @@ impl Aimd {
         self.output(input, base, base + limit, acked_bps)
     }
 
+    /// What was measured so far says nothing about the line from here on.
+    fn interrupt(&mut self, now: u64) {
+        self.interrupted = Some(now);
+        self.draining = true;
+        self.congested_since = None;
+        self.history.clear();
+    }
+
     /// Whether nothing has come back for longer than an answer takes.
     fn is_silent(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) -> bool {
         // Without an account of packets a steady round trip could be a live link.
@@ -375,7 +385,7 @@ impl Aimd {
             },
         };
         self.alive = Some(alive);
-        d.held || now.saturating_sub(alive.at) as f64 > input.rtt + SILENT_AFTER_MS
+        now.saturating_sub(alive.at) as f64 > input.rtt + SILENT_AFTER_MS
     }
 
     fn remember(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) {
@@ -386,7 +396,9 @@ impl Aimd {
                 acked: d.acked_pkts,
                 sent: d.sent_pkts,
                 retransmitted: d.retransmitted_pkts,
-                holes: d.dropped_pkts + u64::try_from(input.pkt_loss_total).unwrap_or(0),
+                holes: d
+                    .dropped_pkts
+                    .saturating_add(u64::try_from(input.pkt_loss_total).unwrap_or(0)),
             });
         }
         while self
@@ -480,7 +492,9 @@ impl Aimd {
             queue_ms: queue,
             depth: input.buffer_size,
         });
-        self.next_cut = now + input.rtt as u64 + self.cut_pause;
+        self.next_cut = now
+            .saturating_add(input.rtt as u64)
+            .saturating_add(self.cut_pause);
     }
 
     /// What the line carries while packets are missing. Acknowledgements stall at
@@ -506,8 +520,14 @@ impl Aimd {
             self.rate = (self.rate * RAMP).min(known);
             self.next_grow = now.saturating_add(RAMP_PAUSE_MS.max(base));
         } else {
-            self.rate += (self.rate * self.grow).max(self.incr_step);
-            self.grow = (self.grow * GROW_FASTER).min(self.care.grow_max);
+            let before = self.rate;
+            self.rate = self.bounded(before + (before * self.grow).max(self.incr_step));
+            // Time at the maximum proves nothing about a higher one.
+            self.grow = if self.rate > before {
+                (self.grow * GROW_FASTER).min(self.care.grow_max)
+            } else {
+                self.care.grow_first
+            };
             self.next_grow = now.saturating_add(self.incr_pause.max(base));
         }
         self.rate = self.bounded(self.rate);
@@ -540,6 +560,6 @@ impl Aimd {
 
 impl Balancer for Aimd {
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.step_with_delivery(input, None)
+        self.step_with_delivery(input, None, false)
     }
 }

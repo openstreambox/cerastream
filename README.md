@@ -65,6 +65,11 @@ To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 With Adaptive or AIMD, editing bitrate limits preserves the controller's
 response to congestion. A higher minimum can still raise the target.
 
+AIMD keeps the bitrate through a short interruption of the line and cuts it when the
+line is full. Media held back meanwhile goes out paced, with the time it was produced;
+what can no longer arrive in time is dropped
+([design](docs/notes/egress-reconnect-recovery.md#after-the-hold-production-time-and-a-paced-release)).
+
 Use the audio identifiers returned by `list-devices`. PipeWire names pass
 through unchanged. The engine checks [ALSA selections](docs/SOURCES.md)
 when it configures capture, not when it saves a preference. It accepts
@@ -86,7 +91,7 @@ separately as `SCHEMA_VERSION` in `crates/cerastream-ipc` and in `docs/adr/schem
 |-----|------|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Crate map, threading model, data flow, transition plan (4 diagrams) |
 | [`docs/CRATES.md`](docs/CRATES.md) | The approved six-crate set + the add-a-crate policy |
-| [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion |
+| [Bitrate controller](crates/cerastream-bitrate/README.md) | How Adaptive uses fractional round-trip times to recover after congestion, and how AIMD tells an interruption from a full line |
 | [`docs/adding-a-platform.md`](docs/adding-a-platform.md) | Platform layers and identity detection: RK3588/RK3588S require the `rk3588` chip substring; other Rockchip chips resolve to Generic |
 | [`docs/adr/ADR-0001-transport-boundary.md`](docs/adr/ADR-0001-transport-boundary.md) | encoder ↔ transport boundary (`appsink → libsrt FFI`, `Transport` trait) |
 | [`docs/adr/ADR-0002-control-ipc.md`](docs/adr/ADR-0002-control-ipc.md) | control-IPC wire format (JSON-RPC 2.0 / NDJSON over UDS) |
@@ -126,9 +131,11 @@ security policy: https://github.com/CERALIVE/.github/blob/main/SECURITY.md
 ## License
 
 cerastream is free software, licensed under the GNU General Public License, version 3
-or (at your option) any later version; see [LICENSE](LICENSE). The bitrate controller
-in `crates/cerastream-bitrate` is a port of ceracoder's, Copyright (C) 2020 BELABOX
-project and (C) 2026 CERALIVE, under the same license; see [NOTICE](NOTICE). The
+or (at your option) any later version; see [LICENSE](LICENSE). The bitrate control
+in `crates/cerastream-bitrate` comes from ceracoder, Copyright (C) 2020 BELABOX
+project and (C) 2026 CERALIVE, under the same license; see [NOTICE](NOTICE). Its
+`adaptive` and `fixed` balancers are ports; `aimd` keeps ceracoder's name and settings
+and has a controller of its own. The
 CeraLive name and logo are not covered by this license:
 https://github.com/CERALIVE/.github/blob/main/BRAND-ASSETS-NOTICE.md
 

@@ -422,12 +422,14 @@ fn commit_bitrate(
                 Some(max) if fixed || current == 0 => max,
                 _ => current.min(bounds.max_kbps),
             };
+            let target = floor_bitrate_kbps(target, bounds.min_kbps);
             set_encoder_bitrate(
                 encoder,
                 session.bitrate_property,
                 session.bitrate_unit,
-                floor_bitrate_kbps(target, bounds.min_kbps),
+                target,
             )?;
+            session.egress.set_target_kbps(target);
         }
         inner.commit_live_bounds(bounds, &mut writer);
     }
@@ -633,6 +635,7 @@ mod tests {
                 1_200,
             )
             .unwrap();
+            session.egress.set_target_kbps(6_000);
         }
         for max in [6_000, 4_000, 8_000] {
             engine
@@ -645,6 +648,13 @@ mod tests {
             assert_eq!(
                 encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit),
                 1_200
+            );
+            assert_eq!(
+                session
+                    .egress
+                    .target_bps
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1_200_000
             );
             assert_eq!(session.bounds.get().max_kbps, max);
         }

@@ -57,7 +57,7 @@ impl Release {
         }
     }
 
-    /// The socket has room for another step.
+    /// The socket took media.
     pub(crate) fn moved_on(&mut self, now_ms: u64) {
         self.stuck_ms = now_ms + RELEASE_MAX_MS;
     }
@@ -77,7 +77,8 @@ impl Release {
         u64::from(latency_ms).saturating_sub(one_way)
     }
 
-    /// How many more packets the socket may take now. Less than one chunk is none.
+    /// How many more packets the socket may take now. Less than one chunk is none,
+    /// and an empty socket always takes one.
     pub(crate) fn room_pkts(
         target_bps: u64,
         min_rtt_ms: f64,
@@ -91,7 +92,8 @@ impl Release {
         };
         let bytes = target_bps as f64 / 8_000.0 * (rtt_ms + RELEASE_AHEAD_MS);
         let chunks = bytes / PAYLOAD_FULL as f64;
-        (chunks * packets_per_chunk as f64) as i64 - i64::from(snd_buf_pkts.max(0))
+        let packets = (chunks * packets_per_chunk as f64) as i64;
+        packets.max(packets_per_chunk as i64) - i64::from(snd_buf_pkts.max(0))
     }
 }
 
