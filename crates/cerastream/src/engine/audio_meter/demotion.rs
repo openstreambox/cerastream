@@ -79,8 +79,8 @@ impl<S: MeterSidecar> Live<S> {
     /// held back (signal never is), so a fresh capture of a stopped node never
     /// counts a buffer, and its probe window waits for that answer (bounded by
     /// [`NODE_ANSWER_WAIT`]). Recent signal proves the node runs and needs no
-    /// question; once it fades, that proof stands until an answer whose query
-    /// started after it.
+    /// question; once it fades, that proof stands until an answer asked for
+    /// on a later tick.
     pub(super) fn check_pipewire_source<F: SidecarFactory>(
         &mut self,
         factory: &mut F,
@@ -104,8 +104,12 @@ impl<S: MeterSidecar> Live<S> {
         }
         // Only evidence read during this owner window counts: an answer from
         // before it may describe a node that has since gone and come back. Likewise
-        // signal outlasts every answer whose query started before it.
-        let since = last_signal.or(self.owning_since).unwrap_or(now);
+        // signal outlasts every answer asked for before it or on its own tick, where
+        // the question goes out before the levels are read.
+        let since = last_signal
+            .map(|signal| signal + Duration::from_nanos(1))
+            .or(self.owning_since)
+            .unwrap_or(now);
         let node = factory.pipewire_source_node(&self.route.capture_target, since, now);
         let stopped = match node {
             SourceNode::Stopped => true,

@@ -451,8 +451,8 @@ signal therefore asks the factory for its source node's state, from its first
 tick on. Production reads it with one `pw-dump` of the target on its own thread,
 bounded by a kill timer and an output cap. A node whose ALSA capture the kernel
 holds open but stopped counts as not running, and such a reading is taken twice
-(ADR-0010, "A stopped source in a running program"). Each answer carries the time its query
-started. Only an answer whose query started since the capture's owner window
+(ADR-0010, "A stopped source in a running program"). Each answer carries the
+tick that asked for it. Only an answer asked for since the capture's owner window
 began counts, so a capture is never judged by a namesake from before a
 reconnect. The latest such answer stands from the moment it is collected,
 however long its query took, until a newer one replaces it; its age only decides
@@ -469,8 +469,9 @@ held back, its probe window starts when its node is first answered (or signal
 arrives), at most `NODE_ANSWER_WAIT` (5 s) into the owner window, so inputs
 queued behind a slow `pw-dump` are not demoted for the queue. A capture that
 received no buffer at all keeps the plain window. Signal is never dropped, and it
-shows the node running until an answer whose query started after it: an older
-answer does not come back once the signal fades. A running node that is silent keeps
+shows the node running until an answer asked for on a later tick: an older
+answer, or one from the signal's own tick (which asks before it reads levels),
+does not come back once the signal fades. A running node that is silent keeps
 its level (after its first answer, normally tens of milliseconds), an unknown
 answer (including a query killed at its bound) counts every delivery, and the
 source meters again once its node runs. The per-input targets of §14 apply the

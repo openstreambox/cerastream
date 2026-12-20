@@ -10,8 +10,8 @@
 //!
 //! The state is read with one `pw-dump` of the target, bounded by a kill timer,
 //! an output cap and run off the engine tick on its own thread. Answers are
-//! cached per target and stamped with when the query started, so an answer is
-//! never younger than the state it reports. At most one query is in flight;
+//! cached per target and stamped with the tick that asked, so an answer is never
+//! younger than the state it reports. At most one query is in flight;
 //! targets wait their turn in the order they first asked, so with several
 //! stopped inputs each is answered within one query per input. A silent capture
 //! costs one short-lived process per [`STOPPED_TTL`] or [`RUNNING_TTL`] (plus
@@ -48,7 +48,7 @@ const RUNNING_TTL: Duration = SILENT_RETRY_WINDOW;
 /// target that has not asked for this long leaves the queue.
 const FORGET_AFTER: Duration = Duration::from_secs(60);
 
-/// A node state (`None`: unknown) and when the query that read it started.
+/// A node state (`None`: unknown) and the tick that asked for it.
 pub(in crate::engine) type Observation = (Instant, Option<bool>);
 
 /// One node-state query at a time.
@@ -65,21 +65,31 @@ pub(in crate::engine) struct PwDump {
     answer: Option<Receiver<Observation>>,
 }
 
-impl Probe for PwDump {
-    fn ask(&mut self, target: &str, _now: Instant) -> bool {
+impl PwDump {
+    /// Run `read` on its own thread. Its answer carries the tick `now`: the thread
+    /// starts later, when the tick may already have read levels newer than the node.
+    fn start(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Option<bool> + Send + 'static,
+    ) -> bool {
         let (send, answer) = mpsc::channel();
-        let queried = target.to_owned();
         let spawned = std::thread::Builder::new()
             .name("meter-node-state".into())
             .spawn(move || {
-                let started = Instant::now();
-                let _ = send.send((
-                    started,
-                    settled(QUERY_BOUND, |bound| query(&queried, bound)),
-                ));
+                let _ = send.send((now, read()));
             });
         self.answer = spawned.is_ok().then_some(answer);
         self.answer.is_some()
+    }
+}
+
+impl Probe for PwDump {
+    fn ask(&mut self, target: &str, now: Instant) -> bool {
+        let queried = target.to_owned();
+        self.start(now, move || {
+            settled(QUERY_BOUND, |bound| query(&queried, bound))
+        })
     }
 
     fn answer(&mut self, now: Instant) -> Option<Observation> {
@@ -123,8 +133,8 @@ impl<P: Probe> NodeStates<P> {
         }
     }
 
-    /// What `target`'s node last read, from answers whose query started no earlier
-    /// than `since`. Every such answer counts from the moment it is collected,
+    /// What `target`'s node last read, from answers asked for no earlier than
+    /// `since`. Every such answer counts from the moment it is collected,
     /// however long its query took; its age only decides when the next query is
     /// queued. Without one yet, a query is queued and the state is `Unanswered`.
     pub(in crate::engine) fn state(
@@ -738,6 +748,25 @@ mod tests {
             assert_eq!(states.state(HDMI, t0, now), SourceNode::Unknown, "{step}");
         }
         assert!(states.probe.asked.borrow().len() >= 4);
+    }
+
+    /// An answer is dated by the tick that asked, not by when its thread got going:
+    /// levels polled later in that tick must count as newer than the answer.
+    #[test]
+    fn an_answer_is_dated_by_the_tick_that_asked_for_it() {
+        let tick = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        let mut probe = PwDump::default();
+        assert!(probe.start(tick, || Some(false)));
+        let deadline = tick + Duration::from_secs(5);
+        let answer = loop {
+            if let Some(observation) = probe.answer(Instant::now()) {
+                break observation;
+            }
+            assert!(Instant::now() < deadline, "the query never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(answer, (tick, Some(false)));
     }
 
     /// Fix-check finding: a stopped answer whose query took 900 ms was collected
