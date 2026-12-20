@@ -878,8 +878,9 @@ independent of whether any session is currently realizing it — that is
 
 `pixel_paths:"silicon-only"` is emitted only for RK3588. It states that both the
 planned `GraphSpec` and elements added dynamically inside realized bins are audited
-against the RK3588 factory policy (a `capssetter` that can only relabel audio is the
-one exception, for the ALSA program audio). A rejected factory fails with the stable
+against the RK3588 factory policy. Two elements added dynamically are exempt: a plain
+`bin`, whose contents are audited instead, and a `capssetter` that can only relabel
+audio, for the ALSA program audio. A rejected factory fails with the stable
 `software-pixel-path-rejected` reason; `CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` is the
 debug-only escape hatch.
 

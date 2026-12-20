@@ -119,6 +119,26 @@ fn relabels_only_audio(element: &gstreamer::Element) -> bool {
             .all(|structure| structure.name().starts_with("audio/"))
 }
 
+/// Records the violation, keeps `element` from starting, and fails its pipeline.
+#[cfg(feature = "gst")]
+fn refuse(
+    element: &gstreamer::Element,
+    factory: &str,
+    violation: &parking_lot::Mutex<Option<String>>,
+) {
+    use gstreamer::prelude::*;
+
+    *violation.lock() = Some(factory.to_string());
+    element.set_locked_state(true);
+    let message = gstreamer::message::Error::builder(
+        gstreamer::CoreError::Failed,
+        &format!("software-pixel-path-rejected: factory '{factory}'"),
+    )
+    .src(element)
+    .build();
+    let _ = element.post_message(message);
+}
+
 #[cfg(feature = "gst")]
 pub struct Rk3588PipelineAudit {
     pipeline: gstreamer::Pipeline,
@@ -145,19 +165,23 @@ impl Rk3588PipelineAudit {
             let name = factory.name();
             // A plain bin only groups elements, and each of those is judged here on
             // its own.
-            if name == "bin" || relabels_only_audio(element) {
+            if name == "bin" {
+                return;
+            }
+            if relabels_only_audio(element) {
+                // That holds for as long as its settings do.
+                let violation = std::sync::Arc::downgrade(&callback_violation);
+                element.connect_notify(None, move |element, _| {
+                    if let Some(violation) = violation.upgrade() {
+                        if !relabels_only_audio(element) {
+                            refuse(element, "capssetter", &violation);
+                        }
+                    }
+                });
                 return;
             }
             if audit_rk3588_factory(name.as_str()).is_err() {
-                *callback_violation.lock() = Some(name.to_string());
-                element.set_locked_state(true);
-                let message = gstreamer::message::Error::builder(
-                    gstreamer::CoreError::Failed,
-                    &format!("software-pixel-path-rejected: factory '{name}'"),
-                )
-                .src(element)
-                .build();
-                let _ = element.post_message(message);
+                refuse(element, name.as_str(), &callback_violation);
             }
         });
         Self {
@@ -238,10 +262,22 @@ mod tests {
             }
             other => panic!("expected typed dynamic rejection, got {other:?}"),
         }
+        assert_refused(&pipeline, &banned);
+        assert!(
+            banned.is_locked_state(),
+            "rejected dynamic element cannot stream"
+        );
+    }
+
+    /// The pipeline has failed with the typed reason, and names `element` as the source.
+    fn assert_refused(pipeline: &gstreamer::Pipeline, element: &gstreamer::Element) {
+        use gstreamer::prelude::*;
+
         let message = pipeline
             .bus()
             .and_then(|bus| bus.pop_filtered(&[gstreamer::MessageType::Error]))
-            .expect("dynamic violation posts an immediate pipeline error");
+            .expect("a violation posts an immediate pipeline error");
+        assert_eq!(message.src(), Some(element.upcast_ref()));
         match message.view() {
             gstreamer::MessageView::Error(error) => assert!(
                 error
@@ -252,10 +288,6 @@ mod tests {
             ),
             other => panic!("expected error message, got {other:?}"),
         }
-        assert!(
-            banned.is_locked_state(),
-            "rejected dynamic element cannot stream"
-        );
     }
 
     /// A `capssetter` with `caps`, added to an audited pipeline inside a bin, as a
@@ -263,7 +295,7 @@ mod tests {
     fn add_capssetter(
         caps: Option<&str>,
         join: bool,
-    ) -> (gstreamer::Element, Result<(), GraphError>) {
+    ) -> (gstreamer::Pipeline, Rk3588PipelineAudit, gstreamer::Element) {
         use gstreamer::prelude::*;
 
         gstreamer::init().expect("GStreamer init");
@@ -279,16 +311,45 @@ mod tests {
         let branch = gstreamer::Bin::new();
         branch.add(&setter).expect("fill the branch");
         pipeline.add(&branch).expect("add the branch");
-        (setter, audit.violation())
+        (pipeline, audit, setter)
     }
 
     #[test]
     fn a_capssetter_for_audio_is_admitted() {
         use gstreamer::prelude::*;
 
-        let (setter, verdict) = add_capssetter(Some("audio/x-raw,rate=48000"), true);
-        verdict.expect("relabelling audio touches no pixel");
+        let (_pipeline, audit, setter) = add_capssetter(Some("audio/x-raw,rate=48000"), true);
+        // The drift adapter changes the rate as it goes.
+        let caps = "audio/x-raw,rate=48001".parse::<gstreamer::Caps>();
+        setter.set_property("caps", caps.expect("caps"));
+        audit
+            .violation()
+            .expect("relabelling audio touches no pixel");
         assert!(!setter.is_locked_state());
+    }
+
+    #[test]
+    fn an_admitted_capssetter_is_refused_once_it_could_relabel_video() {
+        use gstreamer::prelude::*;
+
+        gstreamer::init().expect("GStreamer init");
+        let video = "video/x-raw,format=NV12".parse::<gstreamer::Caps>();
+        let video = video.expect("caps");
+        let changes: [&dyn Fn(&gstreamer::Element); 2] =
+            [&|setter| setter.set_property("caps", &video), &|setter| {
+                setter.set_property("join", false)
+            }];
+        for change in changes {
+            let (pipeline, audit, setter) = add_capssetter(Some("audio/x-raw,rate=48000"), true);
+            audit.violation().expect("admitted at first");
+            change(&setter);
+            assert!(matches!(
+                audit.violation(),
+                Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "capssetter"
+            ));
+            assert!(setter.is_locked_state());
+            assert_refused(&pipeline, &setter);
+        }
     }
 
     #[test]
@@ -305,7 +366,8 @@ mod tests {
             (Some("EMPTY"), true),
             (None, true),
         ] {
-            let (setter, verdict) = add_capssetter(caps, join);
+            let (pipeline, audit, setter) = add_capssetter(caps, join);
+            let verdict = audit.violation();
             assert!(
                 matches!(
                     &verdict,
@@ -314,6 +376,7 @@ mod tests {
                 "{caps:?}, join {join}: {verdict:?}"
             );
             assert!(setter.is_locked_state(), "{caps:?}, join {join}");
+            assert_refused(&pipeline, &setter);
         }
     }
 
@@ -339,6 +402,7 @@ mod tests {
             Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "videoconvert"
         ));
         assert!(banned.is_locked_state());
+        assert_refused(&pipeline, &banned);
     }
 
     #[test]
