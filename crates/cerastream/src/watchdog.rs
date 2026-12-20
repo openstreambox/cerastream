@@ -54,16 +54,33 @@ pub fn ping_interval_ms(default_ms: u64, watchdog_usec: Option<u64>) -> u64 {
     }
 }
 
+/// What the engine's state says about a `WATCHDOG=1` ping right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Health {
+    /// Idle, or streaming with recent output and sends.
+    Healthy,
+    /// Not eligible for a ping, but only because a session is being released
+    /// and that release is still within its own budget.
+    Releasing,
+    /// Not eligible: stalled, stuck, or a release that failed or ran late.
+    Unhealthy,
+}
+
 /// Monotonic watchdog-attempt scheduler.
 ///
 /// Withheld attempts retain the normal cadence so a stalled stream cannot spam
 /// the journal. A transition back to an eligible state bypasses that cadence so
 /// an acknowledged stop can pet systemd immediately after the engine becomes
 /// watchdog-healthy while idle.
+///
+/// A release that began while the engine was eligible is not judged until it
+/// ends or runs late: the attempt that falls due meanwhile waits. A release
+/// that began ineligible keeps the cadence of the stall it followed.
 #[derive(Debug, Default)]
 pub(crate) struct WatchdogSchedule {
     last_attempt: Option<Duration>,
     was_ping_eligible: Option<bool>,
+    held_for_release: bool,
 }
 
 impl WatchdogSchedule {
@@ -71,7 +88,15 @@ impl WatchdogSchedule {
         Self {
             last_attempt: None,
             was_ping_eligible: None,
+            held_for_release: false,
         }
+    }
+
+    /// Whether this tick makes no attempt because a release is under way.
+    pub(crate) fn holds_for(&mut self, health: Health) -> bool {
+        let hold = health == Health::Releasing && self.was_ping_eligible != Some(false);
+        self.held_for_release |= hold;
+        hold
     }
 
     pub(crate) fn should_attempt(
@@ -80,7 +105,8 @@ impl WatchdogSchedule {
         interval: Duration,
         ping_eligible: bool,
     ) -> bool {
-        let recovered = self.was_ping_eligible == Some(false) && ping_eligible;
+        let held = std::mem::take(&mut self.held_for_release);
+        let recovered = (held || self.was_ping_eligible == Some(false)) && ping_eligible;
         self.was_ping_eligible = Some(ping_eligible);
 
         let cadence_elapsed = match self.last_attempt {
@@ -180,6 +206,18 @@ pub fn tick(liveness: &FrameLiveness, stall: &StallHook, now_ms: u64) -> Tick {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_release_is_held_only_when_it_began_eligible() {
+        let interval = Duration::from_secs(30);
+        let mut schedule = WatchdogSchedule::new();
+        assert!(schedule.should_attempt(Duration::ZERO, interval, true));
+        assert!(schedule.holds_for(Health::Releasing));
+        assert!(!schedule.holds_for(Health::Unhealthy));
+        assert!(schedule.should_attempt(interval, interval, false));
+        assert!(!schedule.holds_for(Health::Releasing));
+        assert!(!schedule.holds_for(Health::Healthy));
+    }
 
     #[test]
     fn a_withheld_attempt_does_not_delay_the_first_recovery_notification() {

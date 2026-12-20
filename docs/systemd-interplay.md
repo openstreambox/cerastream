@@ -59,7 +59,11 @@ failed SRT dial, or returning from an inline audio-backend restore pass) suppres
 them in any state after twice the published change bound (130 s). The same limit
 applies to a change's READY trial before that lock. The live loop's `frames-not-advancing` log label
 also covers egress, retirement and stuck-change failures; it is not proof of an
-encoder stall. Withheld attempts follow the configured cadence; the first transition
+encoder stall. A retirement that began while the engine was eligible is not reported
+under that label while it is within its teardown budget (5 s): notifications are
+withheld as before, and the attempt that falls due waits until the retirement ends,
+fails or runs past the budget. One that began while notifications were already
+withheld keeps their cadence. Withheld attempts follow the configured cadence; the first transition
 back to eligible notifies immediately.
 
 ## Connect-error codes → which window is in play

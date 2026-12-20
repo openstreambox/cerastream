@@ -31,6 +31,8 @@ mod scheduling;
 mod status;
 #[path = "stop_slice1/transactions.rs"]
 mod transactions;
+#[path = "stop_slice1/watchdog.rs"]
+mod watchdog;
 
 const BOUND: Duration = Duration::from_secs(5);
 

@@ -23,6 +23,7 @@ use super::start_attempt::{AttemptOwner, LegacyStream};
 use super::stop_ledger::{Holder, StopRecord};
 use super::teardown::TeardownTimeout;
 use super::{Engine, Inner, Session, SharedPreviewLeg};
+use crate::watchdog::Health;
 
 mod legacy_launch;
 mod native;
@@ -333,6 +334,11 @@ impl SessionRetirement {
 
     pub(super) fn failed(&self) -> bool {
         self.failure.is_some()
+    }
+
+    /// Neither failed nor past the wait its caller was promised.
+    fn within_budget(&self) -> bool {
+        !self.failed() && Instant::now() < self.deadline
     }
 
     pub(super) fn ready_to_reap(&self) -> bool {
@@ -800,20 +806,33 @@ impl Engine {
     /// `STUCK_HOLD_MS`; idle is healthy only after outstanding session
     /// retirement completes; streaming requires program
     /// production and either accepted payload or bounded reconnect progress.
-    #[must_use]
-    pub fn watchdog_healthy(&self) -> bool {
-        self.watchdog_healthy_with_clock(|| self.now_ms())
+    /// A retirement still within its budget is told apart from a failure;
+    /// neither is eligible for a ping.
+    pub(crate) fn watchdog_health(&self) -> Health {
+        self.watchdog_health_with_clock(|| self.now_ms())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watchdog_healthy(&self) -> bool {
+        self.watchdog_health() == Health::Healthy
     }
 
     #[cfg(test)]
     pub(crate) fn watchdog_healthy_at(&self, now: u64) -> bool {
-        self.watchdog_healthy_with_clock(|| now)
+        self.watchdog_health_with_clock(|| now) == Health::Healthy
     }
 
-    fn watchdog_healthy_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
+    fn watchdog_health_with_clock(&self, now_ms: impl FnOnce() -> u64) -> Health {
         let inner = self.inner.lock();
-        if inner.retiring.is_some() || inner.quarantined() {
-            return false;
+        if inner.quarantined() {
+            return Health::Unhealthy;
+        }
+        if let Some(retiring) = &inner.retiring {
+            return if retiring.within_budget() {
+                Health::Releasing
+            } else {
+                Health::Unhealthy
+            };
         }
         let now = now_ms();
         let since = self
@@ -821,11 +840,11 @@ impl Engine {
             .stuck_since()
             .map(|at| at.saturating_duration_since(self.origin).as_millis() as u64);
         if since.is_some_and(|since| now.saturating_sub(since) > STUCK_HOLD_MS) {
-            return false;
+            return Health::Unhealthy;
         }
         match &inner.session {
-            None => true,
-            Some(s) => s.watchdog_healthy_at(now),
+            Some(s) if !s.watchdog_healthy_at(now) => Health::Unhealthy,
+            _ => Health::Healthy,
         }
     }
 

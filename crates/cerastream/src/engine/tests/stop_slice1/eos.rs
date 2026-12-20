@@ -6,7 +6,7 @@ mod gated_pipeline {
 
     #[derive(Default)]
     pub struct Pipeline {
-        pub(super) send: parking_lot::Mutex<Option<(Hold, mpsc::Sender<bool>)>>,
+        pub(in super::super) send: parking_lot::Mutex<Option<(Hold, mpsc::Sender<bool>)>>,
         pub(super) closing: parking_lot::Mutex<Option<Hold>>,
     }
 
@@ -390,7 +390,7 @@ async fn check_release(withhold_eos: bool, disconnect: bool) {
     }
 }
 
-async fn install_playing(
+pub(super) async fn install_playing(
     engine: &Engine,
     pipeline: &gst::Pipeline,
     withhold_eos: bool,

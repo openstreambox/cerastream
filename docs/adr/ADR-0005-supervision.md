@@ -62,6 +62,12 @@ makes the engine healthy by removing the session, but does not otherwise wake a
 cadence anchored to the last withheld attempt. Waiting for that cadence can let
 systemd's unchanged deadline expire while the process is already idle.
 
+A retirement that begins while the engine is healthy makes no attempt while it is
+within its teardown budget, so an ordinary Stop is not logged as a stalled stream.
+No ping is sent in that time either, and the end of the retirement is a recovery
+edge like any other. Once the retirement fails or outlasts the budget it is judged
+on the next tick.
+
 ### Part 2: in-process reconnect on transport send failure
 
 **Before:** when the appsink callback's `tx.send()` returned `Err`, the engine returned

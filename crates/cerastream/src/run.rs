@@ -367,28 +367,37 @@ pub(crate) struct WatchdogTick {
     pub stalled: bool,
 }
 
+/// One supervision tick: the attempt it made, if one was due.
 pub(crate) fn pet_watchdog(
     engine: &Engine,
     notifier: &impl Notifier,
     schedule: &mut watchdog::WatchdogSchedule,
     tick: WatchdogTick,
-) {
-    let ping_eligible = !tick.stalled && engine.watchdog_healthy();
-    if schedule.should_attempt(tick.elapsed, tick.interval, ping_eligible) {
-        if tick.stalled {
-            cerastream_core::jlog!(
-                Info,
-                "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
-            );
-        } else if ping_eligible {
-            let _ = notifier.notify(State::Watchdog);
-        } else {
-            cerastream_core::jlog!(
-                Info,
-                "WATCHDOG withheld: frames-not-advancing (streaming stalled)"
-            );
-        }
+) -> Option<watchdog::Tick> {
+    let health = engine.watchdog_health();
+    if !tick.stalled && schedule.holds_for(health) {
+        return None;
     }
+    let ping_eligible = !tick.stalled && health == watchdog::Health::Healthy;
+    if !schedule.should_attempt(tick.elapsed, tick.interval, ping_eligible) {
+        return None;
+    }
+    Some(if tick.stalled {
+        cerastream_core::jlog!(
+            Info,
+            "WATCHDOG withheld: stall-injected (boot-parity CHECK 3 test hook)"
+        );
+        watchdog::Tick::Withhold(watchdog::WithholdReason::StallInjected)
+    } else if ping_eligible {
+        let _ = notifier.notify(State::Watchdog);
+        watchdog::Tick::Ping
+    } else {
+        cerastream_core::jlog!(
+            Info,
+            "WATCHDOG withheld: frames-not-advancing (streaming stalled)"
+        );
+        watchdog::Tick::Withhold(watchdog::WithholdReason::FramesNotAdvancing)
+    })
 }
 
 fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) -> std::io::Result<()> {
