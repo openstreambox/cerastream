@@ -19,46 +19,88 @@ const RECOVERY: Duration = Duration::from_secs(5);
 const ONE_SECOND: u64 = 30;
 
 #[test]
-fn picture_resumes_after_a_two_second_feed_stall() {
+fn picture_and_sound_resume_after_a_two_second_feed_stall() {
     let Some(ingest) = Ingest::start() else {
         return;
     };
-    ingest.expect_picture("before the stall", 2 * ONE_SECOND);
+    ingest.expect_program("before the stall", 2 * ONE_SECOND);
     ingest.feed.pause();
     thread::sleep(STALL);
     ingest.feed.resume();
     // The rate stage fills the two seconds without picture, so ask for more than
     // that: the rest can only be frames sent after the stall.
-    ingest.expect_picture("after the stall", 4 * ONE_SECOND);
+    ingest.expect_program("after the stall", 4 * ONE_SECOND);
 }
 
 #[test]
-fn stop_reaches_the_input_while_the_feed_is_stalled() {
+fn stop_drains_while_the_feed_is_silent() {
     let Some(ingest) = Ingest::start() else {
         return;
     };
-    ingest.expect_picture("before the stall", 2 * ONE_SECOND);
+    ingest.expect_program("before the stall", 2 * ONE_SECOND);
+    ingest.feed.pause();
+    thread::sleep(STALL);
+    ingest.expect_drained_stop();
+}
+
+#[test]
+fn stop_drains_after_the_feed_returns() {
+    let Some(ingest) = Ingest::start() else {
+        return;
+    };
+    ingest.expect_program("before the stall", 2 * ONE_SECOND);
     ingest.feed.pause();
     thread::sleep(STALL);
     ingest.feed.resume();
     thread::sleep(STALL);
-    let drained = teardown::drain_pipeline_eos(
-        &ingest.pipeline,
-        &ingest.program,
-        Instant::now() + Duration::from_millis(teardown::DRAIN_EOS_MS),
-    );
-    if let Err(error) = drained {
-        // Nothing can stop this graph any more, and dropping it would try to.
-        std::mem::forget(ingest);
-        panic!("EOS could not enter the stalled input, so the session would stay fenced: {error}");
+    ingest.expect_drained_stop();
+}
+
+#[test]
+fn a_refused_second_sound_track_leaves_no_queue_running() {
+    gst::init().unwrap();
+    for factory in ["audiotestsrc", "mpegtsmux", "avenc_aac"] {
+        if gst::ElementFactory::find(factory).is_none() {
+            eprintln!("SKIP second sound track: '{factory}' unavailable");
+            return;
+        }
     }
+    let pipeline = gst::Pipeline::new();
+    let mux = gst::ElementFactory::make("mpegtsmux").build().unwrap();
+    pipeline.add(&mux).unwrap();
+    let attach = || {
+        let track = gst::ElementFactory::make("audiotestsrc").build().unwrap();
+        pipeline.add(&track).unwrap();
+        network::attach_embedded_audio(
+            &pipeline,
+            &mux,
+            &network::resolve_network_audio_branch(None),
+            &track.static_pad("src").unwrap(),
+            0,
+        )
+    };
+    let queues = || {
+        pipeline
+            .iterate_recurse()
+            .into_iter()
+            .flatten()
+            .filter(|element| element.factory().is_some_and(|f| f.name() == "queue"))
+            .count()
+    };
+    attach().unwrap();
+    assert_eq!(queues(), 1);
+    assert!(attach().is_err(), "the program carries one sound track");
+    assert_eq!(queues(), 1, "the refused track left its queue behind");
+    pipeline.set_state(gst::State::Null).unwrap();
 }
 
 struct Ingest {
     feed: Feed,
     pipeline: gst::Pipeline,
     program: gst::Element,
+    source: gst::Element,
     frames: Arc<AtomicU64>,
+    sound: Arc<AtomicU64>,
     output: Arc<AtomicU64>,
     _matrix: super::super::Matrix,
 }
@@ -129,11 +171,13 @@ impl Ingest {
             *found.lock().unwrap() = Some(pad.clone());
         });
         pipeline.set_state(gst::State::Playing).unwrap();
-        let ingest = Self {
+        let mut ingest = Self {
             feed,
             pipeline,
             program,
+            source,
             frames,
+            sound: Arc::default(),
             output,
             _matrix: matrix,
         };
@@ -146,7 +190,7 @@ impl Ingest {
         ingest.expect_frames("before the sound joins", ONE_SECOND);
         let pad = sound.lock().unwrap().take().expect("the feed has sound");
         let (_, link_pad) = network::decode_path(PlatformPlan::new(HardwareKind::Rk3588));
-        network::attach_embedded_audio_with(
+        let mux_sink = network::attach_embedded_audio_with(
             &ingest.pipeline,
             &mux,
             &network::resolve_network_audio_branch(None),
@@ -155,15 +199,59 @@ impl Ingest {
             &link_pad,
         )
         .unwrap();
+        ingest.sound = count(&mux_sink);
         Some(ingest)
     }
 
-    fn expect_picture(&self, when: &str, wanted: u64) {
+    /// Picture and sound both reach the muxer, and the muxer sends.
+    fn expect_program(&self, when: &str, wanted: u64) {
+        let sound = self.sound.load(Ordering::Relaxed);
         let output = self.output.load(Ordering::Relaxed);
         self.expect_frames(when, wanted);
+        let sound = self.sound.load(Ordering::Relaxed) - sound;
+        // AAC makes 47 buffers a second, so a second's worth is little to ask.
+        assert!(
+            sound >= ONE_SECOND,
+            "{when}: only {sound} sound buffers arrived"
+        );
         assert!(
             self.output.load(Ordering::Relaxed) > output,
             "{when}: frames reached the muxer but nothing left it"
+        );
+    }
+
+    /// The stop's EOS leaves the source and comes out of the program.
+    fn expect_drained_stop(self) {
+        let left = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&left);
+        self.source.static_pad("src").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|e| e.type_() == gst::EventType::Eos)
+                {
+                    seen.store(true, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        // The software encoder alone holds 0.8 s of picture, more than the
+        // engine's own budget. A blocked source never finishes, whatever we allow.
+        let drained = teardown::drain_pipeline_eos(
+            &self.pipeline,
+            &self.program,
+            Instant::now() + Duration::from_secs(3),
+        );
+        let left = left.load(Ordering::Relaxed);
+        if drained.is_err() {
+            // Nothing can stop this graph any more, and dropping it would try to.
+            std::mem::forget(self);
+            panic!("the session would stay fenced: {drained:?}, EOS left the source: {left}");
+        }
+        assert!(
+            left && matches!(drained, Ok(teardown::DrainOutcome::Complete)),
+            "{drained:?}, EOS left the source: {left}"
         );
     }
 
@@ -216,6 +304,7 @@ fn count(pad: &gst::Pad) -> Arc<AtomicU64> {
 /// demuxer moves its clock while one picture is still half received.
 struct Feed {
     paused: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
     publisher: gst::Pipeline,
     port: u16,
 }
@@ -243,14 +332,18 @@ impl Feed {
         publisher.set_state(gst::State::Playing).unwrap();
         let paused = Arc::new(AtomicBool::new(false));
         let hold = Arc::clone(&paused);
+        let held = Arc::new(AtomicBool::new(false));
+        let holding = Arc::clone(&held);
         thread::spawn(move || {
             let mut start = Instant::now();
             for (at, data) in recording {
                 while hold.load(Ordering::Relaxed) {
-                    let held = Instant::now();
+                    let since = Instant::now();
+                    holding.store(true, Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(5));
-                    start += held.elapsed();
+                    start += since.elapsed();
                 }
+                holding.store(false, Ordering::Relaxed);
                 thread::sleep((start + at).saturating_duration_since(Instant::now()));
                 if target.push_buffer(gst::Buffer::from_slice(data)).is_err() {
                     return;
@@ -259,13 +352,20 @@ impl Feed {
         });
         Self {
             paused,
+            held,
             publisher,
             port,
         }
     }
 
+    /// Returns once the sender has stopped, however late it was running.
     fn pause(&self) {
         self.paused.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + RECOVERY;
+        while !self.held.load(Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "the feed did not pause");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn resume(&self) {

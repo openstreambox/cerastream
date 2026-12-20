@@ -309,8 +309,9 @@ pub(super) fn attach_embedded_audio_with(
     let encoder = make(branch.encoder)?;
     let parser = make(branch.parser)?;
 
+    // The queue goes last: a second track stops at the fixed names above it,
+    // before its queue can start a thread.
     for e in [
-        &queue,
         &convert,
         &resample,
         &capsfilter,
@@ -318,6 +319,7 @@ pub(super) fn attach_embedded_audio_with(
         &a_delay,
         &encoder,
         &parser,
+        &queue,
     ] {
         pipeline
             .add(e)
