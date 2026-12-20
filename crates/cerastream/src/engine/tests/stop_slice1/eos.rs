@@ -59,6 +59,11 @@ glib::wrapper! {
         @extends gst::Pipeline, gst::Bin, gst::Element, gst::Object;
 }
 
+/// A slot deadline just after the native EOS cutoff: an EOS that is never
+/// confirmed is quarantined by the slot, not by the cutoff.
+const PAST_EOS_CUTOFF: Duration =
+    crate::engine::teardown::NATIVE_EOS_LIMIT.saturating_add(Duration::from_millis(300));
+
 /// The gate lives outside the runtime so ordinary runtime Drop is also tested.
 /// On failure the controller still releases the native call and joins the runtime.
 #[test]
@@ -78,6 +83,7 @@ fn stop_quarantines_a_blocked_eos_send_without_holding_runtime_shutdown() {
                 .unwrap();
             runtime.block_on(async {
                 let (engine, _, server) = setup();
+                *engine.runner.seams.retirement_limit.lock() = Some(PAST_EOS_CUTOFF);
                 let (id, _eos) = install_playing(&engine, pipeline.upcast_ref(), false).await;
                 let (mut observer, _) = observe(&server).await;
                 let mut stop = Peer::connect(&server).await;
@@ -127,6 +133,7 @@ async fn disconnecting_the_stop_caller_does_not_cancel_eos_or_release() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_quarantines_a_blocked_sink_probe_without_requesting_null() {
     let (engine, _, server) = setup();
+    *engine.runner.seams.retirement_limit.lock() = Some(PAST_EOS_CUTOFF);
     let pipeline: GatedPipeline = glib::Object::new();
     let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
     let (hold, (entered, release)) = seam();
@@ -172,6 +179,7 @@ async fn stop_quarantines_a_blocked_sink_probe_without_requesting_null() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_quarantine_closes_media_before_the_end_is_observable() {
     let (engine, _, server) = setup();
+    *engine.runner.seams.retirement_limit.lock() = Some(PAST_EOS_CUTOFF);
     let pipeline: GatedPipeline = glib::Object::new();
     let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
     let media = engine.inner.lock().session.as_ref().unwrap().egress.clone();
@@ -199,6 +207,7 @@ async fn a_client_quarantine_closes_media_before_the_end_is_observable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_without_a_prior_stop_quarantines_a_blocked_legacy_eos() {
     let (engine, _, server) = setup();
+    *engine.runner.seams.retirement_limit.lock() = Some(PAST_EOS_CUTOFF);
     let pipeline: GatedPipeline = glib::Object::new();
     let (id, _) = install_playing(&engine, pipeline.upcast_ref(), true).await;
     let (gate, (entered, release)) = seam();
@@ -442,4 +451,131 @@ async fn install_playing(
     inner.legacy_stream = Some(owner);
     inner.session = Some(session);
     (id, observed)
+}
+
+/// A targeted Stop of a playing stream whose EOS send is held, left until well
+/// past the native cutoff. Returns what the test needs to let the send go.
+async fn stop_past_the_eos_cutoff(
+    engine: &Engine,
+    server: &Server,
+    pipeline: &GatedPipeline,
+) -> (Value, mpsc::Sender<()>, mpsc::Receiver<bool>, Peer) {
+    let (id, _) = install_playing(engine, pipeline.upcast_ref(), false).await;
+    let media = engine.inner.lock().session.as_ref().unwrap().egress.clone();
+    let (gate, (entered, release)) = seam();
+    let (returned, done) = mpsc::channel();
+    *pipeline.imp().send.lock() = Some((gate, returned));
+    let (observer, _) = observe(server).await;
+    let mut peer = Peer::connect(server).await;
+    peer.send("stop", json!({"attempt_id": id, "cause": "client"}))
+        .await;
+    reached(entered).await;
+    supervised(engine, PAST_EOS_CUTOFF, |engine| {
+        assert!(!engine.watchdog_healthy(), "the fence opened on a guess");
+    })
+    .await;
+    assert!(
+        media.sends_closed.load(Ordering::Acquire),
+        "a Stop past its EOS cutoff still admits sends"
+    );
+    assert_ne!(
+        pipeline.current_state(),
+        gst::State::Null,
+        "NULL raced the outstanding EOS send"
+    );
+    (id, release, done, observer)
+}
+
+/// Supervision's own tick, as the run loop drives it, with `check` after each.
+async fn supervised(engine: &Engine, span: Duration, check: impl Fn(&Engine)) {
+    let end = std::time::Instant::now() + span;
+    while std::time::Instant::now() < end {
+        engine.session_retirement_tick();
+        check(engine);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn healthy_again(engine: &Engine) -> bool {
+    timeout(BOUND, async {
+        while !engine.watchdog_healthy() {
+            engine.session_retirement_tick();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eos_confirmed_after_the_cutoff_releases_the_stream() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    let (id, release, done, mut observer) =
+        stop_past_the_eos_cutoff(&engine, &server, &pipeline).await;
+    release.send(()).unwrap();
+    assert!(done.recv_timeout(BOUND).expect("the EOS send returned"));
+    let lifted = healthy_again(&engine).await;
+    let state = pipeline.current_state();
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert!(
+        lifted,
+        "a confirmed end of stream left the engine to its watchdog"
+    );
+    assert_eq!(state, gst::State::Null, "the fence lifted before NULL");
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "released", "client");
+    assert_view(&end, "idle", None, true);
+    let mut peer = Peer::connect(&server).await;
+    start_legacy(&server, &mut peer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eos_never_confirmed_stays_fenced_for_the_watchdog() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(3));
+    let (id, release, done, mut observer) =
+        stop_past_the_eos_cutoff(&engine, &server, &pipeline).await;
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    assert_end(&end, &id, "quarantined", "client");
+    assert_view(&end, "stopping", Some(&id), false);
+    let fenced = |engine: &Engine| {
+        assert!(!engine.watchdog_healthy(), "the fence opened on a guess");
+    };
+    supervised(&engine, Duration::from_millis(500), fenced).await;
+    let state = pipeline.current_state();
+    let mut peer = Peer::connect(&server).await;
+    assert_start_fenced(&mut peer).await;
+    // A published quarantine is final for this process: clients wait for its
+    // replacement, so a still later end must not keep the process alive.
+    release.send(()).unwrap();
+    done.recv_timeout(BOUND).unwrap();
+    supervised(&engine, Duration::from_millis(500), fenced).await;
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_ne!(
+        state,
+        gst::State::Null,
+        "NULL raced the outstanding EOS send"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_eos_without_a_verified_null_is_not_a_release() {
+    let (engine, _, server) = setup();
+    let pipeline: GatedPipeline = glib::Object::new();
+    *engine.runner.seams.retirement_limit.lock() = Some(Duration::from_secs(4));
+    let (closing, (at_null, allow_null)) = seam();
+    *pipeline.imp().closing.lock() = Some(closing);
+    let (id, release, done, mut observer) =
+        stop_past_the_eos_cutoff(&engine, &server, &pipeline).await;
+    release.send(()).unwrap();
+    done.recv_timeout(BOUND).unwrap();
+    reached(at_null).await;
+    let end = until(&mut observer, |f| f["last_end"]["stream_id"] == id).await;
+    let healthy = engine.watchdog_healthy();
+    drop(allow_null);
+    pipeline.set_state(gst::State::Null).unwrap();
+    assert_end(&end, &id, "quarantined", "client");
+    assert!(!healthy, "the fence opened before NULL was verified");
 }

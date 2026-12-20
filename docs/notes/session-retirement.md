@@ -71,8 +71,17 @@ It owns both the synchronous send and every appsink probe. A responsive sink
 that has not seen EOS by the target does not prevent verified NULL and normal
 release. If earlier setup has used the target, there is no EOS send to wait
 for. If an outstanding send or observation has no receipt by the 1,500 ms
-native cutoff, the owner does not attempt NULL. The worker keeps its graph
-references. A late return does not clear quarantine or replay EOS.
+native cutoff, the owner closes media and does not attempt NULL. The worker
+keeps its graph references, and the owner keeps waiting for that receipt on
+the slot's native thread. A receipt before the slot's 15 s deadline continues
+to verified NULL and an ordinary release; an ordinary Stop that takes longer
+than its 5 s reply wait answers `retiring` meanwhile. Without a receipt the
+slot deadline publishes quarantine. A return after that does not clear
+quarantine or replay EOS, and no elapsed time counts as a receipt.
+
+Before this, the first unanswered 1,500 ms ended the teardown. Nothing read
+the receipt any more, so an EOS confirmed shortly afterwards left the slot
+quarantined and the watchdog restarted a healthy engine.
 
 The September 19 ROCK 5B+ measurements behind the 600 ms flush target covered
 ten H.264/H.265 sessions at 1080p30/60 and 2160p30/60, with EOS phases of
@@ -190,6 +199,9 @@ timeout 90s cargo nextest run -p cerastream \
 There is no end-to-end deadline for Stop or graceful shutdown. The reply,
 native receipt, and transaction budgets cover particular waits, not every
 operation that precedes them.
+
+A graceful shutdown waits for an outstanding EOS receipt up to the same 15 s
+slot deadline, inside the signal thread's 20 s.
 
 If retirement is still quarantined at the end of shutdown, the engine
 requests `_exit(1)` after the history drain and `STOPPING=1` notification.
