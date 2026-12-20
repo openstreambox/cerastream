@@ -71,7 +71,7 @@ pub(crate) const DRAIN_EOS_MS: u64 = 600;
 
 /// Allow native dispatch/observation more time than the media flush target.
 /// The 304 ms Rock 5B+ maximum was not measured under representative load.
-const NATIVE_EOS_LIMIT: Duration = Duration::from_millis(1_500);
+pub(in crate::engine) const NATIVE_EOS_LIMIT: Duration = Duration::from_millis(1_500);
 
 /// How long to let the egress worker finish the chunks the EOS flush just handed
 /// it. Short by construction: these are the last few kilobytes of one access
@@ -120,6 +120,21 @@ impl DrainOutcome {
     }
 }
 
+/// Why [`drain_pipeline_eos`] returned without an outcome.
+#[derive(Debug)]
+pub(crate) enum EosUnconfirmed {
+    /// The native work never started, or its thread ended without an outcome.
+    Failed(io::Error),
+    /// The native work is still under way and answers here when it returns.
+    Late(mpsc::Receiver<DrainOutcome>),
+}
+
+impl From<io::Error> for EosUnconfirmed {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// A teardown that did not prove release inside the caller's wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TeardownTimeout;
@@ -163,7 +178,7 @@ pub(crate) fn drain_pipeline_eos(
     pipeline: &gst::Pipeline,
     program_sink: &gst::Element,
     deadline: Instant,
-) -> io::Result<DrainOutcome> {
+) -> Result<DrainOutcome, EosUnconfirmed> {
     let Ok(appsink) = program_sink.clone().downcast::<gst_app::AppSink>() else {
         return Ok(DrainOutcome::Skipped("program sink is not an appsink"));
     };
@@ -185,9 +200,11 @@ pub(crate) fn drain_pipeline_eos(
             let _retirement = complete.send(outcome);
         })?;
     let extra = NATIVE_EOS_LIMIT.saturating_sub(Duration::from_millis(DRAIN_EOS_MS));
-    receipt
-        .recv_timeout((deadline + extra).saturating_duration_since(Instant::now()))
-        .map_err(io::Error::other)
+    match receipt.recv_timeout((deadline + extra).saturating_duration_since(Instant::now())) {
+        Ok(outcome) => Ok(outcome),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(EosUnconfirmed::Late(receipt)),
+        Err(error) => Err(io::Error::other(error).into()),
+    }
 }
 
 fn observe_eos(appsink: &gst_app::AppSink, deadline: Instant) -> DrainOutcome {
@@ -317,7 +334,9 @@ impl Session {
         // control threads below feed no media — they drive properties and pads —
         // but the allocation router and the NULL transition both tear down the
         // very pads EOS has to travel, so the flush cannot come after them.
-        let eos = match drain_pipeline_eos(&self.pipeline, &self.program_sink, eos_budget) {
+        let eos = match drain_pipeline_eos(&self.pipeline, &self.program_sink, eos_budget)
+            .or_else(|unconfirmed| self.await_late_eos(unconfirmed, retain_egress))
+        {
             Ok(outcome) => outcome,
             Err(error) => {
                 // NULL would contend for the same native lock. Return the
@@ -420,6 +439,32 @@ impl Session {
             released &= h.join().is_ok();
         }
         released
+    }
+
+    /// EOS work past [`NATIVE_EOS_LIMIT`] holds the native locks NULL needs, so
+    /// only its own receipt may continue this teardown. The wait runs on the
+    /// slot's native thread. The slot's deadline does not end it: it publishes
+    /// the quarantine, and a receipt after that no longer releases anything.
+    fn await_late_eos(
+        &self,
+        unconfirmed: EosUnconfirmed,
+        owned_by_slot: bool,
+    ) -> io::Result<DrainOutcome> {
+        let receipt = match unconfirmed {
+            EosUnconfirmed::Failed(error) => return Err(error),
+            EosUnconfirmed::Late(_) if !owned_by_slot => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            EosUnconfirmed::Late(receipt) => receipt,
+        };
+        // The flush had its time. A stream asked to stop sends nothing more
+        // while a wedged element decides when this returns.
+        super::authority::StopMedia::from_session(self).close();
+        cerastream_core::jlog!(
+            Warning,
+            "teardown: native EOS work still under way; media closed, waiting for its receipt"
+        );
+        receipt.recv().map_err(io::Error::other)
     }
 }
 
