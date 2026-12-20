@@ -148,8 +148,10 @@ runtime RTMP/SRT use caps-selected parsers and the same required video declarati
 chain starts with a queue. Without it a paused feed can park that thread in the
 muxer, which freezes the picture and keeps a stop's EOS out of the source.
 A sender that changes its program layout gets new `tsdemux` pads before the old
-ones end. The newest pad takes over the picture and the sound; a sound track that
-ends or cannot be decoded leaves the picture running and sets `audio_silenced`.
+ones end. The first new pad that can be decoded takes over the picture or the sound.
+A sound track that ends or cannot be decoded leaves the picture running and sets
+`audio_silenced` until decoded sound arrives again. A decoder that does not close stays
+in the pipeline and no second one is opened: the session's release then waits for it.
 Runtime SRT retains its existing `srtsrc` URI; the historical whole-program
 builder retains its UDP endpoint. Neither path uses an RK3588 `decodebin` fallback.
 

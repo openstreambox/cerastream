@@ -291,7 +291,7 @@ pub(super) fn attach_embedded_audio_with(
         Some(head) => head.map(|head| (head.clone(), head))?,
         None => build_embedded_audio(pipeline, mux, branch, delay_ms)?,
     };
-    pads::release(pipeline, &head, src_pad);
+    pads::release(pipeline, &head, src_pad)?;
     link_pad(pipeline, src_pad, &head)?;
     Ok(mux_sink)
 }
@@ -413,6 +413,14 @@ pub(crate) fn link_dynamic_source_pad(
         .ok_or_else(|| EngineError::Internal("decodebin has no sink pad".to_string()))?;
     pad.link(&decode_sink)
         .map_err(|e| EngineError::Internal(format!("link compressed source pad: {e}")))?;
+    if network_pad_media(pad) == NetworkMedia::Audio {
+        // The mux waits for a sound branch until it ends.
+        let dest = dest.clone();
+        decode.connect("unknown-type", false, move |_| {
+            pads::end(&dest);
+            None
+        });
+    }
     let dest = dest.clone();
     decode.connect_pad_added(move |_, decoded| {
         let _ = decoded.link(&dest);

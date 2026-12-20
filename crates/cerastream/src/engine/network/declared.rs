@@ -74,9 +74,7 @@ pub(super) fn link_pad(
         Ok(())
     })();
     if result.is_err() {
-        let _ = parser.set_state(gst::State::Null);
-        let _ = decoder.set_state(gst::State::Null);
-        let _ = pipeline.remove_many([&parser, &decoder]);
+        let _ = super::pads::close(pipeline, &[decoder, parser]);
     }
     result
 }

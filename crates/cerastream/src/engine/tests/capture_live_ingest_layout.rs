@@ -1,7 +1,7 @@
 //! A publisher that changes its program layout without reconnecting. The demuxer
 //! then replaces every pad, the picture's as well as the sound's.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use gstreamer_app::AppSink;
 use parking_lot::Mutex;
 
 use super::ingest_stall::{count, decode_video, Feed, Ingest, ONE_SECOND};
-use crate::engine::{network, platform_plan::PlatformPlan, InputKind};
+use crate::engine::{audio_mix::SessionLaunch, network, platform_plan::PlatformPlan, InputKind};
 
 const AAC: &str = "avenc_aac ! aacparse";
 const OPUS: &str = "opusenc";
@@ -32,8 +32,10 @@ fn picture_and_sound_move_to_a_replaced_sound_track() {
         return;
     };
     ingest.expect_program("before the new layout", ONE_SECOND);
+    let elements = ingest.pipeline.children().len();
     ingest.expect_layout(2);
     ingest.expect_program("after the new layout", 3 * ONE_SECOND);
+    assert_eq!(ingest.pipeline.children().len(), elements, "left behind");
     ingest.expect_sound_reported(true);
     ingest.expect_untroubled();
     ingest.session.expect_drained_stop();
@@ -86,6 +88,23 @@ fn picture_stays_when_the_new_sound_cannot_be_decoded() {
     ingest.session.expect_drained_stop();
 }
 
+/// One of the new tracks can be decoded. It need not be the first.
+#[test]
+fn sound_moves_to_the_new_track_that_can_be_decoded() {
+    for sound in [&[(67, OPUS), (68, AAC)], &[(67, AAC), (68, OPUS)]] {
+        let next = Layout { seconds: 10, sound };
+        let Some(ingest) = spliced(HardwareKind::Rk3588, &[FIRST, next]) else {
+            return;
+        };
+        ingest.expect_program("before the new layout", ONE_SECOND);
+        ingest.expect_layout(2);
+        ingest.expect_program("after the new layout", 3 * ONE_SECOND);
+        ingest.expect_sound_reported(true);
+        ingest.expect_untroubled();
+        ingest.session.expect_drained_stop();
+    }
+}
+
 #[test]
 fn a_second_sound_track_is_left_out() {
     let both = Layout {
@@ -96,6 +115,18 @@ fn a_second_sound_track_is_left_out() {
         return;
     };
     ingest.expect_program("with two tracks", 3 * ONE_SECOND);
+    let mux = ingest.pipeline.by_name("mux").unwrap();
+    assert_eq!(mux.sink_pads().len(), 2, "picture and one sound track");
+    let demux = ingest.source.static_pad("src").unwrap().peer().unwrap();
+    let tracks = demux.parent_element().unwrap().src_pads();
+    let played = tracks.iter().filter(|pad| {
+        network::network_pad_media(pad) == network::NetworkMedia::Audio && pad.is_linked()
+    });
+    let played: Vec<_> = played.map(|pad| pad.name()).collect();
+    assert!(
+        matches!(&played[..], [name] if name.ends_with("_0042")),
+        "not the first track: {played:?}"
+    );
     ingest.expect_sound_reported(true);
     ingest.expect_untroubled();
     ingest.session.expect_drained_stop();
@@ -152,7 +183,6 @@ fn autoplugged_sound_goes_away_and_returns_on_another_track() {
 struct Spliced {
     session: Ingest,
     layouts: Arc<AtomicU64>,
-    silenced: Arc<AtomicBool>,
 }
 
 impl std::ops::Deref for Spliced {
@@ -180,13 +210,15 @@ fn spliced(platform: HardwareKind, layouts: &[Layout]) -> Option<Spliced> {
         }
     }
     let matrix = super::super::two_cameras("a-cam");
-    let (pipeline, switch, program) = {
-        let inner = matrix.engine.inner.lock();
-        let session = inner.session.as_ref().unwrap();
+    let (pipeline, switch, program, silenced) = {
+        let mut inner = matrix.engine.inner.lock();
+        let session = inner.session.as_mut().unwrap();
+        session.launch.kind = Some(SessionLaunch::Single("embedded".into()));
         (
             session.pipeline.clone(),
             session.switch.clone().unwrap(),
             session.program_sink.clone(),
+            Arc::clone(&session.launch.embedded_silenced),
         )
     };
     pipeline.set_state(gst::State::Null).unwrap();
@@ -203,7 +235,6 @@ fn spliced(platform: HardwareKind, layouts: &[Layout]) -> Option<Spliced> {
         });
     });
     let feed = Feed::start(record(layouts));
-    let silenced = Arc::<AtomicBool>::default();
     let (demux, link) = network::decode_path(PlatformPlan::new(platform));
     let input = network::splice_network_leg_with(
         &pipeline,
@@ -215,7 +246,7 @@ fn spliced(platform: HardwareKind, layouts: &[Layout]) -> Option<Spliced> {
         Some(network::EmbeddedSound {
             branch: network::resolve_network_audio_branch(None),
             delay_ms: Arc::new(Mutex::new(0)),
-            silenced: Arc::clone(&silenced),
+            silenced,
         }),
         None,
         PlatformPlan::new(HardwareKind::Generic),
@@ -266,11 +297,7 @@ fn spliced(platform: HardwareKind, layouts: &[Layout]) -> Option<Spliced> {
     let (settled, ..) = session.pipeline.state(gst::ClockTime::from_seconds(5));
     settled.unwrap();
     switch.set_property("active-pad", &input);
-    Some(Spliced {
-        session,
-        layouts,
-        silenced,
-    })
+    Some(Spliced { session, layouts })
 }
 
 impl Spliced {
@@ -293,7 +320,9 @@ impl Spliced {
     }
 
     fn expect_sound_reported(&self, plays: bool) {
-        assert_eq!(!self.silenced.load(Ordering::Relaxed), plays);
+        let inner = self.session._matrix.engine.inner.lock();
+        let report = inner.session.as_ref().unwrap().audio_report();
+        assert_eq!(report.audio_silenced, Some(!plays));
     }
 
     /// No error on the bus, and the input did not leave the program.
