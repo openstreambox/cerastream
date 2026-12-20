@@ -7,6 +7,10 @@
 /// Default minimum gap between emitted level events: 100 ms ⇒ ≤10 Hz.
 pub const MIN_EMIT_INTERVAL_US: i64 = 100_000;
 
+/// The peak under which a reading is zero-filled data rather than any sample. The
+/// meter sidecar converts to S16, whose smallest non-zero sample is about -90 dBFS.
+pub const DIGITAL_SILENCE_DB: f64 = -100.0;
+
 /// Per-channel audio levels, in dBFS. `0.0` is full scale; silence is
 /// `f64::NEG_INFINITY`. Valid values lie in `(-inf, 0]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +38,13 @@ impl AudioLevel {
             .iter()
             .chain(self.peak_db.iter())
             .all(|&v| !v.is_nan() && v <= 0.0)
+    }
+
+    /// True when every channel's peak is below [`DIGITAL_SILENCE_DB`]: the buffers
+    /// carried nothing but zeros. A reading with no channels is not silence.
+    #[must_use]
+    pub fn is_digital_silence(&self) -> bool {
+        !self.peak_db.is_empty() && self.peak_db.iter().all(|&db| db < DIGITAL_SILENCE_DB)
     }
 
     /// The `type:"audio-level"` JSON event for the WebSocket. Non-finite values

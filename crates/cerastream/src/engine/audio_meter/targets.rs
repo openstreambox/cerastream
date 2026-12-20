@@ -397,6 +397,9 @@ impl<F: SidecarFactory> AudioMeter<F> {
                 AudioBackend::Pipewire => &pipewire,
             };
             let capture = &mut self.targets.captures[index];
+            if let Some(live) = capture.live.as_mut() {
+                live.check_pipewire_source(&mut self.factory, now);
+            }
             let resolved = resolve(&capture.device, backend, candidates, registry_lists_cards);
             let retiring = capture.advance(&resolved, now);
             if let Ok(target) = resolved {

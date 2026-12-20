@@ -53,6 +53,13 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// is not sticky evidence: the coordinator uses it to detect a connected proxy
     /// that stops receiving process callbacks after it previously worked.
     pub(super) last_sidecar_delivery: Option<Instant>,
+    /// The most recent sidecar delivery that carried any sample above digital
+    /// silence: proof that the source itself is producing, not just being clocked.
+    pub(super) last_sidecar_signal: Option<Instant>,
+    /// Set by the caller when the sidecar's source is known to be stopped (a PipeWire
+    /// node that never started). Zero-filled buffers its driver still clocks through
+    /// are then neither published nor counted as deliveries; a real sample still is.
+    pub(super) source_stopped: bool,
     /// The `unavailable` reason an in-flight `FailStart` dictates for the next
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
@@ -79,6 +86,8 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             mode_none: false,
             produced_level: false,
             last_sidecar_delivery: None,
+            last_sidecar_signal: None,
+            source_stopped: false,
             fail_reason: None,
             streaming_watchdog: None,
         }
@@ -107,6 +116,8 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             mode_none,
             produced_level: false,
             last_sidecar_delivery: None,
+            last_sidecar_signal: None,
+            source_stopped: false,
             fail_reason: None,
             streaming_watchdog: None,
         }
@@ -176,6 +187,20 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     #[must_use]
     pub fn last_sidecar_delivery(&self) -> Option<Instant> {
         self.last_sidecar_delivery
+    }
+
+    /// The most recent sidecar sample above digital silence.
+    #[must_use]
+    pub fn last_sidecar_signal(&self) -> Option<Instant> {
+        self.last_sidecar_signal
+    }
+
+    /// Record whether the sidecar's source is known to be stopped. While it is,
+    /// digitally silent sidecar readings are dropped: they are the driver's
+    /// zero-filled buffers, not samples, so they neither publish a level nor keep
+    /// delivery confirmation alive.
+    pub fn set_source_stopped(&mut self, stopped: bool) {
+        self.source_stopped = stopped;
     }
 
     /// The stable device identity (`stable_id`) the meter reports as its source.

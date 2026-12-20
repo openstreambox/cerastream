@@ -440,6 +440,24 @@ still posts `level` messages at the `-inf` floor; a card that opens but is never
 triggered posts nothing at all. So a genuinely quiet microphone is never demoted —
 only a card that is not running.
 
+**PipeWire addendum (2026-12-20): fabricated silence is not delivery.** Every
+PipeWire capture joins the `pipewire.dummy` node group (ADR-0010, "Capture clock
+and hand-over bound"), so the Dummy-Driver keeps scheduling the meter stream even
+when its source node failed to start. The stream then receives zero-filled buffers
+at the driver's quantum (about 47 a second, peak -350 dB, no GAP flag), and the
+link to the dead node stays `active`. Counting those as delivery kept a failed
+source on a permanent silent meter. A PipeWire capture that carries no recent
+signal therefore asks the factory for its source node's state, from its first
+tick on; production reads it with a bounded `pw-dump` on its own thread and
+caches the answer per target (one second while stopped, `SILENT_RETRY_WINDOW`
+while running). While the node is known not to be `running`, the host drops
+digitally silent readings (every peak below `DIGITAL_SILENCE_DB`, -100 dBFS)
+without publishing them or counting them as a delivery, and the rule above takes
+its usual course: one fresh-proxy retry, then the honest `unavailable`. Signal is
+never dropped, a running node that is silent keeps its level, an unknown answer
+changes nothing, and the source meters again once its node runs. The per-input
+targets of §14 apply the same check.
+
 Three properties keep this amendment inside the FSM contract above rather than
 beside it:
 

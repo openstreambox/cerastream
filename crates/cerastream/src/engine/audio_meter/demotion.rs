@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use cerastream_core::config::AudioBackend;
 use cerastream_core::preview::{AudioMeterHost, MeterSidecar};
 
 use crate::engine::meter_select::MeterTarget;
@@ -48,6 +49,39 @@ impl<S: MeterSidecar> Live<S> {
             self.owning_since.get_or_insert(now);
         } else {
             self.owning_since = None;
+        }
+    }
+
+    /// Ask whether a PipeWire capture's source node runs while the capture carries
+    /// no signal.
+    ///
+    /// Every PipeWire capture joins the `pipewire.dummy` group (ADR-0010), so a
+    /// source node that never started (left suspended or in error while our link
+    /// stays active) does not starve the stream: the Dummy-Driver keeps clocking it
+    /// with zero-filled buffers, which delivery confirmation would otherwise take
+    /// for a quiet source. A node reported stopped makes those buffers count as no
+    /// delivery, so the usual retry and `unavailable` path applies. The question
+    /// is asked from a capture's first tick, so a fresh capture on a node already
+    /// known to be stopped never counts its first buffers; recent signal proves
+    /// the node runs and needs no question; an unknown answer keeps the last one.
+    pub(super) fn check_pipewire_source<F: SidecarFactory>(
+        &mut self,
+        factory: &mut F,
+        now: Instant,
+    ) {
+        if self.route.backend != AudioBackend::Pipewire {
+            return;
+        }
+        let signal = self.host.last_sidecar_signal().is_some_and(|signal| {
+            self.owning_since.is_some_and(|since| signal >= since)
+                && now.saturating_duration_since(signal) < SILENT_PROBE_WINDOW
+        });
+        if signal || !self.host.is_metering() {
+            self.host.set_source_stopped(false);
+            return;
+        }
+        if let Some(running) = factory.pipewire_source_running(&self.route.capture_target, now) {
+            self.host.set_source_stopped(!running);
         }
     }
 
@@ -109,7 +143,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// The live sidecar is the sole PipeWire candidate, owns its source and has
     /// already had its fresh-proxy retry.
     fn retainable_silent_pipewire_candidate(&self, candidates: &[MeterTarget]) -> bool {
-        if self.backend != cerastream_core::config::AudioBackend::Pipewire {
+        if self.backend != AudioBackend::Pipewire {
             return false;
         }
         let [target] = candidates else {
@@ -135,7 +169,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return;
         };
         if live.host.is_idle_stable() && live.is_untriggered(now) {
-            if self.backend == cerastream_core::config::AudioBackend::Pipewire
+            if self.backend == AudioBackend::Pipewire
                 && self
                     .pipewire_retried_targets
                     .insert(live.route.capture_target.clone())

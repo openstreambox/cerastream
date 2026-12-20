@@ -790,6 +790,27 @@ fn a_quiet_input_that_delivers_reads_quiet_never_no_signal() {
     assert_eq!(inputs(last_targets_event(&events)), ["mic"]);
 }
 
+/// A named PipeWire input whose node never started (suspended or in error) still
+/// receives zero-filled buffers through the `pipewire.dummy` group. It reads
+/// `no_signal`, not `quiet`, and reads quiet again once its node runs.
+#[test]
+fn a_pipewire_input_whose_node_never_started_reads_no_signal_not_quiet() {
+    let mut clock = Clock::new();
+    let devices = registry(&[("a-usb", "usbaudio")], clock.t0);
+    let factory = FakeFactory::default().with(USB, Card::DigitalSilence);
+    let running = Rc::clone(&factory.node_running);
+    running.borrow_mut().insert(USB.to_string(), false);
+    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
+    meter.set_targets(&[target("mic", USB)]);
+
+    let events = clock.run(&mut meter, &devices, 60);
+    expect_states(&events, &[("mic", MeterInputState::NoSignal)]);
+
+    running.borrow_mut().insert(USB.to_string(), true);
+    let events = clock.run(&mut meter, &devices, 75);
+    expect_states(&events, &[("mic", MeterInputState::Quiet)]);
+}
+
 #[test]
 fn an_unplugged_target_reads_absent_and_a_network_device_unsupported() {
     let mut clock = Clock::new();

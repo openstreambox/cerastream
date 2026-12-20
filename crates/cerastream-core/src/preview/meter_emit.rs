@@ -65,8 +65,15 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         // Sidecar-only: §10's demotion judges whether THIS host's own device can be
         // opened and clocked, and the program leg may well be on a different card.
         if owner == MeterOwner::Sidecar {
+            let silent = level.is_digital_silence();
+            if silent && self.source_stopped {
+                return;
+            }
             self.produced_level = true;
             self.last_sidecar_delivery = Some(now);
+            if !silent {
+                self.last_sidecar_signal = Some(now);
+            }
         }
         if !self.throttle.should_emit(self.now_us(now)) {
             return;
