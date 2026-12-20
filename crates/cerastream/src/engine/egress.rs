@@ -28,7 +28,7 @@ use cerastream_ipc::events::Event;
 use cerastream_ipc::messages::StartParams;
 use cerastream_ipc::EventBus;
 use cerastream_transport::reconnect::ReconnectOutcome;
-use cerastream_transport::Transport;
+use cerastream_transport::{Transport, PAYLOAD_FULL};
 
 use crate::spool::DiskSpool;
 
@@ -307,6 +307,12 @@ pub(crate) struct EgressWorker {
 }
 
 impl EgressWorker {
+    /// How many packets a full chunk takes: two with a reduced payload or error
+    /// correction.
+    fn packets_per_chunk(&self) -> usize {
+        PAYLOAD_FULL.div_ceil(self.payload_size.max(1))
+    }
+
     pub(super) fn rewind_after_replacement(&self) {
         let rewind = resume_rewind_chunks(
             self.handles.snd_buf_pkts.load(Ordering::Relaxed),
@@ -387,10 +393,12 @@ impl Releasing {
         if worker.spool.is_some() {
             return;
         }
-        self.release = Some(Release::starting_at(now_ms));
+        self.release = Some(Release::starting_at(now_ms, worker.latency_ms));
         // The socket is back, and only a delivered chunk says so (§9.3): one goes
-        // out however full the socket is.
-        self.room = 1;
+        // out however full the socket is. It must be one that can still arrive in
+        // time.
+        self.room = worker.packets_per_chunk() as i64;
+        self.drop_late(worker, now_ms, false);
     }
 
     fn end(&mut self) {
@@ -417,25 +425,35 @@ impl Releasing {
 
     /// Whether the next chunk has to wait until the socket has room for it.
     fn must_wait(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
-        let Some(release) = self.release else {
+        let Some(release) = self.release.as_mut() else {
             return false;
         };
+        let packets_per_chunk = worker.packets_per_chunk();
+        let chunk_room = packets_per_chunk as i64;
         let backlog = worker.handles.ring.stats().backlog_chunks as u64;
         if release.is_over(now_ms, backlog) {
             self.release = None;
-        } else if self.room <= 0 {
+        } else if self.room < chunk_room {
             match worker.transport.stats().map(|stats| stats.send_buf_pkts) {
                 Ok(Some(depth)) => {
                     self.room = Release::room_pkts(
                         worker.handles.target_bps.load(Ordering::Relaxed),
                         self.min_rtt_ms,
                         depth,
-                        worker.payload_size,
+                        packets_per_chunk,
                     );
-                    return self.room <= 0;
+                    if self.room < chunk_room {
+                        return true;
+                    }
+                    release.moved_on(now_ms);
                 }
-                // Without a depth there's nothing to size the steps by.
-                _ => self.release = None,
+                // The depth is unknown for now: the alarm before this release took
+                // one, so the transport has it. One chunk may go: if the socket is
+                // broken, sending is what finds out.
+                Ok(None) | Err(_) => {
+                    self.room = chunk_room;
+                    thread::sleep(Duration::from_millis(RELEASE_WAIT_MS));
+                }
             }
         }
         false

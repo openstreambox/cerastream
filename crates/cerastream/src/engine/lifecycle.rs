@@ -779,7 +779,8 @@ impl Engine {
             liveness: Arc::clone(&session.liveness),
             reconnect_request: Arc::clone(&session.reconnect_request),
             handles: session.egress.clone(),
-            latency_ms: u32::try_from(session.transport_cfg.latency_ms).unwrap_or_default(),
+            latency_ms: u32::try_from(LinkShape::of(&session.transport_cfg).latency_ms)
+                .unwrap_or_default(),
             payload_size: session.transport_cfg.effective_payload_size(),
             ctx: self.egress_ctx(),
         };
