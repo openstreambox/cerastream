@@ -72,13 +72,34 @@ pub(crate) trait SidecarFactory {
         self.open(backend, device)
     }
 
-    /// Whether the PipeWire node `target` was last seen running, `None` while that
-    /// is unknown. Asked only about a PipeWire capture that has carried nothing but
-    /// digital silence for a probe window (see [`demotion`]); `None` leaves every
-    /// delivery counted, as a factory that cannot tell must.
-    fn pipewire_source_running(&mut self, _target: &str, _now: Instant) -> Option<bool> {
-        None
+    /// What is known of the PipeWire node `target` from answers read no earlier
+    /// than `since` (the asking capture's owner window). Asked about a PipeWire
+    /// capture that carries no recent signal (see [`demotion`]); a factory that
+    /// cannot tell answers [`SourceNode::Unknown`], which leaves every delivery
+    /// counted.
+    fn pipewire_source_node(
+        &mut self,
+        _target: &str,
+        _since: Instant,
+        _now: Instant,
+    ) -> SourceNode {
+        SourceNode::Unknown
     }
+}
+
+/// What is known of a PipeWire capture's source node in one owner window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceNode {
+    /// Seen running: its silence is real.
+    Running,
+    /// Seen not running (suspended or in error): its buffers are zero-filled.
+    Stopped,
+    /// Nobody could tell: every delivery counts.
+    Unknown,
+    /// No answer yet in this window: silence waits for the first one.
+    Unanswered,
+    /// Answered in this window and being asked again: the last answer stands.
+    Refreshing,
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
@@ -123,8 +144,8 @@ impl SidecarFactory for GstSidecarFactory {
         opened(MeterSidecarPipeline::realize_pinned(backend, device))
     }
 
-    fn pipewire_source_running(&mut self, target: &str, now: Instant) -> Option<bool> {
-        self.nodes.running(target, now)
+    fn pipewire_source_node(&mut self, target: &str, since: Instant, now: Instant) -> SourceNode {
+        self.nodes.state(target, since, now)
     }
 }
 
@@ -1036,12 +1057,28 @@ mod tests {
         pub(super) node_running: Rc<RefCell<BTreeMap<String, bool>>>,
         /// How often the coordinator asked for a node's state.
         pub(super) node_probes: Rc<Cell<usize>>,
+        /// When set, node states come through the production cache and queue,
+        /// each answer arriving a delay after it was asked.
+        delayed_nodes: Option<node_state::NodeStates<node_state::DelayedProbe>>,
     }
 
     impl FakeFactory {
         pub(super) fn with(mut self, device: &str, card: Card) -> Self {
             self.cards.insert(device.to_string(), card);
             self
+        }
+
+        /// Answer node states from [`Self::node_running`] through the production
+        /// cache and queue, each answer `delay` after its query; returns the targets
+        /// in the order they were queried.
+        pub(super) fn with_node_delay(
+            mut self,
+            delay: Duration,
+        ) -> (Self, Rc<RefCell<Vec<String>>>) {
+            let probe = node_state::DelayedProbe::new(Rc::clone(&self.node_running), delay);
+            let asked = Rc::clone(&probe.asked);
+            self.delayed_nodes = Some(node_state::NodeStates::with_probe(probe));
+            (self, asked)
         }
     }
 
@@ -1093,9 +1130,21 @@ mod tests {
             self.open(backend, device)
         }
 
-        fn pipewire_source_running(&mut self, target: &str, _now: Instant) -> Option<bool> {
+        fn pipewire_source_node(
+            &mut self,
+            target: &str,
+            since: Instant,
+            now: Instant,
+        ) -> SourceNode {
             self.node_probes.set(self.node_probes.get() + 1);
-            self.node_running.borrow().get(target).copied()
+            if let Some(nodes) = self.delayed_nodes.as_mut() {
+                return nodes.state(target, since, now);
+            }
+            match self.node_running.borrow().get(target) {
+                Some(true) => SourceNode::Running,
+                Some(false) => SourceNode::Stopped,
+                None => SourceNode::Unknown,
+            }
         }
     }
 

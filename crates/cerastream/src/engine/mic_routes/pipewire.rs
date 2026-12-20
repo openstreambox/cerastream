@@ -338,7 +338,9 @@ impl Route {
     }
 }
 
-fn read_bounded(input: impl Read) -> Option<Vec<u8>> {
+/// All of `input` if it fits under [`MAX_DUMP`]; `None` if it is larger or
+/// unreadable.
+pub(in crate::engine) fn read_bounded(input: impl Read) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     input.take(MAX_DUMP + 1).read_to_end(&mut bytes).ok()?;
     (u64::try_from(bytes.len()).ok()? <= MAX_DUMP).then_some(bytes)

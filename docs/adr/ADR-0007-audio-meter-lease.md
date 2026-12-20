@@ -448,15 +448,22 @@ at the driver's quantum (about 47 a second, peak -350 dB, no GAP flag), and the
 link to the dead node stays `active`. Counting those as delivery kept a failed
 source on a permanent silent meter. A PipeWire capture that carries no recent
 signal therefore asks the factory for its source node's state, from its first
-tick on; production reads it with a bounded `pw-dump` on its own thread and
-caches the answer per target (one second while stopped, `SILENT_RETRY_WINDOW`
-while running). While the node is known not to be `running`, the host drops
-digitally silent readings (every peak below `DIGITAL_SILENCE_DB`, -100 dBFS)
-without publishing them or counting them as a delivery, and the rule above takes
-its usual course: one fresh-proxy retry, then the honest `unavailable`. Signal is
-never dropped, a running node that is silent keeps its level, an unknown answer
-changes nothing, and the source meters again once its node runs. The per-input
-targets of §14 apply the same check.
+tick on. Production reads it with one `pw-dump` of the target on its own thread,
+bounded by a kill timer and an output cap. Each answer carries the time its query
+started and stands for a fixed age from then: one second while stopped or
+unknown, `SILENT_RETRY_WINDOW` while running. Only an answer read since the
+capture's owner window began counts, so a capture is never judged by a namesake
+from before a reconnect. One query runs at a time and waiting targets are served
+in the order they first asked, so with several silent inputs each is answered
+within one query per input. While the node is known not to be `running`, and
+until the window's first answer, the host drops digitally silent readings (every
+peak below `DIGITAL_SILENCE_DB`, -100 dBFS) without publishing them or counting
+them as a delivery, and the rule above takes its usual course: one fresh-proxy
+retry, then the honest `unavailable`. Signal is never dropped, a running node
+that is silent keeps its level (after its first answer, normally tens of
+milliseconds), an unknown answer counts every delivery, an expired answer stands
+until its refresh arrives, and the source meters again once its node runs. The
+per-input targets of §14 apply the same check.
 
 Three properties keep this amendment inside the FSM contract above rather than
 beside it:

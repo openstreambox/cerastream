@@ -811,6 +811,70 @@ fn a_pipewire_input_whose_node_never_started_reads_no_signal_not_quiet() {
     expect_states(&events, &[("mic", MeterInputState::Quiet)]);
 }
 
+/// Review finding: four named PipeWire inputs whose nodes never started share one
+/// node-state query in flight, and each answer takes half a second. Every input
+/// still reads `no_signal` (none is starved of an answer while its zero-filled
+/// buffers count as quiet), and every one reads quiet again once its node runs.
+#[test]
+fn every_stopped_pipewire_input_reads_no_signal_with_a_slow_shared_probe() {
+    let mut clock = Clock::new();
+    let devices = registry(
+        &[
+            ("a-usb", "usbaudio"),
+            ("b-mini", "MINI"),
+            ("c-codec", "es8316"),
+            ("d-hdmi", "HDMIIN"),
+        ],
+        clock.t0,
+    );
+    let mut factory = FakeFactory::default();
+    for device in [USB, MINI, CODEC, HDMI] {
+        factory = factory.with(device, Card::DigitalSilence);
+        factory
+            .node_running
+            .borrow_mut()
+            .insert(device.to_string(), false);
+    }
+    let (factory, asked) = factory.with_node_delay(Duration::from_millis(500));
+    let running = Rc::clone(&factory.node_running);
+    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
+    meter.set_targets(&[
+        target("a", USB),
+        target("b", MINI),
+        target("c", CODEC),
+        target("d", HDMI),
+    ]);
+
+    let events = clock.run(&mut meter, &devices, 60);
+    expect_states(
+        &events,
+        &[
+            ("a", MeterInputState::NoSignal),
+            ("b", MeterInputState::NoSignal),
+            ("c", MeterInputState::NoSignal),
+            ("d", MeterInputState::NoSignal),
+        ],
+    );
+    for device in [USB, MINI, CODEC, HDMI] {
+        assert!(
+            asked.borrow().iter().any(|target| target == device),
+            "{device} never asked: {:?}",
+            asked.borrow()
+        );
+        running.borrow_mut().insert(device.to_string(), true);
+    }
+    let events = clock.run(&mut meter, &devices, 75);
+    expect_states(
+        &events,
+        &[
+            ("a", MeterInputState::Quiet),
+            ("b", MeterInputState::Quiet),
+            ("c", MeterInputState::Quiet),
+            ("d", MeterInputState::Quiet),
+        ],
+    );
+}
+
 #[test]
 fn an_unplugged_target_reads_absent_and_a_network_device_unsupported() {
     let mut clock = Clock::new();

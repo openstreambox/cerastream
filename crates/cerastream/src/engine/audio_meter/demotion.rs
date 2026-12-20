@@ -14,7 +14,7 @@ use cerastream_core::preview::{AudioMeterHost, MeterSidecar};
 use crate::engine::meter_select::MeterTarget;
 
 use super::quarantine::CaptureRoute;
-use super::{AudioMeter, SidecarFactory};
+use super::{AudioMeter, SidecarFactory, SourceNode};
 
 /// How long a candidate may own the sidecar source without a fresh sample before
 /// it is demoted. Generous enough for a slow USB card to start (the
@@ -61,9 +61,12 @@ impl<S: MeterSidecar> Live<S> {
     /// with zero-filled buffers, which delivery confirmation would otherwise take
     /// for a quiet source. A node reported stopped makes those buffers count as no
     /// delivery, so the usual retry and `unavailable` path applies. The question
-    /// is asked from a capture's first tick, so a fresh capture on a node already
-    /// known to be stopped never counts its first buffers; recent signal proves
-    /// the node runs and needs no question; an unknown answer keeps the last one.
+    /// is asked from a capture's first tick and only an answer read since this
+    /// owner window began is used, so a capture is judged by its own node, not a
+    /// namesake from before a reconnect. Until that first answer its silence is
+    /// held back (signal never is), so a fresh capture of a stopped node never
+    /// counts a buffer; recent signal proves the node runs and needs no question;
+    /// while an answer is refreshed the last one stands.
     pub(super) fn check_pipewire_source<F: SidecarFactory>(
         &mut self,
         factory: &mut F,
@@ -80,8 +83,13 @@ impl<S: MeterSidecar> Live<S> {
             self.host.set_source_stopped(false);
             return;
         }
-        if let Some(running) = factory.pipewire_source_running(&self.route.capture_target, now) {
-            self.host.set_source_stopped(!running);
+        // Only evidence read during this owner window counts: an answer from
+        // before it may describe a node that has since gone and come back.
+        let since = self.owning_since.unwrap_or(now);
+        match factory.pipewire_source_node(&self.route.capture_target, since, now) {
+            SourceNode::Running | SourceNode::Unknown => self.host.set_source_stopped(false),
+            SourceNode::Stopped | SourceNode::Unanswered => self.host.set_source_stopped(true),
+            SourceNode::Refreshing => {}
         }
     }
 
