@@ -274,9 +274,19 @@ impl Aimd {
 
     /// One control step. Without `delivery` the queueing delay is the only signal.
     /// `held` says that the stream is held back because the peer doesn't answer. It
-    /// comes on its own, as a broken account is no sign of a live line. `filled` says
-    /// whether the stream sends about what the target asks for.
-    pub(crate) fn step_with_delivery(
+    /// comes on its own, as a broken account is no sign of a live line.
+    pub fn step_with_delivery(
+        &mut self,
+        input: &BalancerInput,
+        delivery: Option<&Delivery>,
+        held: bool,
+    ) -> BalancerOutput {
+        self.step_filled(input, delivery, held, true)
+    }
+
+    /// [`Self::step_with_delivery`], where `filled` says whether the stream sends about
+    /// what the target asks for.
+    pub(crate) fn step_filled(
         &mut self,
         input: &BalancerInput,
         delivery: Option<&Delivery>,
@@ -598,6 +608,6 @@ impl Aimd {
 
 impl Balancer for Aimd {
     fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.step_with_delivery(input, None, false, true)
+        self.step_with_delivery(input, None, false)
     }
 }

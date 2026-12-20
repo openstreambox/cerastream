@@ -14,7 +14,7 @@ use crate::balancer::Delivery;
 const FILLED_FROM: f64 = 0.75;
 /// The time this is judged over, or less while there is less.
 const WINDOW_MS: u64 = 600;
-/// How long a raised target has to be filled before it counts as carried.
+/// How long a target has to be filled before it counts as carried.
 const PROOF_MS: u64 = 300;
 
 /// Running totals since the last [`Fill::restart`].
@@ -25,6 +25,8 @@ struct Sample {
     /// What the targets add up to, and what was sent of it, in bits.
     asked: f64,
     sent: f64,
+    /// The target since the sample before.
+    target: i32,
 }
 
 /// The last reading of the sender's account.
@@ -45,9 +47,9 @@ pub(crate) struct Fill {
     /// Never empty: the newest is at the back.
     samples: VecDeque<Sample>,
     target: i32,
-    /// When the target was last raised, on the clock of [`Sample::ms`].
-    raised_at: u64,
     proven: i32,
+    /// Whether the media is held back, so that the line is not being tried at all.
+    held: bool,
 }
 
 impl Fill {
@@ -60,8 +62,8 @@ impl Fill {
             last: None,
             samples: VecDeque::from([Sample::default()]),
             target,
-            raised_at: 0,
             proven: target,
+            held: false,
         }
     }
 
@@ -70,12 +72,12 @@ impl Fill {
         self.last = None;
         self.samples = VecDeque::from([Sample::default()]);
         self.target = target;
-        self.raised_at = 0;
         self.proven = target;
     }
 
     /// Takes in what was sent since the last reading.
     pub(crate) fn observe(&mut self, now: u64, delivery: Option<&Delivery>, held: bool) {
+        self.held = held;
         // A single missing account is made up for by the next one.
         let Some(d) = delivery else { return };
         let reading = Reading {
@@ -98,22 +100,20 @@ impl Fill {
             ms: newest.ms + ms,
             asked: newest.asked + f64::from(self.target) * ms as f64 / 1_000.0,
             sent: newest.sent + d.sent_pkts.saturating_sub(last.sent_pkts) as f64 * self.pkt_bits,
+            target: self.target,
         });
         let start = self.newest().ms.saturating_sub(WINDOW_MS);
         // The last one at or before the start of the window stays.
         while self.samples.get(1).is_some_and(|s| s.ms <= start) {
             self.samples.pop_front();
         }
-        if self.newest().ms - self.raised_at >= PROOF_MS && self.is_filled_since(self.raised_at) {
-            self.proven = self.target;
+        if let Some(carried) = self.carried() {
+            self.proven = carried;
         }
     }
 
     /// Takes the target of this step, which the stream follows from now on.
     pub(crate) fn hand_out(&mut self, target: i32) {
-        if target > self.target {
-            self.raised_at = self.newest().ms;
-        }
         self.target = target;
         self.proven = if self.measured {
             self.proven.min(target)
@@ -124,7 +124,7 @@ impl Fill {
 
     /// Whether the line can be judged by the stream, so that the target may grow.
     pub(crate) fn may_grow(&self) -> bool {
-        !self.measured || self.is_filled_since(0)
+        !self.held && (!self.measured || self.is_filled_from(0))
     }
 
     /// The last target the stream filled, or the current one where that is less.
@@ -132,19 +132,26 @@ impl Fill {
         self.proven
     }
 
+    /// The lowest target of the last [`PROOF_MS`], where the stream filled them. The
+    /// lowest, as increases may follow each other faster than that.
+    fn carried(&self) -> Option<i32> {
+        let start = self.newest().ms.checked_sub(PROOF_MS)?;
+        let first = self.samples.iter().rposition(|s| s.ms <= start)?;
+        if !self.is_filled_from(first) {
+            return None;
+        }
+        self.samples.range(first + 1..).map(|s| s.target).min()
+    }
+
     fn newest(&self) -> Sample {
         self.samples.back().copied().unwrap_or_default()
     }
 
-    /// Over the window, or the part of it after `ms`. Nothing is filled in no time.
-    fn is_filled_since(&self, ms: u64) -> bool {
+    /// Since the sample at `index`. Nothing is filled in no time.
+    fn is_filled_from(&self, index: usize) -> bool {
         let last = self.newest();
-        self.samples
-            .iter()
-            .find(|s| s.ms >= ms)
-            .is_some_and(|first| {
-                last.ms > first.ms
-                    && last.sent - first.sent >= (last.asked - first.asked) * FILLED_FROM
-            })
+        self.samples.get(index).is_some_and(|first| {
+            last.ms > first.ms && last.sent - first.sent >= (last.asked - first.asked) * FILLED_FROM
+        })
     }
 }

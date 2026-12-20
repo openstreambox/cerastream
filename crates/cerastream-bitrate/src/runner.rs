@@ -53,7 +53,7 @@ impl BalancerState {
         match self {
             Self::Adaptive(b) => b.step_filled(input, filled),
             Self::Fixed(b) => b.step(input),
-            Self::Aimd(b) => b.step_with_delivery(input, delivery, held, filled),
+            Self::Aimd(b) => b.step_filled(input, delivery, held, filled),
         }
     }
 }
@@ -111,7 +111,8 @@ impl BalancerRunner {
 
     /// [`Self::step`] with the sender's account of its packets, and whether the
     /// stream is held back because the peer doesn't answer. `aimd` judges the line by
-    /// them, and no balancer grows while the packets sent fall short of the target.
+    /// them, and no balancer grows while the packets sent fall short of the target or
+    /// the stream is held back.
     pub fn step_with_delivery(
         &mut self,
         input: &BalancerInput,
@@ -173,8 +174,8 @@ impl BalancerRunner {
     }
 
     /// The last target that the stream filled, or the current one where that is less:
-    /// the rate to leave standby with. A raised target counts once the stream has
-    /// filled it for 300 ms. Until a stream fills any, the one it started at stands in.
+    /// the rate to leave standby with. A target counts once the stream has filled it, or
+    /// a higher one, for 300 ms. Until a stream fills any, the one it started at stands in.
     /// A transport without a `Delivery` account can't tell, so there every target counts.
     #[must_use]
     pub const fn proven_bps(&self) -> i32 {

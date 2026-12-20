@@ -114,9 +114,10 @@ almost no bitrate, so the target climbs to rates nobody tried, and the returning
 overruns the line. Here an increase also needs a stream that sent at least three quarters of
 the handed-out target over the last 600 ms ([`src/fill.rs`](src/fill.rs)). The runner counts
 the sent packets of the `Delivery` account for it. The sampled send rate won't do: every
-reader of the socket's statistics starts it over. Time in which the stream is held back
-doesn't count. An encoder that stays somewhat below its target keeps the growth it had.
-Without a `Delivery` account the check is off. `aimd` grows under the same condition.
+reader of the socket's statistics starts it over. Nothing grows while the stream is held
+back, and that time doesn't count afterwards. An encoder that stays somewhat below its
+target keeps the growth it had. Without a `Delivery` account the check is off. `aimd` grows
+under the same condition.
 [`tests/dark_picture.rs`](tests/dark_picture.rs) covers both.
 
 Two structural notes that are *not* behaviour changes:
@@ -167,8 +168,8 @@ zero and the first in-flight packets would cut the seeded rate. Fixed ignores th
 seed. [`tests/standby_seed.rs`](tests/standby_seed.rs) covers it.
 
 `proven_bps` is the seed to save: the last target that the stream filled, or the current
-one where that is less. A raised target counts once the stream has filled it for 300 ms.
-Until a stream fills any, the rate it started at stands in.
+one where that is less. A target counts once the stream has filled it, or a higher one,
+for 300 ms. Until a stream fills any, the rate it started at stands in.
 
 ## Clock
 

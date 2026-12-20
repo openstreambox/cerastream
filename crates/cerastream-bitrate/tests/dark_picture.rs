@@ -449,3 +449,45 @@ fn a_transport_without_measurements_grows_on() {
         assert_eq!(target, Some(CEILING), "{balancer:?}");
     }
 }
+
+/// Nothing is sent while the media is held back, so the window of before stays full.
+#[test]
+fn the_target_does_not_grow_while_the_media_is_held_back() {
+    for balancer in MEASURING {
+        for share in [0.8, PICTURE] {
+            let mut stream = Stream::new(balancer, 4_000.0).starting_at(3_000_000);
+            stream.picture(2_000, share);
+            let before = stream.target;
+            stream.held = true;
+            let held = increases(before, &stream.run(UNNOTICED_MS, |_| 0.0));
+            stream.held = false;
+            assert_eq!(held, [], "{balancer:?} from {before}");
+            let back = stream.picture(1_000, RETURN);
+            assert!(lowest(&back) > FLOOR, "{balancer:?}: fell to the floor");
+        }
+    }
+}
+
+/// With increases closer together than a target takes to prove itself, the ones before
+/// the latest still count.
+#[test]
+fn quick_increases_do_not_put_off_the_proof() {
+    for balancer in MEASURING {
+        for interval in [100, 200, 280] {
+            let mut cfg = Config {
+                balancer,
+                min_bitrate: FLOOR / 1_000,
+                max_bitrate: CEILING / 1_000,
+                ..Config::default()
+            };
+            cfg.adaptive.incr_interval = interval;
+            cfg.aimd.incr_interval = interval;
+            let mut stream = Stream::new(balancer, 20_000.0);
+            stream.runner = BalancerRunner::new(&cfg, None, 2_000, 1_316).expect("runner init");
+            let mut stream = stream.starting_at(3_000_000);
+            stream.picture(1_400, PICTURE);
+            assert!(stream.target > 3_000_000, "{balancer:?}: no growth");
+            flap(&mut stream, &format!("{balancer:?}, every {interval} ms"));
+        }
+    }
+}
