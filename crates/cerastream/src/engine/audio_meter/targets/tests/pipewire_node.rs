@@ -281,3 +281,42 @@ fn stopped_answer_asked_in_the_signals_own_tick_cannot_overrule_it() {
     );
     assert_eq!(opened.borrow().len(), 4, "{opened:?}");
 }
+
+/// A named input whose PipeWire node failed gets a fresh capture on the slow retry
+/// cadence, because only a capture opened after the fault cleared starts the node
+/// again. Its neighbour, running and silent, keeps the capture it has.
+#[test]
+fn a_stopped_pipewire_input_is_reopened_slowly_until_it_runs() {
+    let mut clock = Clock::new();
+    let devices = registry(&[("a-usb", "usbaudio"), ("b-mini", "MINI")], clock.t0);
+    let factory = FakeFactory::default()
+        .with(USB, Card::DigitalSilence)
+        .with(MINI, Card::DigitalSilence);
+    let running = Rc::clone(&factory.node_running);
+    running.borrow_mut().insert(USB.to_string(), false);
+    running.borrow_mut().insert(MINI.to_string(), true);
+    let opened = Rc::clone(&factory.opened);
+    let opens = |device: &str| opened.borrow().iter().filter(|o| *o == device).count();
+    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
+    meter.set_targets(&[target("mic", USB), target("line", MINI)]);
+
+    clock.run(&mut meter, &devices, 300);
+    let failed = opens(USB);
+    assert!((5..=7).contains(&failed), "{failed} opens in 60 s");
+
+    // The fault clears, but the capture that is open stays dead.
+    let mut waited = 0;
+    while opens(USB) == failed {
+        waited += 1;
+        assert!(waited < 75, "never reopened");
+        clock.run(&mut meter, &devices, 1);
+    }
+    running.borrow_mut().insert(USB.to_string(), true);
+    let events = clock.run(&mut meter, &devices, 300);
+    let mut last = events.iter().flat_map(states).filter(|(id, _)| id == "mic");
+    assert_eq!(
+        last.next_back().map(|(_, state)| state),
+        Some(MeterInputState::Quiet)
+    );
+    assert_eq!((opens(USB), opens(MINI)), (failed + 1, 1));
+}

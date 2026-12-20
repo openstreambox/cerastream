@@ -318,6 +318,8 @@ delivery probe. With another candidate available, a second silent realization en
 ordinary candidate demotion. When it is the only unchanged candidate, the coordinator
 keeps that second proxy open and reports it unavailable instead of closing and reopening
 it every ten-second re-arm cycle; a later valid level recovers through the same proxy.
+A source node known to be stopped is the exception: only a fresh proxy starts it again,
+so it gets one per cycle (ADR-0007 §10).
 The program branch has the same readiness boundary after a physical return. Registry
 presence authorizes a rebuild, not re-selection: the rebuilt source must push a new
 buffer through the device leg before the actuator may leave sticky silence. This avoids

@@ -52,6 +52,9 @@ pub(super) struct Live<S: MeterSidecar> {
     /// (an answer, or signal). The probe window starts then, see
     /// [`NODE_ANSWER_WAIT`].
     pub(super) node_answered: Option<Instant>,
+    /// The last answer about the source node said it is stopped (not merely
+    /// unanswered), and no signal has come since.
+    pub(super) node_stopped: bool,
 }
 
 impl<S: MeterSidecar> Live<S> {
@@ -61,6 +64,7 @@ impl<S: MeterSidecar> Live<S> {
         } else {
             self.owning_since = None;
             self.node_answered = None;
+            self.node_stopped = false;
         }
     }
 
@@ -97,6 +101,7 @@ impl<S: MeterSidecar> Live<S> {
             .is_some_and(|signal| now.saturating_duration_since(signal) < SILENT_PROBE_WINDOW);
         if signal || !self.host.is_metering() {
             self.host.set_source_stopped(false);
+            self.node_stopped = false;
             if signal {
                 self.node_answered.get_or_insert(now);
             }
@@ -120,6 +125,7 @@ impl<S: MeterSidecar> Live<S> {
         };
         if node != SourceNode::Unanswered {
             self.node_answered.get_or_insert(now);
+            self.node_stopped = stopped;
         }
         self.host.set_source_stopped(stopped);
     }
@@ -165,6 +171,11 @@ impl<F: SidecarFactory> AudioMeter<F> {
     /// sidecar stalls again (a pipewiresrc that outlived the gap gives one level and
     /// then nothing) it earns a fresh sidecar rather than staying silent for good.
     /// Opens stay bounded by how often the source returns, not by elapsed time.
+    ///
+    /// The exception is a source node known to be stopped. PipeWire does not start
+    /// such a node again under a capture that stays linked to it, so waiting cannot
+    /// bring it back: it gets a fresh sidecar every [`SILENT_RETRY_WINDOW`]. A node
+    /// that runs silently, or whose state is unknown, is never reopened for that.
     pub(super) fn retain_silent_pipewire_candidate(
         &mut self,
         candidates: &[MeterTarget],
@@ -189,8 +200,13 @@ impl<F: SidecarFactory> AudioMeter<F> {
             return false;
         }
         if live.is_untriggered(now) {
-            self.silent_retained_since.get_or_insert(now);
+            let since = *self.silent_retained_since.get_or_insert(now);
             live.host.note_sidecar_unavailable();
+            if live.node_stopped && now.saturating_duration_since(since) >= SILENT_RETRY_WINDOW {
+                self.silent_retained_since = None;
+                self.retire_live(now);
+                return false;
+            }
             return true;
         }
         self.silent_retained_since = None;

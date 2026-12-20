@@ -95,7 +95,8 @@ impl<S: MeterSidecar> Capture<S> {
 
     /// Advance the live sidecar one tick and judge its delivery. `true` asks for a
     /// fresh realization: once for a silent PipeWire node, every retry window for a
-    /// silent ALSA card. Never a substitute card.
+    /// silent ALSA card or a PipeWire node known to be stopped. Never a substitute
+    /// card.
     fn poll(&mut self, target: &MeterTarget, now: Instant) -> bool {
         let Some(live) = self.live.as_mut() else {
             return false;
@@ -125,8 +126,18 @@ impl<S: MeterSidecar> Capture<S> {
         self.silent = true;
         self.reading = None;
         let retry = match self.backend {
+            AudioBackend::Pipewire
+                if self.pipewire_retried.as_deref() != Some(target.capture_target.as_str()) =>
+            {
+                true
+            }
+            // Only a fresh capture starts a stopped node again.
+            AudioBackend::Pipewire if live.node_stopped => {
+                *self.retry_at.get_or_insert(now + SILENT_RETRY_WINDOW) <= now
+            }
             AudioBackend::Pipewire => {
-                self.pipewire_retried.as_deref() != Some(target.capture_target.as_str())
+                self.retry_at = None;
+                false
             }
             AudioBackend::Alsa => *self.retry_at.get_or_insert(now + SILENT_RETRY_WINDOW) <= now,
         };
@@ -433,6 +444,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                     route: CaptureRoute::new(backend, target),
                     owning_since: None,
                     node_answered: None,
+                    node_stopped: false,
                 });
             }
             Err(failed) => {

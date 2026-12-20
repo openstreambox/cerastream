@@ -272,6 +272,7 @@ async fn non_mix_meter_bridge_keeps_program_hydration_when_the_idle_sidecar_erro
             route: CaptureRoute::new(backend, &MeterTarget::opaque(USB.to_owned())),
             owning_since: None,
             node_answered: None,
+            node_stopped: false,
         });
         let now = Instant::now();
         meter

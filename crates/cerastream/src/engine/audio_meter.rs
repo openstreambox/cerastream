@@ -732,6 +732,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             route: CaptureRoute::new(self.backend, target),
             owning_since: None,
             node_answered: None,
+            node_stopped: false,
         })
     }
 
@@ -944,6 +945,73 @@ mod tests {
         );
         drop(meter);
         assert_eq!(instances.get(), 0);
+    }
+
+    /// A sole input whose PipeWire node failed gets a fresh capture on a slow
+    /// cadence: only a capture opened after the fault cleared starts the node again.
+    #[test]
+    fn a_stopped_sole_pipewire_source_is_reopened_slowly_until_it_runs() {
+        const HDMI: &str = "hw:CARD=hdmirx";
+        let t0 = Instant::now();
+        let registry = registry(&[("audio0", "hdmirx")], t0);
+        let factory = FakeFactory::default().with(HDMI, Card::DigitalSilence);
+        let running = Rc::clone(&factory.node_running);
+        running.borrow_mut().insert(HDMI.into(), false);
+        let instances = Rc::clone(&factory.live_instances);
+        let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+
+        let mut at = t0;
+        let mut states = Vec::new();
+        for _ in 0..300 {
+            states.extend(meter.tick(&registry, at));
+            assert!(instances.get() <= 1);
+            at += TICK;
+        }
+        assert!(!states.is_empty() && states.iter().all(is_unavailable));
+        // The first capture and its one retry, then one every 10 s plus a probe window.
+        let failed = opened.borrow().len();
+        assert!((5..=7).contains(&failed), "{failed} opens in 60 s");
+
+        // The fault clears, but the capture that is open stays dead.
+        while opened.borrow().len() == failed {
+            assert!(at < t0 + Duration::from_secs(75), "never reopened");
+            assert!(meter.tick(&registry, at).iter().all(is_unavailable));
+            at += TICK;
+        }
+        running.borrow_mut().insert(HDMI.into(), true);
+        let mut levels = Vec::new();
+        for _ in 0..300 {
+            levels.extend(meter.tick(&registry, at));
+            at += TICK;
+        }
+        assert!(!levels.is_empty() && !levels.iter().any(is_unavailable));
+        assert_eq!(opened.borrow().len(), failed + 1);
+    }
+
+    /// Silence alone never costs a source its capture: one that runs, or whose node
+    /// nothing is known about, keeps it.
+    #[test]
+    fn a_silent_sole_pipewire_source_that_is_not_stopped_is_never_reopened() {
+        const HDMI: &str = "hw:CARD=hdmirx";
+        for (node, card, opens) in [
+            (Some(true), Card::DigitalSilence, 1),
+            (None, Card::DigitalSilence, 1),
+            // No buffer at all: the one fresh capture, then it stays open.
+            (Some(true), Card::NeverTriggers, 2),
+            (None, Card::NeverTriggers, 2),
+        ] {
+            let t0 = Instant::now();
+            let registry = registry(&[("audio0", "hdmirx")], t0);
+            let factory = FakeFactory::default().with(HDMI, card);
+            if let Some(runs) = node {
+                factory.node_running.borrow_mut().insert(HDMI.into(), runs);
+            }
+            let (mut meter, opened) = meter_with_backend(factory, AudioBackend::Pipewire);
+            for tick in 0..600 {
+                meter.tick(&registry, t0 + TICK * tick);
+            }
+            assert_eq!(opened.borrow().len(), opens, "node running: {node:?}");
+        }
     }
 
     /// What a fake ALSA card hands back per poll: nothing at all, the exact

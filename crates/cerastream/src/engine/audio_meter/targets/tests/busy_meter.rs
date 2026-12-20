@@ -347,6 +347,7 @@ fn open_capture(engine: &Engine, device: &str, rms: f64, release: Release) {
         route: CaptureRoute::new(AudioBackend::Alsa, &MeterTarget::opaque(device.to_owned())),
         owning_since: None,
         node_answered: None,
+        node_stopped: false,
     });
 }
 

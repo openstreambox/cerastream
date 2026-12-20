@@ -474,8 +474,11 @@ answer, or one from the signal's own tick (which asks before it reads levels),
 does not come back once the signal fades. A running node that is silent keeps
 its level (after its first answer, normally tens of milliseconds), an unknown
 answer (including a query killed at its bound) counts every delivery, and the
-source meters again once its node runs. The per-input targets of §14 apply the
-same check.
+source meters again once its node runs. PipeWire does not start a failed node
+again under a capture that stays linked to it, so a capture kept open after its
+retry is replaced every `SILENT_RETRY_WINDOW` for as long as its node is known to
+be stopped. A node that runs silently, or whose state is unknown, keeps its
+capture. The per-input targets of §14 apply the same rules.
 
 Three properties keep this amendment inside the FSM contract above rather than
 beside it:
@@ -785,7 +788,8 @@ running engine advertises `audio-idle-input-meters`.
   lists exactly the targets reading `level` or `quiet`.
 - **Recovery is bounded.** A silent ALSA card is re-realized once per §10 retry
   window (10 s); a silent PipeWire node gets one fresh realization (§5.1) and then
-  stays open. A failed open whose release is confirmed is retried every 2 s, and the
+  stays open, unless the node is known to be stopped, which is re-realized once per
+  retry window too. A failed open whose release is confirmed is retried every 2 s, and the
   sidecar it realized is retired through the §5.1 quarantine, never dropped. Release
   failure history follows the selected endpoint and backend across native address
   changes; it cannot delay a different card that reuses an address after verified

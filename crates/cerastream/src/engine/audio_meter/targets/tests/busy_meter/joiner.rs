@@ -79,6 +79,7 @@ fn install_card(
         route: CaptureRoute::new(backend, &target),
         owning_since: None,
         node_answered: None,
+        node_stopped: false,
     });
     tick_at(engine, now);
     pipeline
