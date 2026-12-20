@@ -15,6 +15,8 @@ const BOUND: Duration = Duration::from_secs(3);
 
 #[path = "capture_live_ingest_eos.rs"]
 mod ingest;
+#[path = "capture_live_ingest_stall.rs"]
+mod ingest_stall;
 #[path = "capture_live_stop_eos.rs"]
 mod stop;
 

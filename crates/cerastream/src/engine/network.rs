@@ -29,7 +29,7 @@ mod declared;
 type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
 
-fn decode_path(
+pub(super) fn decode_path(
     plan: PlatformPlan,
 ) -> (
     &'static str,
@@ -137,7 +137,7 @@ pub(crate) fn network_source_elements(
     network_source_elements_with(kind, "decodebin")
 }
 
-fn network_source_elements_with(
+pub(super) fn network_source_elements_with(
     kind: &InputKind,
     srt_demux: &str,
 ) -> Result<(gst::Element, gst::Element), EngineError> {
@@ -241,10 +241,15 @@ pub(crate) fn build_network_video_branch(
 }
 
 /// Splice the embedded-audio encode chain into the program mux when a network
-/// source's audio pad appears: `(decode when compressed →) audioconvert →
+/// source's audio pad appears: `(decode when compressed →) queue → audioconvert →
 /// audioresample → capsfilter → level → a_delay → encoder → parser → mpegtsmux.sink_%d`. Built
 /// lazily on pad-added so a video-only publish never leaves the mux a stalled,
 /// buffer-less audio request pad. Returns the mux request sink pad.
+///
+/// The queue keeps the demuxer's only thread out of the mux. After the feed
+/// pauses, sound comes back ahead of the picture the demuxer still holds. Without
+/// the queue that thread waits in the mux for a picture only it can deliver, and
+/// a stop cannot get its EOS into the source either.
 ///
 /// The `level` tap is the ADR-0007 §13 `Active` meter source, and it is not optional
 /// here: `meter_mode_for` resolves an ingest start to [`MeterMode::ProgramAudio`],
@@ -270,7 +275,7 @@ pub(crate) fn attach_embedded_audio(
     )
 }
 
-fn attach_embedded_audio_with(
+pub(super) fn attach_embedded_audio_with(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     branch: &NetworkAudioBranch,
@@ -281,6 +286,13 @@ fn attach_embedded_audio_with(
     if pipeline.by_name("a_in_embedded_switch").is_some() {
         return super::audio_mix::attach_embedded_mix_audio(pipeline, src_pad, link_pad);
     }
+    let queue = make("queue")?;
+    queue
+        .set_property_checked("max-size-time", 10_000_000_000u64)
+        .map_err(property_error)?;
+    queue
+        .set_property_checked("max-size-buffers", 1000u32)
+        .map_err(property_error)?;
     let convert = make("audioconvert")?;
     let resample = make("audioresample")?;
     let capsfilter = make("capsfilter")?;
@@ -297,6 +309,8 @@ fn attach_embedded_audio_with(
     let encoder = make(branch.encoder)?;
     let parser = make(branch.parser)?;
 
+    // The queue goes last: a second track stops at the fixed names above it,
+    // before its queue can start a thread.
     for e in [
         &convert,
         &resample,
@@ -305,6 +319,7 @@ fn attach_embedded_audio_with(
         &a_delay,
         &encoder,
         &parser,
+        &queue,
     ] {
         pipeline
             .add(e)
@@ -312,6 +327,7 @@ fn attach_embedded_audio_with(
         e.sync_state_with_parent()
             .map_err(|err| EngineError::Internal(format!("sync embedded audio element: {err}")))?;
     }
+    link(&queue, &convert)?;
     link(&convert, &resample)?;
     link(&resample, &capsfilter)?;
     link(&capsfilter, &level)?;
@@ -330,9 +346,9 @@ fn attach_embedded_audio_with(
         .link(&mux_sink)
         .map_err(|e| EngineError::Internal(format!("link embedded audio into mux: {e}")))?;
 
-    let head_sink = convert
+    let head_sink = queue
         .static_pad("sink")
-        .ok_or_else(|| EngineError::Internal("audioconvert has no sink pad".to_string()))?;
+        .ok_or_else(|| EngineError::Internal("audio queue has no sink pad".to_string()))?;
     link_pad(pipeline, src_pad, &head_sink)?;
     Ok(mux_sink)
 }
