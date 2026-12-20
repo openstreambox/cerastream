@@ -306,6 +306,7 @@ struct Feed {
     paused: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
     publisher: gst::Pipeline,
+    sender: Option<thread::JoinHandle<()>>,
     port: u16,
 }
 
@@ -334,7 +335,7 @@ impl Feed {
         let hold = Arc::clone(&paused);
         let held = Arc::new(AtomicBool::new(false));
         let holding = Arc::clone(&held);
-        thread::spawn(move || {
+        let sender = Some(thread::spawn(move || {
             let mut start = Instant::now();
             for (at, data) in recording {
                 while hold.load(Ordering::Relaxed) {
@@ -349,11 +350,12 @@ impl Feed {
                     return;
                 }
             }
-        });
+        }));
         Self {
             paused,
             held,
             publisher,
+            sender,
             port,
         }
     }
@@ -375,7 +377,12 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
+        // A stopped publisher refuses the next packet, which ends the sender.
         let _ = self.publisher.set_state(gst::State::Null);
+        self.resume();
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.join();
+        }
     }
 }
 
