@@ -26,6 +26,7 @@ use super::super::{AudioMeter, SidecarFactory};
 mod hydration;
 mod lease;
 mod ownership;
+mod pipewire_node;
 mod release;
 mod session;
 
@@ -788,91 +789,6 @@ fn a_quiet_input_that_delivers_reads_quiet_never_no_signal() {
 
     expect_states(&events, &[("mic", MeterInputState::Quiet)]);
     assert_eq!(inputs(last_targets_event(&events)), ["mic"]);
-}
-
-/// A named PipeWire input whose node never started (suspended or in error) still
-/// receives zero-filled buffers through the `pipewire.dummy` group. It reads
-/// `no_signal`, not `quiet`, and reads quiet again once its node runs.
-#[test]
-fn a_pipewire_input_whose_node_never_started_reads_no_signal_not_quiet() {
-    let mut clock = Clock::new();
-    let devices = registry(&[("a-usb", "usbaudio")], clock.t0);
-    let factory = FakeFactory::default().with(USB, Card::DigitalSilence);
-    let running = Rc::clone(&factory.node_running);
-    running.borrow_mut().insert(USB.to_string(), false);
-    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
-    meter.set_targets(&[target("mic", USB)]);
-
-    let events = clock.run(&mut meter, &devices, 60);
-    expect_states(&events, &[("mic", MeterInputState::NoSignal)]);
-
-    running.borrow_mut().insert(USB.to_string(), true);
-    let events = clock.run(&mut meter, &devices, 75);
-    expect_states(&events, &[("mic", MeterInputState::Quiet)]);
-}
-
-/// Review finding: four named PipeWire inputs whose nodes never started share one
-/// node-state query in flight, and each answer takes half a second. Every input
-/// still reads `no_signal` (none is starved of an answer while its zero-filled
-/// buffers count as quiet), and every one reads quiet again once its node runs.
-#[test]
-fn every_stopped_pipewire_input_reads_no_signal_with_a_slow_shared_probe() {
-    let mut clock = Clock::new();
-    let devices = registry(
-        &[
-            ("a-usb", "usbaudio"),
-            ("b-mini", "MINI"),
-            ("c-codec", "es8316"),
-            ("d-hdmi", "HDMIIN"),
-        ],
-        clock.t0,
-    );
-    let mut factory = FakeFactory::default();
-    for device in [USB, MINI, CODEC, HDMI] {
-        factory = factory.with(device, Card::DigitalSilence);
-        factory
-            .node_running
-            .borrow_mut()
-            .insert(device.to_string(), false);
-    }
-    let (factory, asked) = factory.with_node_delay(Duration::from_millis(500));
-    let running = Rc::clone(&factory.node_running);
-    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
-    meter.set_targets(&[
-        target("a", USB),
-        target("b", MINI),
-        target("c", CODEC),
-        target("d", HDMI),
-    ]);
-
-    let events = clock.run(&mut meter, &devices, 60);
-    expect_states(
-        &events,
-        &[
-            ("a", MeterInputState::NoSignal),
-            ("b", MeterInputState::NoSignal),
-            ("c", MeterInputState::NoSignal),
-            ("d", MeterInputState::NoSignal),
-        ],
-    );
-    for device in [USB, MINI, CODEC, HDMI] {
-        assert!(
-            asked.borrow().iter().any(|target| target == device),
-            "{device} never asked: {:?}",
-            asked.borrow()
-        );
-        running.borrow_mut().insert(device.to_string(), true);
-    }
-    let events = clock.run(&mut meter, &devices, 75);
-    expect_states(
-        &events,
-        &[
-            ("a", MeterInputState::Quiet),
-            ("b", MeterInputState::Quiet),
-            ("c", MeterInputState::Quiet),
-            ("d", MeterInputState::Quiet),
-        ],
-    );
 }
 
 #[test]

@@ -67,6 +67,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
         if owner == MeterOwner::Sidecar {
             let silent = level.is_digital_silence();
             if silent && self.source_stopped {
+                self.last_withheld_silence = Some(now);
                 return;
             }
             self.produced_level = true;

@@ -78,6 +78,7 @@ fn install_card(
         host: AudioMeterHost::new(sidecar, None),
         route: CaptureRoute::new(backend, &target),
         owning_since: None,
+        node_answered: None,
     });
     tick_at(engine, now);
     pipeline

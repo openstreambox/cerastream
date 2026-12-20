@@ -30,12 +30,12 @@ use super::SourceNode;
 /// The longest one `pw-dump` may run before it is killed.
 const QUERY_BOUND: Duration = Duration::from_secs(1);
 
-/// How long a stopped or unknown answer stands: about how long a source that
-/// starts waits before its capture is metered again.
+/// How long a stopped or unknown answer goes before it is asked again: about how
+/// long a source that starts waits before its capture is metered again.
 const STOPPED_TTL: Duration = Duration::from_secs(1);
 
-/// How long a running answer stands: how long a silent source that stops can go
-/// unnoticed.
+/// How long a running answer goes before it is asked again: about how long a
+/// silent source that stops can go unnoticed.
 const RUNNING_TTL: Duration = SILENT_RETRY_WINDOW;
 
 /// Answers older than this are dropped, so a long-gone target holds no entry; a
@@ -105,9 +105,10 @@ impl<P: Probe> NodeStates<P> {
         }
     }
 
-    /// What is known of `target`'s node from answers read no earlier than `since`.
-    /// Without a current answer a query is queued, and the state says whether an
-    /// earlier answer of this window stands meanwhile.
+    /// What `target`'s node last read, from answers whose query started no earlier
+    /// than `since`. Every such answer counts from the moment it is collected,
+    /// however long its query took; its age only decides when the next query is
+    /// queued. Without one yet, a query is queued and the state is `Unanswered`.
     pub(super) fn state(&mut self, target: &str, since: Instant, now: Instant) -> SourceNode {
         self.collect(now);
         let answer = self
@@ -115,31 +116,26 @@ impl<P: Probe> NodeStates<P> {
             .get(target)
             .copied()
             .filter(|(at, _)| *at >= since);
-        if let Some((at, running)) = answer {
+        let current = answer.is_some_and(|(at, running)| {
             let ttl = if running == Some(true) {
                 RUNNING_TTL
             } else {
                 STOPPED_TTL
             };
-            if now.saturating_duration_since(at) < ttl {
-                return match running {
-                    Some(true) => SourceNode::Running,
-                    Some(false) => SourceNode::Stopped,
-                    None => SourceNode::Unknown,
-                };
-            }
-        }
-        if self.pending.as_deref() != Some(target) {
+            now.saturating_duration_since(at) < ttl
+        });
+        if !current && self.pending.as_deref() != Some(target) {
             self.waiting
                 .entry(target.to_owned())
                 .and_modify(|(_, asked)| *asked = now)
                 .or_insert((now, now));
+            self.dispatch(now);
         }
-        self.dispatch(now);
-        if answer.is_some() {
-            SourceNode::Refreshing
-        } else {
-            SourceNode::Unanswered
+        match answer {
+            None => SourceNode::Unanswered,
+            Some((_, Some(true))) => SourceNode::Running,
+            Some((_, Some(false))) => SourceNode::Stopped,
+            Some((_, None)) => SourceNode::Unknown,
         }
     }
 
@@ -433,15 +429,56 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_answer_is_refreshed_not_returned() {
+    fn an_expired_answer_stands_while_it_is_asked_again() {
         let t0 = Instant::now();
         let mut states = delayed(&[(HDMI, false)], STEP);
         states.state(HDMI, t0, t0);
         assert_eq!(states.state(HDMI, t0, t0 + STEP), SourceNode::Stopped);
         let expired = t0 + STOPPED_TTL;
-        assert_eq!(states.state(HDMI, t0, expired), SourceNode::Refreshing);
+        states.probe.states.borrow_mut().insert(HDMI.into(), true);
+        assert_eq!(states.state(HDMI, t0, expired), SourceNode::Stopped);
         assert_eq!(states.pending.as_deref(), Some(HDMI));
-        assert_eq!(states.state(HDMI, t0, expired + STEP), SourceNode::Stopped);
+        assert_eq!(states.state(HDMI, t0, expired + STEP), SourceNode::Running);
+    }
+
+    /// Fix-check finding: a query that ran into the kill bound came back already
+    /// older than the unknown TTL, so it never counted and the capture's silence
+    /// stayed held back. Each timed-out query must read unknown.
+    #[test]
+    fn a_query_that_times_out_reads_unknown_every_time() {
+        let t0 = Instant::now();
+        // No state for the target: the probe answers unknown, after the full bound.
+        let mut states = delayed(&[], QUERY_BOUND);
+        assert_eq!(states.state(HDMI, t0, t0), SourceNode::Unanswered);
+        for step in 1..40u32 {
+            let now = t0 + QUERY_BOUND + STEP * step;
+            assert_eq!(states.state(HDMI, t0, now), SourceNode::Unknown, "{step}");
+        }
+        assert!(states.probe.asked.borrow().len() >= 4);
+    }
+
+    /// Fix-check finding: a stopped answer whose query took 900 ms was collected
+    /// at the stopped TTL and never replaced a running verdict.
+    #[test]
+    fn a_slow_stopped_answer_replaces_a_running_one() {
+        let t0 = Instant::now();
+        let mut states = delayed(&[(HDMI, true)], Duration::from_millis(900));
+        let mut seen = Vec::new();
+        for step in 0..100u32 {
+            if step == 10 {
+                states.probe.states.borrow_mut().insert(HDMI.into(), false);
+            }
+            seen.push(states.state(HDMI, t0, t0 + STEP * step));
+        }
+        assert_eq!(seen[5], SourceNode::Running);
+        let stopped = seen.iter().position(|state| *state == SourceNode::Stopped);
+        let stopped = stopped.unwrap_or_else(|| panic!("never stopped: {seen:?}"));
+        // The running answer is asked again after RUNNING_TTL (50 steps) and read
+        // within one query (5 steps).
+        assert!(stopped <= 56, "stopped only at step {stopped}");
+        assert!(seen[stopped..]
+            .iter()
+            .all(|state| *state == SourceNode::Stopped));
     }
 
     #[test]

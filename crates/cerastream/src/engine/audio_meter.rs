@@ -98,8 +98,6 @@ pub(super) enum SourceNode {
     Unknown,
     /// No answer yet in this window: silence waits for the first one.
     Unanswered,
-    /// Answered in this window and being asked again: the last answer stands.
-    Refreshing,
 }
 
 /// The production factory: the live backend-specific gst meter sidecar.
@@ -733,6 +731,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
             host: AudioMeterHost::new(sidecar, target.identity.clone()),
             route: CaptureRoute::new(self.backend, target),
             owning_since: None,
+            node_answered: None,
         })
     }
 
@@ -960,6 +959,8 @@ mod tests {
         Quiet,
         /// Delivers zero-filled buffers: every channel at the `-inf` floor.
         DigitalSilence,
+        /// This many levels with signal, then zero-filled buffers.
+        SignalThenSilence(u32),
         StaleAfterReopen,
         ReadyOnSecondRealization,
         RecoversAfterLongPause,
@@ -981,6 +982,7 @@ mod tests {
         reopened: bool,
         live_instances: Rc<Cell<usize>>,
         delivered_once: bool,
+        signal_levels: u32,
     }
 
     impl MeterSidecar for FakeSidecar {
@@ -1018,7 +1020,11 @@ mod tests {
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
                 Card::Quiet => Some(AudioLevel::new(0, vec![-72.0, -73.0], vec![-66.0, -67.0])),
-                Card::DigitalSilence => Some(AudioLevel::new(
+                Card::SignalThenSilence(levels) if self.signal_levels < levels => {
+                    self.signal_levels += 1;
+                    Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))
+                }
+                Card::DigitalSilence | Card::SignalThenSilence(_) => Some(AudioLevel::new(
                     0,
                     vec![f64::NEG_INFINITY; 2],
                     vec![f64::NEG_INFINITY; 2],
@@ -1118,6 +1124,7 @@ mod tests {
                 reopened: false,
                 live_instances: Rc::clone(&self.live_instances),
                 delivered_once: false,
+                signal_levels: 0,
             })
         }
 

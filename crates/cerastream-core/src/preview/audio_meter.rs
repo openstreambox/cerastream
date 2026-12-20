@@ -60,6 +60,8 @@ pub struct AudioMeterHost<S: MeterSidecar> {
     /// node that never started). Zero-filled buffers its driver still clocks through
     /// are then neither published nor counted as deliveries; a real sample still is.
     pub(super) source_stopped: bool,
+    /// The most recent digitally silent reading dropped because of `source_stopped`.
+    pub(super) last_withheld_silence: Option<Instant>,
     /// The `unavailable` reason an in-flight `FailStart` dictates for the next
     /// emit within the same drive (e.g. a `device_busy` release timeout), cleared
     /// after it is consumed.
@@ -88,6 +90,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             last_sidecar_delivery: None,
             last_sidecar_signal: None,
             source_stopped: false,
+            last_withheld_silence: None,
             fail_reason: None,
             streaming_watchdog: None,
         }
@@ -118,6 +121,7 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
             last_sidecar_delivery: None,
             last_sidecar_signal: None,
             source_stopped: false,
+            last_withheld_silence: None,
             fail_reason: None,
             streaming_watchdog: None,
         }
@@ -201,6 +205,14 @@ impl<S: MeterSidecar> AudioMeterHost<S> {
     /// delivery confirmation alive.
     pub fn set_source_stopped(&mut self, stopped: bool) {
         self.source_stopped = stopped;
+    }
+
+    /// The most recent digitally silent reading dropped under
+    /// [`Self::set_source_stopped`]. It tells a capture whose buffers were held
+    /// back from one that received none.
+    #[must_use]
+    pub fn last_withheld_silence(&self) -> Option<Instant> {
+        self.last_withheld_silence
     }
 
     /// The stable device identity (`stable_id`) the meter reports as its source.

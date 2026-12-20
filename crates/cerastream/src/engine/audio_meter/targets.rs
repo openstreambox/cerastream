@@ -432,6 +432,7 @@ impl<F: SidecarFactory> AudioMeter<F> {
                     host: AudioMeterHost::new(sidecar, target.identity.clone()),
                     route: CaptureRoute::new(backend, target),
                     owning_since: None,
+                    node_answered: None,
                 });
             }
             Err(failed) => {

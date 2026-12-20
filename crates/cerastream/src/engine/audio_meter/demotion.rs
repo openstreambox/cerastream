@@ -22,6 +22,13 @@ use super::{AudioMeter, SidecarFactory, SourceNode};
 /// meter settle on a working card within a couple of seconds of boot or hotplug.
 pub(super) const SILENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
+/// The longest a PipeWire capture's probe window waits for the first answer about
+/// its source node. Until that answer its silence is held back, so the window
+/// starts only then; the bound covers several inputs queued behind a slow
+/// `pw-dump` (one query at a time, each killed after a second) and keeps a
+/// capture that is never answered from waiting for good.
+pub(super) const NODE_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
 /// How long the meter stays parked once EVERY candidate has been demoted, before it
 /// re-probes them all. Bounds the open/close churn of a board whose only audio card
 /// is switched off, while still picking that card up on its own once it is switched
@@ -41,6 +48,10 @@ pub(super) struct Live<S: MeterSidecar> {
     /// owning the handle counts toward [`SILENT_PROBE_WINDOW`] — time spent
     /// streaming or mid-handoff was never this device's chance to deliver a sample.
     pub(super) owning_since: Option<Instant>,
+    /// When this owner window first learned whether its PipeWire source node runs
+    /// (an answer, or signal). The probe window starts then, see
+    /// [`NODE_ANSWER_WAIT`].
+    pub(super) node_answered: Option<Instant>,
 }
 
 impl<S: MeterSidecar> Live<S> {
@@ -49,6 +60,7 @@ impl<S: MeterSidecar> Live<S> {
             self.owning_since.get_or_insert(now);
         } else {
             self.owning_since = None;
+            self.node_answered = None;
         }
     }
 
@@ -65,8 +77,9 @@ impl<S: MeterSidecar> Live<S> {
     /// owner window began is used, so a capture is judged by its own node, not a
     /// namesake from before a reconnect. Until that first answer its silence is
     /// held back (signal never is), so a fresh capture of a stopped node never
-    /// counts a buffer; recent signal proves the node runs and needs no question;
-    /// while an answer is refreshed the last one stands.
+    /// counts a buffer, and its probe window waits for that answer (bounded by
+    /// [`NODE_ANSWER_WAIT`]). Recent signal proves the node runs and needs no
+    /// question; once it fades, that proof stands until the next answer.
     pub(super) fn check_pipewire_source<F: SidecarFactory>(
         &mut self,
         factory: &mut F,
@@ -81,28 +94,56 @@ impl<S: MeterSidecar> Live<S> {
         });
         if signal || !self.host.is_metering() {
             self.host.set_source_stopped(false);
+            if signal {
+                self.node_answered.get_or_insert(now);
+            }
             return;
         }
         // Only evidence read during this owner window counts: an answer from
         // before it may describe a node that has since gone and come back.
         let since = self.owning_since.unwrap_or(now);
-        match factory.pipewire_source_node(&self.route.capture_target, since, now) {
-            SourceNode::Running | SourceNode::Unknown => self.host.set_source_stopped(false),
-            SourceNode::Stopped | SourceNode::Unanswered => self.host.set_source_stopped(true),
-            SourceNode::Refreshing => {}
+        let node = factory.pipewire_source_node(&self.route.capture_target, since, now);
+        let stopped = match node {
+            SourceNode::Stopped => true,
+            // Signal earlier in this window already showed the node running, which
+            // stands until an answer replaces it.
+            SourceNode::Unanswered => self.node_answered.is_none(),
+            SourceNode::Running | SourceNode::Unknown => false,
+        };
+        if node != SourceNode::Unanswered {
+            self.node_answered.get_or_insert(now);
         }
+        self.host.set_source_stopped(stopped);
     }
 
     /// The card has held the handle for the whole probe window without a delivery.
+    ///
+    /// A PipeWire capture's window starts once its source node is first answered
+    /// (at most [`NODE_ANSWER_WAIT`] into the owner window): until then its silence
+    /// is held back for want of evidence, which is not a failure to deliver. A
+    /// capture that received no buffer at all has nothing held back, so its window
+    /// starts with its ownership like any other card's.
     pub(super) fn is_untriggered(&self, now: Instant) -> bool {
         let Some(owning_since) = self.owning_since else {
             return false;
+        };
+        let withheld = self
+            .host
+            .last_withheld_silence()
+            .is_some_and(|withheld| withheld >= owning_since);
+        let window_start = if withheld {
+            let bound = owning_since + NODE_ANSWER_WAIT;
+            self.node_answered
+                .map_or(bound, |answered| answered.min(bound))
+        } else {
+            owning_since
         };
         let delivery_floor = self
             .host
             .last_sidecar_delivery()
             .filter(|delivered| *delivered >= owning_since)
-            .unwrap_or(owning_since);
+            .unwrap_or(owning_since)
+            .max(window_start);
         now.saturating_duration_since(delivery_floor) >= SILENT_PROBE_WINDOW
     }
 }
