@@ -15,6 +15,8 @@
 //!   first one can have had an effect.
 //! - **An interruption** shows as no answer at all. It says nothing about the line,
 //!   so the rate stays, and neither the backlog nor its repairs count afterwards.
+//!   The same goes for a pause of the input, which leaves the line empty and ends
+//!   with a burst.
 
 use std::collections::VecDeque;
 
@@ -49,6 +51,8 @@ const LATE_MIN_MARGIN_MS: f64 = 100.0;
 
 /// Silence beyond the round trip that counts as an interruption.
 const SILENT_AFTER_MS: f64 = 200.0;
+/// Having nothing on the way for this long counts as one as well.
+const IDLE_AFTER_MS: u64 = 200;
 /// A longer break between two steps is one too.
 const STEP_GAP_MS: u64 = 200;
 /// How long the backlog of an interruption may take to drain before it counts. It
@@ -151,6 +155,13 @@ struct Alive {
     loss: i64,
 }
 
+/// When packets were last on the way, and the count of the delivered then.
+#[derive(Debug, Clone, Copy)]
+struct Busy {
+    at: u64,
+    acked: u64,
+}
+
 /// The last cut, and the state it was made in.
 #[derive(Debug, Clone, Copy)]
 struct Cut {
@@ -185,6 +196,7 @@ pub struct Aimd {
     last_step: Option<u64>,
     /// The last sign of life.
     alive: Option<Alive>,
+    busy: Option<Busy>,
     interrupted: Option<u64>,
     draining: bool,
     congested_since: Option<u64>,
@@ -226,6 +238,7 @@ impl Aimd {
 
             last_step: None,
             alive: None,
+            busy: None,
             interrupted: None,
             draining: false,
             congested_since: None,
@@ -288,10 +301,12 @@ impl Aimd {
             // Another socket, and maybe another route.
             self.floor.clear();
             self.alive = None;
+            self.busy = None;
         }
         let paused = last_step.is_some_and(|last| now.saturating_sub(last) > STEP_GAP_MS);
         let silent = self.is_silent(input, delivery);
-        if replaced || paused || silent || held {
+        let idle = self.is_idle(input, delivery);
+        if replaced || paused || silent || idle || held {
             self.interrupt(now);
             return self.output(input, self.base_ms(), 0.0, 0.0);
         }
@@ -386,6 +401,25 @@ impl Aimd {
         };
         self.alive = Some(alive);
         now.saturating_sub(alive.at) as f64 > input.rtt + SILENT_AFTER_MS
+    }
+
+    /// Whether there has been nothing to send for a while. A burst that follows waits
+    /// for its turn in the socket, and the delivery of the pause would set the cut.
+    fn is_idle(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) -> bool {
+        let Some(d) = delivery else {
+            return false;
+        };
+        let now = input.timestamp;
+        let waiting = input.buffer_size > 0 || d.oldest_unacked_ms > 0 || d.backlog_ms > 0;
+        let busy = match self.busy {
+            Some(busy) if !waiting && d.acked_pkts <= busy.acked => busy,
+            last => Busy {
+                at: now,
+                acked: last.map_or(0, |busy| busy.acked).max(d.acked_pkts),
+            },
+        };
+        self.busy = Some(busy);
+        now.saturating_sub(busy.at) > IDLE_AFTER_MS
     }
 
     fn remember(&mut self, input: &BalancerInput, delivery: Option<&Delivery>) {

@@ -243,6 +243,48 @@ fn an_interruption_says_nothing_about_the_line() {
     }
 }
 
+/// Nothing to send for two seconds, then `burst_ms` of media at once.
+fn resume_after_a_pause(line: &mut Line, burst_ms: f64) {
+    let rate = line.rate;
+    line.rate = 0.0;
+    line.queue_bits = 0.0;
+    for _ in 0..100 {
+        line.input.rtt = line.base_rtt;
+        line.input.buffer_size = 0;
+        line.delivery.oldest_unacked_ms = 0;
+        assert_eq!(f64::from(line.control().new_bitrate), rate);
+        line.rate = 0.0;
+    }
+    line.rate = rate;
+    line.queue_bits = rate * burst_ms / 1_000.0;
+}
+
+/// The input paused and returns with a burst. It waits in the socket and is old
+/// before its turn comes, though the line has room.
+#[test]
+fn a_burst_after_a_pause_of_the_input_does_not_cut() {
+    for burst_ms in [600.0, 1_000.0, 2_000.0] {
+        let mut line = Line::new(8_000.0, 60.0);
+        line.run(10_000);
+        resume_after_a_pause(&mut line, burst_ms);
+        let after = line.run_with(8_000, |line| line.input.rtt = line.base_rtt);
+        assert_eq!(lowest(&after), 6_000, "{burst_ms} ms");
+    }
+}
+
+/// A line that got slower during the pause is still noticed.
+#[test]
+fn a_pause_of_the_input_does_not_hide_a_full_line() {
+    let mut line = Line::new(8_000.0, 60.0);
+    line.run(10_000);
+    resume_after_a_pause(&mut line, 500.0);
+    line.capacity = 3_000_000.0;
+    let after = line.run(20_000);
+    assert!(lowest(&after[..75]) < 3_000, "{}", lowest(&after[..75]));
+    let settled = mean(&after[500..]);
+    assert!((2_000.0..3_100.0).contains(&settled), "{settled}");
+}
+
 /// The probes of a held link are answered now and then. It stays an interruption.
 #[test]
 fn an_answered_probe_does_not_end_a_hold() {
