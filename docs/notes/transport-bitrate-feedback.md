@@ -17,7 +17,8 @@ The transcode-session wire is:
    in packets, send rate in Mbps and loss to `LinkStats`. Its conversion supplies
    a millisecond timestamp to `BalancerRunner::step_with_delivery`, with the
    transport's `DeliveryStats` where it keeps them and, separately, whether the egress
-   holds the media back. Only AIMD reads those two.
+   holds the media back. AIMD judges the line by those two. Adaptive only grows by them:
+   like AIMD, it raises no target that the packets sent don't fill.
 4. Each successful tick reads the floor, ceiling and standby flag together from
    `LiveBitrateBounds`. Initial setup and transitions into or out of standby use
    `runner.update_bounds`. Live edits use `runner.retune` so Adaptive and AIMD

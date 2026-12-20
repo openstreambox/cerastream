@@ -760,6 +760,8 @@ fn standby_flap_does_not_sawtooth() {
 #[test]
 fn standby_resumes_at_a_rate_the_stream_has_filled() {
     let mut raised = None;
+    let mut sent_bits = 0.0;
+    let mut since = Instant::now();
     let transport = Arc::new(SimulatedTransport::new(link_at(3_000, 6_000)));
     let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 3_000)));
     let applied = run_loop(
@@ -768,7 +770,20 @@ fn standby_resumes_at_a_rate_the_stream_has_filled() {
         Arc::clone(&bounds),
         |values| {
             let tick = values.len();
-            *transport.stats.lock() = link_at(values[tick - 1], 6_000);
+            // The encoder follows the target of the last tick.
+            let ms = since.elapsed().as_secs_f64() * 1_000.0;
+            since = Instant::now();
+            sent_bits += f64::from(values[tick.saturating_sub(2)]) * ms;
+            let sent_pkts = (sent_bits / 8.0 / PAYLOAD_FULL as f64) as u64;
+            *transport.stats.lock() = TransportStats {
+                delivery: Some(DeliveryStats {
+                    connection: 1,
+                    sent_pkts,
+                    acked_pkts: sent_pkts,
+                    ..DeliveryStats::default()
+                }),
+                ..link_at(values[tick - 1], 6_000)
+            };
             match raised {
                 _ if tick == 1 => bounds.set(BitrateBounds::new(300, 8_000)),
                 None if values[tick - 1] > values[tick - 2] => {

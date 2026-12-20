@@ -62,7 +62,7 @@ Read the relevant [subsystem contract](docs/agents/README.md) before changes.
 | HDMI EDID transactions | [HDMI-RX EDID contract](docs/agents/hdmi-rx-edid-profiles-are-a-transaction-2026-09-05.md) |
 | UVC deliverable modes | [DELIVERABLE MODES (UVC cameras)](docs/agents/deliverable-modes-uvc-cameras.md) |
 | Passthrough | [Same codec](docs/agents/same-codec-passthrough-todo-16.md) |
-| Adaptive RTT / AIMD | [Parity, own AIMD controller](crates/cerastream-bitrate/README.md) |
+| Adaptive RTT / AIMD, growth only on a filled target | [Parity, own AIMD controller](crates/cerastream-bitrate/README.md) |
 | SRT | [Connect timeout](docs/agents/srt-connect-timeout-per-role-srto-conntimeo.md) |
 | Watchdog eligibility during bounded reconnect [EXISTS] | [ADR-0005: supervision](docs/adr/ADR-0005-supervision.md) |
 | Keep Output, rate adaptation and Restore admission | [Failover rate policy](docs/notes/capture-leg-resilience.md#failover_rate_policy) |

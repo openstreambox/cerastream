@@ -45,8 +45,3 @@ pub const AIMD_DEF_INCR_RATE: i32 = 50 * 1000;
 pub const AIMD_DEF_INCR_INTERVAL: i32 = 500;
 
 pub const BITRATE_ROUNDING_BPS: i32 = 100 * 1000;
-
-/// Not from ceracoder: the share of the target a stream has to send for its
-/// deliveries to say something about the target. An encoder stays above it with
-/// a picture, and far below it without one.
-pub const FILLED_FROM: f64 = 0.75;

@@ -65,6 +65,10 @@ To write your own client, implement [docs/adr/schema.md](docs/adr/schema.md);
 With Adaptive or AIMD, editing bitrate limits preserves the controller's
 response to congestion. A higher minimum can still raise the target.
 
+Over SRT, neither raises a target that the encoder doesn't fill, as on a dark picture.
+After a standby the stream resumes at the last rate that it did fill
+([details](crates/cerastream-bitrate/README.md#deliberate-semantic-deviations)).
+
 AIMD keeps the bitrate through a short interruption of the line and cuts it when the
 line is full. Media held back meanwhile goes out paced, with the time it was produced;
 what can no longer arrive in time is dropped

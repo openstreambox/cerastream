@@ -9,6 +9,7 @@ use crate::adaptive::Adaptive;
 use crate::aimd::Aimd;
 use crate::balancer::{Balancer, BalancerInput, BalancerKind, BalancerOutput, Delivery};
 use crate::config::{kbps_to_bps, BalancerConfig, Config};
+use crate::fill::Fill;
 use crate::fixed::Fixed;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +31,7 @@ impl std::error::Error for RunnerError {}
 enum BalancerState {
     Adaptive(Adaptive),
     Fixed(Fixed),
-    Aimd(Box<Aimd>),
+    Aimd(Aimd),
 }
 
 impl BalancerState {
@@ -38,7 +39,7 @@ impl BalancerState {
         match kind {
             BalancerKind::Adaptive => Self::Adaptive(Adaptive::new(config)),
             BalancerKind::Fixed => Self::Fixed(Fixed::new(config)),
-            BalancerKind::Aimd => Self::Aimd(Box::new(Aimd::new(config))),
+            BalancerKind::Aimd => Self::Aimd(Aimd::new(config)),
         }
     }
 
@@ -47,11 +48,12 @@ impl BalancerState {
         input: &BalancerInput,
         delivery: Option<&Delivery>,
         held: bool,
+        filled: bool,
     ) -> BalancerOutput {
         match self {
-            Self::Adaptive(b) => b.step(input),
+            Self::Adaptive(b) => b.step_filled(input, filled),
             Self::Fixed(b) => b.step(input),
-            Self::Aimd(b) => b.step_with_delivery(input, delivery, held),
+            Self::Aimd(b) => b.step_with_delivery(input, delivery, held, filled),
         }
     }
 }
@@ -61,6 +63,7 @@ pub struct BalancerRunner {
     kind: BalancerKind,
     config: BalancerConfig,
     state: BalancerState,
+    fill: Fill,
 }
 
 impl BalancerRunner {
@@ -97,23 +100,28 @@ impl BalancerRunner {
         Ok(Self {
             kind,
             state: BalancerState::new(kind, &config),
+            fill: Fill::new(config.srt_pkt_size, config.max_bitrate),
             config,
         })
     }
 
     pub fn step(&mut self, input: &BalancerInput) -> BalancerOutput {
-        self.state.step(input, None, false)
+        self.step_with_delivery(input, None, false)
     }
 
     /// [`Self::step`] with the sender's account of its packets, and whether the
-    /// stream is held back because the peer doesn't answer. Only `aimd` reads them.
+    /// stream is held back because the peer doesn't answer. `aimd` judges the line by
+    /// them, and no balancer grows while the packets sent fall short of the target.
     pub fn step_with_delivery(
         &mut self,
         input: &BalancerInput,
         delivery: Option<&Delivery>,
         held: bool,
     ) -> BalancerOutput {
-        self.state.step(input, delivery, held)
+        self.fill.observe(input.timestamp, delivery, held);
+        let output = self.state.step(input, delivery, held, self.fill.may_grow());
+        self.fill.hand_out(output.new_bitrate);
+        output
     }
 
     /// Change the limits of a running controller without discarding its
@@ -160,18 +168,17 @@ impl BalancerRunner {
             BalancerState::Aimd(b) => b.resume(seed_bps, ts),
             BalancerState::Fixed(_) => {}
         }
+        let target = seed_bps.map_or(max_bps, |bps| bps.min(max_bps).max(min_bps));
+        self.fill.restart(target);
     }
 
-    /// The last target, or less where the stream did not fill it: what the line is
-    /// known to carry. This is the rate to leave standby with. A transport that
-    /// measures nothing can't tell, so every target counts as filled there.
+    /// The last target that the stream filled, or the current one where that is less:
+    /// the rate to leave standby with. A raised target counts once the stream has
+    /// filled it for 300 ms. Until a stream fills any, the one it started at stands in.
+    /// A transport without a `Delivery` account can't tell, so there every target counts.
     #[must_use]
-    pub fn proven_bps(&self) -> i32 {
-        match &self.state {
-            BalancerState::Adaptive(b) => b.proven_bps(),
-            BalancerState::Aimd(b) => b.proven_bps(),
-            BalancerState::Fixed(_) => self.config.max_bitrate,
-        }
+    pub const fn proven_bps(&self) -> i32 {
+        self.fill.proven_bps()
     }
 
     #[must_use]

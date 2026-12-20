@@ -111,11 +111,13 @@ because it starts from the state those decisions left. The cmocka cases are unch
 **`adaptive`: no increase while the stream does not fill the target.** The C controller
 raises the target on an empty line, whatever the encoder makes of it. A dark picture takes
 almost no bitrate, so the target climbs to rates nobody tried, and the returning picture
-overruns the line. Here an increase also needs a send rate of at least three quarters of the
-target (`FILLED_FROM`), both averaged alike, the target as it was handed out. An encoder
-that stays somewhat below its target keeps the growth it had. A transport that measures no
-round trip has no current send rate either, so there the check is off.
-[`tests/dark_picture.rs`](tests/dark_picture.rs) covers it for `adaptive` and `aimd`.
+overruns the line. Here an increase also needs a stream that sent at least three quarters of
+the handed-out target over the last 600 ms ([`src/fill.rs`](src/fill.rs)). The runner counts
+the sent packets of the `Delivery` account for it. The sampled send rate won't do: every
+reader of the socket's statistics starts it over. Time in which the stream is held back
+doesn't count. An encoder that stays somewhat below its target keeps the growth it had.
+Without a `Delivery` account the check is off. `aimd` grows under the same condition.
+[`tests/dark_picture.rs`](tests/dark_picture.rs) covers both.
 
 Two structural notes that are *not* behaviour changes:
 
@@ -142,8 +144,8 @@ cargo clippy -p cerastream-bitrate -- -D warnings
   fractional RTTs, no increase on any step while the RTT climbs or the queue stays above
   the heavy threshold, and a heavy cut right after a light one.
 - [`tests/dark_picture.rs`](tests/dark_picture.rs) — a modelled line whose picture goes
-  dark and returns: no growth meanwhile, no resume above what the line carried, and
-  unchanged growth for a stream that fills its target.
+  dark and returns: no growth meanwhile, no resume above what the line carried whenever
+  the gap begins, and unchanged growth for a stream that fills its target.
 - [`tests/proptest_bounds.rs`](tests/proptest_bounds.rs) — 10 000 random stat sequences;
   output is always within `[min, max]` and a 100 Kbps multiple.
 - [`tests/pathological.rs`](tests/pathological.rs) — `rtt=0`, `loss=None`,
@@ -165,7 +167,8 @@ zero and the first in-flight packets would cut the seeded rate. Fixed ignores th
 seed. [`tests/standby_seed.rs`](tests/standby_seed.rs) covers it.
 
 `proven_bps` is the seed to save: the last target that the stream filled, or the current
-one where that is less. An increase counts only once the stream has filled it.
+one where that is less. A raised target counts once the stream has filled it for 300 ms.
+Until a stream fills any, the rate it started at stands in.
 
 ## Clock
 

@@ -18,6 +18,7 @@ mod balancer;
 mod clock;
 mod config;
 mod constants;
+mod fill;
 mod fixed;
 mod runner;
 mod stats;
