@@ -169,6 +169,59 @@ fn sound_ends_the_verdict_at_once() {
     assert!(!watch.needs_reopen());
 }
 
+/// Review finding: the zeros after a short sound hid it from a verdict that only
+/// looked at the last buffer of each tick, so a source with pauses stayed failed.
+#[test]
+fn a_short_sound_between_two_ticks_ends_the_verdict() {
+    let node = FakeNode::reading(Some(false));
+    let t0 = Instant::now();
+    let mut watch = SourceWatch::with_probe(node.probe(), t0);
+    let delivery = Delivery::default();
+    verdicts(&mut watch, &delivery, t0, 8, true);
+    let reopened = t0 + TICK * 8;
+    watch.note_opened(reopened);
+    let asked = node.asked();
+    let tick = reopened + TICK;
+    for (ms, silent) in [(0, true), (20, false), (40, false), (60, true), (80, true)] {
+        delivery.note(silent, reopened + Duration::from_millis(ms));
+    }
+    assert!(!watch.stopped(HDMI, &delivery, tick));
+    assert_eq!(node.asked(), asked, "sound needs no answer");
+    // Sound from before the source was seen stopped proves nothing about it now.
+    assert_eq!(
+        verdicts(&mut watch, &delivery, tick, 12, true).last(),
+        Some(&true)
+    );
+}
+
+/// Review finding: an unknown answer cleared the verdict, so the program went back to
+/// the dead capture as soon as the node could not be read.
+#[test]
+fn an_unknown_answer_does_not_clear_a_stopped_source() {
+    let node = FakeNode::reading(Some(false));
+    let t0 = Instant::now();
+    let mut watch = SourceWatch::with_probe(node.probe(), t0);
+    let delivery = Delivery::default();
+    verdicts(&mut watch, &delivery, t0, 8, true);
+    node.set(None);
+    let unknown = t0 + TICK * 8;
+    assert!(verdicts(&mut watch, &delivery, unknown, 40, true)
+        .iter()
+        .all(|stopped| *stopped));
+    assert!(watch.needs_reopen(), "the reopen still stands");
+    let reopened = unknown + TICK * 40;
+    watch.note_opened(reopened);
+    assert!(verdicts(&mut watch, &delivery, reopened, 40, true)
+        .iter()
+        .all(|stopped| *stopped));
+    node.set(Some(true));
+    let runs = reopened + TICK * 40;
+    assert_eq!(
+        verdicts(&mut watch, &delivery, runs, 8, true).last(),
+        Some(&false)
+    );
+}
+
 #[test]
 fn only_a_buffer_of_zeros_is_digital_silence() {
     gst::init().expect("GStreamer");
@@ -188,6 +241,8 @@ struct Program {
     branch: ProgramAudioBranch,
     opens: Arc<AtomicU64>,
     encoded: Arc<AtomicU64>,
+    /// Buffers with sound that reached the encoder.
+    heard: Arc<AtomicU64>,
     registry: DeviceRegistry,
 }
 
@@ -235,6 +290,22 @@ impl Program {
         let mut branch =
             attach_device_audio_with_factory(&pipeline, &mux, attach, factory).expect("branch");
         branch.source_watch = SourceWatch::with_probe(node.probe(), Instant::now());
+        let heard = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&heard);
+        let opus = pipeline
+            .iterate_all_by_element_factory_name("opusenc")
+            .next()
+            .expect("iterate")
+            .expect("encoder");
+        opus.static_pad("sink").expect("sink pad").add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if info.buffer().is_some_and(|buffer| !digital_silence(buffer)) {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
         pipeline.set_state(gst::State::Playing).expect("playing");
         let now = Instant::now();
         let mut registry = DeviceRegistry::with_debounce(Duration::ZERO, Arc::new(NullSink));
@@ -251,6 +322,7 @@ impl Program {
             branch,
             opens,
             encoded,
+            heard,
             registry,
         }
     }
@@ -297,23 +369,29 @@ fn a_program_fails_over_from_a_stopped_source_and_takes_it_back() {
     let mut program = Program::new(&node, &sound);
     let mut actuator = AudioActuator::new();
     let t0 = Instant::now();
-    let failed = program.actuate(&mut actuator, t0, Duration::from_millis(6500));
-    assert_eq!(
-        failed,
-        [AudioAction::SelectSilence, AudioAction::RebuildDevice]
-    );
+    let failed = program.actuate(&mut actuator, t0, Duration::from_millis(3500));
+    assert_eq!(failed, [AudioAction::SelectSilence]);
     assert_eq!(program.branch.active_id(), "silence");
-    assert_eq!(program.opens.load(Ordering::Relaxed), 2, "reopened once");
+    assert_eq!(program.opens.load(Ordering::Relaxed), 1);
+    assert_eq!(program.heard.load(Ordering::Relaxed), 0);
 
-    let encoded = program.encoded.load(Ordering::Relaxed);
-    node.set(Some(true));
+    // The source works again. Only a new capture of it carries its sound.
     sound.store(true, Ordering::Relaxed);
+    let encoded = program.encoded.load(Ordering::Relaxed);
     let recovered = program.actuate(&mut actuator, t0, Duration::from_secs(6));
-    assert_eq!(recovered.last(), Some(&AudioAction::SelectDevice));
+    assert_eq!(
+        recovered,
+        [AudioAction::RebuildDevice, AudioAction::SelectDevice]
+    );
+    assert_eq!(program.opens.load(Ordering::Relaxed), 2, "reopened once");
     assert_eq!(program.branch.active_id(), "hdmi");
     assert!(
         program.encoded.load(Ordering::Relaxed) > encoded,
         "the program keeps running"
+    );
+    assert!(
+        program.heard.load(Ordering::Relaxed) > 0,
+        "the sound is back in the program"
     );
 }
 

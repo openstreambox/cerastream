@@ -31,7 +31,8 @@ use super::SourceNode;
 /// The longest one `pw-dump` may run before it is killed.
 const QUERY_BOUND: Duration = Duration::from_secs(1);
 
-/// How long after a first "not running" the source is read again.
+/// How long after a first "not running" the source is read again, within the same
+/// [`QUERY_BOUND`].
 const CONFIRM_AFTER: Duration = Duration::from_millis(250);
 
 /// How long a stopped or unknown answer goes before it is asked again: about how
@@ -41,6 +42,9 @@ const STOPPED_TTL: Duration = Duration::from_secs(1);
 /// How long a running answer goes before it is asked again: about how long a
 /// silent source that stops can go unnoticed.
 const RUNNING_TTL: Duration = SILENT_RETRY_WINDOW;
+
+/// The most substreams of one ALSA capture that are looked at.
+const MAX_SUBSTREAMS: u64 = 32;
 
 /// Answers older than this are dropped, so a long-gone target holds no entry; a
 /// target that has not asked for this long leaves the queue.
@@ -71,7 +75,10 @@ impl Probe for PwDump {
             .name("meter-node-state".into())
             .spawn(move || {
                 let started = Instant::now();
-                let _ = send.send((started, settled(|| query(&queried))));
+                let _ = send.send((
+                    started,
+                    settled(QUERY_BOUND, |bound| query(&queried, bound)),
+                ));
             });
         self.answer = spawned.is_ok().then_some(answer);
         self.answer.is_some()
@@ -243,26 +250,30 @@ impl Probe for DelayedProbe {
 
 /// A source that reads not running is read again after [`CONFIRM_AFTER`] and only the
 /// second reading counts, so one caught between two states is not called stopped.
-fn settled(mut read: impl FnMut() -> Option<bool>) -> Option<bool> {
-    match read() {
+/// Both readings share `bound`, so waiting targets wait no longer for it; when the
+/// first one leaves no time for a second, the state is unknown.
+fn settled(bound: Duration, mut read: impl FnMut(Duration) -> Option<bool>) -> Option<bool> {
+    let started = Instant::now();
+    match read(bound) {
         Some(false) => {
+            let left = bound.checked_sub(started.elapsed() + CONFIRM_AFTER)?;
             std::thread::sleep(CONFIRM_AFTER);
-            read()
+            read(left)
         }
         state => state,
     }
 }
 
-/// One bounded `pw-dump` of `target`. It inherits the engine's environment, which
+/// One `pw-dump` of `target`, killed after `bound`. It inherits the engine's environment, which
 /// is also how the meter's `pipewiresrc` finds its daemon, so both see one graph
 /// (`pw-dump` may connect through that daemon's manager socket; the answer is the
 /// same).
-fn query(target: &str) -> Option<bool> {
+fn query(target: &str, bound: Duration) -> Option<bool> {
     let mut child = Command::new("/usr/bin/timeout")
         .args([
             "-s",
             "KILL",
-            &format!("{:.3}s", QUERY_BOUND.as_secs_f64()),
+            &format!("{:.3}s", bound.as_secs_f64()),
             "/usr/bin/pw-dump",
             "--",
             target,
@@ -285,8 +296,9 @@ fn query(target: &str) -> Option<bool> {
 /// `object.serial`, as `target-object` accepts) is `running`. `pw-dump` matches
 /// its argument loosely, so only an exact, unambiguous match answers.
 ///
-/// A node whose card fails while it runs keeps reading `running`, so its ALSA capture
-/// must not be stopped either ([`pcm_stopped`]). `read` reads one `/proc` file.
+/// A node whose card fails while it runs keeps reading `running`, so the kernel's
+/// state of its ALSA capture decides then ([`pcm_running`]). `read` reads one `/proc`
+/// file.
 fn node_running(dump: &[u8], target: &str, read: impl Fn(&str) -> Option<String>) -> Option<bool> {
     let rows: Vec<Value> = serde_json::from_slice(dump).ok()?;
     let mut nodes = rows
@@ -306,40 +318,49 @@ fn node_running(dump: &[u8], target: &str, read: impl Fn(&str) -> Option<String>
     if nodes.next().is_some() {
         return None;
     }
-    let running = node["state"].as_str()? == "running";
-    Some(running && !pcm_stopped(&node["props"], read))
+    if node["state"].as_str()? != "running" {
+        return Some(false);
+    }
+    pcm_running(&node["props"], read)
 }
 
-/// Whether the kernel holds the node's ALSA capture open but stopped. A card that
-/// failed and could not be started again is left so. Anything else is not stopped: a
-/// node without an ALSA capture, a status that cannot be read or is closed, and a
-/// capture that runs but gets no samples, which resumes by itself.
-fn pcm_stopped(props: &Value, read: impl Fn(&str) -> Option<String>) -> bool {
+/// Whether the kernel runs the ALSA capture of a node that reads `running`. A card that
+/// failed and could not be started again is left open but stopped.
+///
+/// The node does not say which substream it holds, and another client may hold one
+/// too. So the capture is stopped only if one of its substreams is and none runs, and
+/// unknown if none is readable and open. A capture that runs but gets no samples counts
+/// as running; it resumes by itself. A node without an ALSA capture has only its own
+/// state.
+fn pcm_running(props: &Value, read: impl Fn(&str) -> Option<String>) -> Option<bool> {
     let index = |key: &str| match &props[key] {
         Value::Number(number) => number.as_u64(),
         Value::String(number) => number.parse().ok(),
         _ => None,
     };
     if props["api.alsa.pcm.stream"] != "capture" {
-        return false;
+        return Some(true);
     }
     let (Some(card), Some(device)) = (index("alsa.card"), index("alsa.device")) else {
-        return false;
+        return Some(true);
     };
-    let sub = index("alsa.subdevice").unwrap_or(0);
-    read(&format!(
-        "/proc/asound/card{card}/pcm{device}c/sub{sub}/status"
-    ))
-    .and_then(|status| {
-        let state = status
-            .lines()
-            .find_map(|line| line.strip_prefix("state:"))?;
-        Some(matches!(
-            state.trim(),
-            "SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED"
-        ))
-    })
-    .unwrap_or(false)
+    let mut running = None;
+    for sub in 0..MAX_SUBSTREAMS {
+        let Some(status) = read(&format!(
+            "/proc/asound/card{card}/pcm{device}c/sub{sub}/status"
+        )) else {
+            break;
+        };
+        let state = status.lines().find_map(|line| line.strip_prefix("state:"));
+        match state.map(str::trim) {
+            None => {}
+            Some("SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED") => {
+                running = Some(false);
+            }
+            Some(_) => return Some(true),
+        }
+    }
+    running
 }
 
 #[cfg(test)]
@@ -423,47 +444,67 @@ mod tests {
         props["api.alsa.pcm.stream"] = "capture".into();
         props["alsa.card"] = 3.into();
         props["alsa.device"] = "0".into();
-        props["alsa.subdevice"] = 0.into();
         dump(&[row])
+    }
+
+    /// The `/proc` status of each substream of the HDMI capture, in order.
+    fn substreams(texts: &'static [&'static str]) -> impl Fn(&str) -> Option<String> {
+        move |path| {
+            let sub = path
+                .strip_prefix("/proc/asound/card3/pcm0c/sub")
+                .and_then(|rest| rest.strip_suffix("/status"))
+                .unwrap_or_else(|| panic!("read {path}"));
+            let sub: usize = sub.parse().expect("substream");
+            texts.get(sub).map(|text| (*text).to_owned())
+        }
     }
 
     /// The fault: an I/O error on the running card. PipeWire cannot start it again,
     /// its node still reads `running` and the kernel keeps the capture `PREPARED`.
     #[test]
     fn a_running_node_whose_card_stopped_is_not_running() {
-        let status = |text: &'static str| {
-            move |path: &str| {
-                assert_eq!(path, "/proc/asound/card3/pcm0c/sub0/status");
-                Some(text.to_owned())
-            }
-        };
-        let dump = hdmi_node("running");
-        for (text, running) in [
-            ("state: PREPARED\nowner_pid   : 812\n", false),
-            ("state: XRUN\nowner_pid   : 812\n", false),
-            ("state: RUNNING\nowner_pid   : 812\n", true),
-            ("closed\n", true),
-            ("", true),
+        for (texts, running) in [
+            (&["state: PREPARED\nowner_pid   : 812\n"][..], Some(false)),
+            (&["state: XRUN\nowner_pid   : 812\n"], Some(false)),
+            (&["state: RUNNING\nowner_pid   : 812\n"], Some(true)),
+            (&["closed\n"], None),
+            (&[""], None),
+            (&[], None),
         ] {
             assert_eq!(
-                node_running(&dump, "alsa_input.hdmi", status(text)),
-                Some(running),
-                "{text:?}"
+                node_running(&hdmi_node("running"), "alsa_input.hdmi", substreams(texts)),
+                running,
+                "{texts:?}"
             );
         }
-        assert_eq!(
-            node_running(&dump, "alsa_input.hdmi", no_status),
-            Some(true),
-            "a status that cannot be read is no fault"
-        );
         assert_eq!(
             node_running(
                 &hdmi_node("suspended"),
                 "alsa_input.hdmi",
-                status("closed\n")
+                substreams(&["closed\n"])
             ),
             Some(false)
         );
+    }
+
+    /// Another client may hold a prepared substream of the same capture, and the node
+    /// does not say which one is its own.
+    #[test]
+    fn a_capture_with_a_running_substream_is_not_stopped() {
+        const PREPARED: &str = "state: PREPARED\n";
+        const RUNNING: &str = "state: RUNNING\n";
+        for (texts, running) in [
+            (&[PREPARED, RUNNING][..], Some(true)),
+            (&[RUNNING, PREPARED], Some(true)),
+            (&["closed\n", RUNNING], Some(true)),
+            (&["closed\n", PREPARED], Some(false)),
+        ] {
+            assert_eq!(
+                node_running(&hdmi_node("running"), "alsa_input.hdmi", substreams(texts)),
+                running,
+                "{texts:?}"
+            );
+        }
     }
 
     #[test]
@@ -475,13 +516,38 @@ mod tests {
 
     #[test]
     fn a_source_between_two_states_is_read_again() {
-        let mut readings = vec![Some(true), Some(false)];
-        assert_eq!(settled(|| readings.pop().expect("reading")), Some(true));
-        assert!(readings.is_empty());
-        let mut readings = vec![Some(false), Some(false)];
-        assert_eq!(settled(|| readings.pop().expect("reading")), Some(false));
-        let mut readings = vec![Some(true)];
-        assert_eq!(settled(|| readings.pop().expect("reading")), Some(true));
+        let settle = |mut readings: Vec<Option<bool>>| {
+            let state = settled(QUERY_BOUND, |_| readings.pop().expect("reading"));
+            assert!(readings.is_empty());
+            state
+        };
+        assert_eq!(settle(vec![Some(true), Some(false)]), Some(true));
+        assert_eq!(settle(vec![Some(false), Some(false)]), Some(false));
+        assert_eq!(settle(vec![Some(true)]), Some(true));
+    }
+
+    /// Other targets wait for this query, so reading twice must not make it longer.
+    #[test]
+    fn both_readings_share_one_bound() {
+        let started = Instant::now();
+        let mut bounds = Vec::new();
+        let state = settled(QUERY_BOUND, |bound| {
+            bounds.push(bound);
+            std::thread::sleep(Duration::from_millis(300));
+            Some(false)
+        });
+        assert_eq!(state, Some(false));
+        assert_eq!(bounds[0], QUERY_BOUND);
+        assert!(bounds[1] <= Duration::from_millis(450), "{bounds:?}");
+        assert!(started.elapsed() < QUERY_BOUND);
+
+        let mut readings = 0;
+        let slow = settled(Duration::from_millis(300), |_| {
+            readings += 1;
+            std::thread::sleep(Duration::from_millis(100));
+            Some(false)
+        });
+        assert_eq!((slow, readings), (None, 1), "no time left to read it again");
     }
 
     const HDMI: &str = "alsa_input.hdmi";

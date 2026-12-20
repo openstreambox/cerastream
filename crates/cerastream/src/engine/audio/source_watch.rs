@@ -4,8 +4,9 @@
 //! its source failed to start or stopped later, exactly like a healthy input nobody
 //! is making sound on. While a capture delivers only digital silence, its source node
 //! is asked ([`node_state`](super::super::audio_meter::node_state)). Only a node seen
-//! stopped fails the capture: an unknown, missing or late answer never does, and a
-//! capture with sound is never asked about.
+//! stopped fails the capture, and only one seen running or fresh sound clears it: an
+//! unknown, missing or late answer changes nothing. A capture with sound is never
+//! asked about.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,8 +26,15 @@ const SETTLE: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub(super) struct Delivery {
     buffers: AtomicU64,
+    heard: Mutex<Heard>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Heard {
     /// Since when every buffer was digital silence; `None` after one with sound.
-    silent_since: Mutex<Option<Instant>>,
+    silent_since: Option<Instant>,
+    /// The last buffer with sound, kept through the silence after it.
+    sound_at: Option<Instant>,
 }
 
 impl Delivery {
@@ -34,18 +42,21 @@ impl Delivery {
         self.buffers.load(Ordering::Relaxed)
     }
 
-    fn silent_since(&self) -> Option<Instant> {
-        *self.silent_since.lock()
+    fn heard(&self) -> Heard {
+        *self.heard.lock()
     }
 
     fn note(&self, silent: bool, now: Instant) {
-        let mut since = self.silent_since.lock();
+        let mut heard = self.heard.lock();
         if silent {
-            since.get_or_insert(now);
+            heard.silent_since.get_or_insert(now);
         } else {
-            *since = None;
+            *heard = Heard {
+                silent_since: None,
+                sound_at: Some(now),
+            };
         }
-        drop(since);
+        drop(heard);
         self.buffers.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -79,6 +90,9 @@ pub(super) struct SourceWatch {
     stopped: bool,
     /// It was seen stopped under the capture now in use, so that one must go.
     reopen: bool,
+    /// Only sound after this clears `stopped`: the open of the capture now in use or
+    /// the last time its source was seen stopped.
+    sound_counts_after: Instant,
 }
 
 impl SourceWatch {
@@ -92,6 +106,7 @@ impl SourceWatch {
             opened: now,
             stopped: false,
             reopen: false,
+            sound_counts_after: now,
         }
     }
 
@@ -99,16 +114,23 @@ impl SourceWatch {
     /// Never waits: a node query runs on its own thread.
     pub(super) fn stopped(&mut self, target: &str, delivery: &Delivery, now: Instant) -> bool {
         let was = self.stopped;
-        match delivery.silent_since() {
-            None => self.judge(false),
-            Some(silent) => {
-                let since = silent.max(self.opened) + SETTLE;
-                if now >= since {
-                    match self.nodes.state(target, since, now) {
-                        SourceNode::Stopped => self.judge(true),
-                        SourceNode::Running | SourceNode::Unknown => self.judge(false),
-                        SourceNode::Unanswered => {}
+        let heard = delivery.heard();
+        if heard
+            .sound_at
+            .is_some_and(|at| at > self.sound_counts_after)
+        {
+            self.judge(false);
+        }
+        if let Some(silent) = heard.silent_since {
+            let since = silent.max(self.opened) + SETTLE;
+            if now >= since {
+                match self.nodes.state(target, since, now) {
+                    SourceNode::Stopped => {
+                        self.judge(true);
+                        self.sound_counts_after = now;
                     }
+                    SourceNode::Running => self.judge(false),
+                    SourceNode::Unknown | SourceNode::Unanswered => {}
                 }
             }
         }
@@ -140,6 +162,7 @@ impl SourceWatch {
     pub(super) fn note_opened(&mut self, now: Instant) {
         self.opened = now;
         self.reopen = false;
+        self.sound_counts_after = now;
     }
 }
 
