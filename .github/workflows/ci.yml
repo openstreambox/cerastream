@@ -118,7 +118,7 @@ jobs:
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-nice \
             gstreamer1.0-pipewire \
-            gstreamer1.0-alsa srt-tools ffmpeg \
+            gstreamer1.0-alsa gstreamer1.0-libav srt-tools ffmpeg \
             v4l2loopback-dkms "linux-headers-$(uname -r)"
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2
