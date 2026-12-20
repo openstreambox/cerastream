@@ -57,7 +57,7 @@ use super::encode::{
 use super::encoder_health::EncoderHealth;
 use super::hardware::VIDEO_SWITCH_NAME;
 use super::network::{
-    network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg,
+    network_embedded_audio_enabled, resolve_network_audio_branch, splice_network_leg, EmbeddedSound,
 };
 use super::pipeline::{attach_appsink, attach_switch_metrics, build_leg};
 use super::platform_plan::PlatformPlan;
@@ -296,7 +296,7 @@ impl Engine {
         // statically for a compressed capture, resolved asynchronously for a
         // network leg, absent for a raw capture.
         let input_codec: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let audio_delay_ms = Arc::new(Mutex::new(initial_audio_delay_ms(params.audio.as_ref())));
+        let embedded = EmbeddedSound::new(params.audio.as_ref());
 
         let mut tail = match params.composition.as_ref() {
             Some(composition) => {
@@ -364,8 +364,8 @@ impl Engine {
             let mut degraded: Vec<String> = Vec::new();
             let mut rebind: Option<CaptureRebindCtx> = None;
             if let Some((source_kind, net_kind)) = network_leg(intent) {
-                let audio_branch = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
-                    .then(|| resolve_network_audio_branch(params.audio.as_ref()));
+                let sound = network_embedded_audio_enabled(&net_kind, params.audio.as_ref())
+                    .then(|| embedded.clone());
                 let net_active = params
                     .input_id
                     .clone()
@@ -396,8 +396,7 @@ impl Engine {
                     &net_kind,
                     &caps,
                     legs.len(),
-                    audio_branch,
-                    Arc::clone(&audio_delay_ms),
+                    sound,
                     Some(Arc::new(codec_cell.for_engine(self))),
                     self.plan,
                 ) {
@@ -568,8 +567,8 @@ impl Engine {
             audio: audio.legacy,
             audio_mix: audio.mix,
             mic_release: audio.mic_release,
-            launch: audio.launch,
-            audio_delay_ms,
+            launch: audio.launch.with_embedded(embedded.silenced),
+            audio_delay_ms: embedded.delay_ms,
             audio_stop: Arc::new(AtomicBool::new(false)),
             audio_thread: None,
             input_codec,

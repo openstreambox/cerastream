@@ -2,6 +2,7 @@
 //! from the engine facade (E5, no behavior change).
 
 use std::str::FromStr;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use super::encode::property_error;
@@ -25,28 +26,24 @@ use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
+mod pads;
 
-type PadLinker = dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
+type PadLinker =
+    dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError> + Send + Sync;
 pub(super) const INGEST_ENDED: &str = "cerastream-ingest-ended";
 
-pub(super) fn decode_path(
-    plan: PlatformPlan,
-) -> (
-    &'static str,
-    impl Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>,
-) {
+pub(super) fn decode_path(plan: PlatformPlan) -> (&'static str, Box<PadLinker>) {
     let (demux, declared) = match plan.provider(Slot::NetworkDecode) {
         Ok(Provider::Element(decl)) => (decl.factory, true),
         Ok(Provider::Autoplug) => ("decodebin", false),
         _ => unreachable!("every built-in NetworkDecode slot declares a demuxer or autoplug"),
     };
-    (demux, move |pipeline, pad, dest| {
-        if declared {
-            declared::link_pad(pipeline, pad, dest, plan)
-        } else {
-            link_dynamic_source_pad(pipeline, pad, dest)
-        }
-    })
+    let link: Box<PadLinker> = if declared {
+        Box::new(move |pipeline, pad, dest| declared::link_pad(pipeline, pad, dest, plan))
+    } else {
+        Box::new(link_dynamic_source_pad)
+    };
+    (demux, link)
 }
 
 /// Whether to route a network source's embedded audio into the program mux — the
@@ -78,6 +75,26 @@ pub(crate) fn network_embedded_audio_enabled(
 pub(crate) struct NetworkAudioBranch {
     pub(crate) encoder: &'static str,
     pub(crate) parser: &'static str,
+}
+
+/// What the session shares with the sound of its network input.
+#[derive(Clone)]
+pub(crate) struct EmbeddedSound {
+    pub(crate) branch: NetworkAudioBranch,
+    pub(crate) delay_ms: Arc<Mutex<i32>>,
+    /// Set while the input's sound is lost: its track ended or cannot be decoded.
+    /// An input that never had sound leaves it clear.
+    pub(crate) silenced: Arc<AtomicBool>,
+}
+
+impl EmbeddedSound {
+    pub(crate) fn new(audio: Option<&AudioConfig>) -> Self {
+        Self {
+            branch: resolve_network_audio_branch(audio),
+            delay_ms: Arc::new(Mutex::new(super::audio::initial_audio_delay_ms(audio))),
+            silenced: Arc::default(),
+        }
+    }
 }
 
 pub(crate) fn resolve_network_audio_branch(audio: Option<&AudioConfig>) -> NetworkAudioBranch {
@@ -240,23 +257,7 @@ pub(crate) fn build_network_video_branch(
     Ok((head_sink, sink_pad))
 }
 
-/// Splice the embedded-audio encode chain into the program mux when a network
-/// source's audio pad appears: `(decode when compressed →) queue → audioconvert →
-/// audioresample → capsfilter → level → a_delay → encoder → parser → mpegtsmux.sink_%d`. Built
-/// lazily on pad-added so a video-only publish never leaves the mux a stalled,
-/// buffer-less audio request pad. Returns the mux request sink pad.
-///
-/// The queue keeps the demuxer's only thread out of the mux. After the feed
-/// pauses, sound comes back ahead of the picture the demuxer still holds. Without
-/// the queue that thread waits in the mux for a picture only it can deliver, and
-/// a stop cannot get its EOS into the source either.
-///
-/// The `level` tap is the ADR-0007 §13 `Active` meter source, and it is not optional
-/// here: `meter_mode_for` resolves an ingest start to [`MeterMode::ProgramAudio`],
-/// which TAKES THE LEASE and releases the idle sidecar for the whole session. Without
-/// a tap on this chain nothing then feeds `StreamingLevelTap`, so the meter goes dark
-/// from the first frame to the last — exactly what the shared tail's own test warns
-/// about, for the one shape that test never covered.
+/// [`attach_embedded_audio_with`] with the linker of the autoplugging platforms.
 #[cfg(test)]
 pub(crate) fn attach_embedded_audio(
     pipeline: &gst::Pipeline,
@@ -275,6 +276,9 @@ pub(crate) fn attach_embedded_audio(
     )
 }
 
+/// Connects one embedded sound track the way [`pads::IngestPads`] does. Returns the
+/// mux request sink pad.
+#[cfg(test)]
 pub(super) fn attach_embedded_audio_with(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
@@ -283,9 +287,39 @@ pub(super) fn attach_embedded_audio_with(
     delay_ms: i32,
     link_pad: &PadLinker,
 ) -> Result<gst::Pad, EngineError> {
-    if pipeline.by_name("a_in_embedded_switch").is_some() {
-        return super::audio_mix::attach_embedded_mix_audio(pipeline, src_pad, link_pad);
-    }
+    let (head, mux_sink) = match super::audio_mix::embedded_mix_head(pipeline) {
+        Some(head) => head.map(|head| (head.clone(), head))?,
+        None => build_embedded_audio(pipeline, mux, branch, delay_ms)?,
+    };
+    pads::release(pipeline, &head, src_pad);
+    link_pad(pipeline, src_pad, &head)?;
+    Ok(mux_sink)
+}
+
+/// Splice the embedded-audio encode chain into the program mux when a network
+/// source's audio pad appears: `(decode when compressed →) queue → audioconvert →
+/// audioresample → capsfilter → level → a_delay → encoder → parser → mpegtsmux.sink_%d`. Built
+/// lazily on pad-added so a video-only publish never leaves the mux a stalled,
+/// buffer-less audio request pad. Returns the chain's head, which a decoded track
+/// links to, and the mux request sink pad.
+///
+/// The queue keeps the demuxer's only thread out of the mux. After the feed
+/// pauses, sound comes back ahead of the picture the demuxer still holds. Without
+/// the queue that thread waits in the mux for a picture only it can deliver, and
+/// a stop cannot get its EOS into the source either.
+///
+/// The `level` tap is the ADR-0007 §13 `Active` meter source, and it is not optional
+/// here: `meter_mode_for` resolves an ingest start to [`MeterMode::ProgramAudio`],
+/// which TAKES THE LEASE and releases the idle sidecar for the whole session. Without
+/// a tap on this chain nothing then feeds `StreamingLevelTap`, so the meter goes dark
+/// from the first frame to the last — exactly what the shared tail's own test warns
+/// about, for the one shape that test never covered.
+fn build_embedded_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    branch: &NetworkAudioBranch,
+    delay_ms: i32,
+) -> Result<(gst::Pad, gst::Pad), EngineError> {
     let queue = make("queue")?;
     queue
         .set_property_checked("max-size-time", 10_000_000_000u64)
@@ -349,8 +383,7 @@ pub(super) fn attach_embedded_audio_with(
     let head_sink = queue
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("audio queue has no sink pad".to_string()))?;
-    link_pad(pipeline, src_pad, &head_sink)?;
-    Ok(mux_sink)
+    Ok((head_sink, mux_sink))
 }
 
 /// Link a dynamic demuxer src `pad` into `dest` (a branch head sink pad),
@@ -389,11 +422,9 @@ pub(crate) fn link_dynamic_source_pad(
 
 /// Realize a network ingest source (rtmp/srt) onto the program pipeline: add the
 /// source + demuxer, pre-build the video branch into a fresh switch sink pad, and
-/// install a demuxer `pad-added` handler routing the dynamic video pad into that
-/// branch and — in embedded-audio mode — the dynamic audio pad into a lazily-built
-/// encode chain terminating in an `mpegtsmux` request pad. Returns the switch sink
-/// pad (the leg's id pad). The handler weak-holds the pipeline so the closure never
-/// forms a parent-child reference cycle with it.
+/// hand the demuxer's dynamic pads to [`pads::IngestPads`]: video into that branch
+/// and — in embedded-audio mode — audio into a lazily-built encode chain terminating
+/// in an `mpegtsmux` request pad. Returns the switch sink pad (the leg's id pad).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn splice_network_leg(
     pipeline: &gst::Pipeline,
@@ -402,12 +433,37 @@ pub(crate) fn splice_network_leg(
     kind: &InputKind,
     caps: &gst::Caps,
     index: usize,
-    audio: Option<NetworkAudioBranch>,
-    audio_delay_ms: Arc<Mutex<i32>>,
+    sound: Option<EmbeddedSound>,
     codec_cell: Option<Arc<NetworkCodecCell>>,
     plan: PlatformPlan,
 ) -> Result<gst::Pad, EngineError> {
-    let (srt_demux, link_pad) = decode_path(plan);
+    splice_network_leg_with(
+        pipeline,
+        switch,
+        mux,
+        kind,
+        caps,
+        index,
+        sound,
+        codec_cell,
+        plan,
+        decode_path(plan),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn splice_network_leg_with(
+    pipeline: &gst::Pipeline,
+    switch: &gst::Element,
+    mux: &gst::Element,
+    kind: &InputKind,
+    caps: &gst::Caps,
+    index: usize,
+    sound: Option<EmbeddedSound>,
+    codec_cell: Option<Arc<NetworkCodecCell>>,
+    plan: PlatformPlan,
+    (srt_demux, link_pad): (&'static str, Box<PadLinker>),
+) -> Result<gst::Pad, EngineError> {
     let (source, demux) = network_source_elements_with(kind, srt_demux)?;
     for e in [&source, &demux] {
         pipeline
@@ -427,45 +483,34 @@ pub(crate) fn splice_network_leg(
 
     let (video_head, switch_pad) = build_network_video_branch(pipeline, switch, caps, index, plan)?;
 
-    let pipeline_weak = pipeline.downgrade();
-    let mux = mux.clone();
-    demux.connect_pad_added(move |_demux, pad| {
-        let Some(pipeline) = pipeline_weak.upgrade() else {
-            return;
-        };
-        match network_pad_media(pad) {
-            NetworkMedia::Video => {
-                // RTMP `flvdemux` exposes the ENCODED video pad directly, so its
-                // caps ARE the pre-decode codec — record it here. An SRT raw pad
-                // yields None (handled by the autoplug sniffer installed above).
-                if let Some(cell) = codec_cell.as_ref() {
-                    let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-                    if let Some(token) = network_input_codec_token(&pad_caps) {
-                        cell.resolve(token);
-                    }
-                }
-                if let Err(e) = link_pad(&pipeline, pad, &video_head) {
-                    cerastream_core::jlog!(Error, "network video pad link failed: {e}");
-                    if srt_demux == "tsdemux" {
-                        gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
-                    }
-                }
-            }
-            NetworkMedia::Audio => {
-                if let Some(branch) = audio.as_ref() {
-                    let delay_ms = audio_delay_ms.lock();
-                    if let Err(e) = attach_embedded_audio_with(
-                        &pipeline, &mux, branch, pad, *delay_ms, &link_pad,
-                    ) {
-                        cerastream_core::jlog!(Error, "embedded audio pad link failed: {e}");
-                        if srt_demux == "tsdemux" {
-                            gst::element_error!(pipeline, gst::StreamError::Decode, ("{e}"));
-                        }
-                    }
-                }
-            }
-            NetworkMedia::Unknown => {}
+    let sound = sound.map(|sound| pads::SoundOutput::new(mux, sound));
+    let pads = pads::IngestPads::new(
+        pipeline,
+        srt_demux == "tsdemux",
+        link_pad,
+        video_head,
+        sound,
+    );
+    let weak = Arc::downgrade(&pads);
+    demux.connect_pad_removed(move |_, pad| {
+        if let Some(pads) = weak.upgrade() {
+            pads.removed(pad);
         }
+    });
+    demux.connect_pad_added(move |_, pad| {
+        // RTMP `flvdemux` exposes the ENCODED video pad directly, so its
+        // caps ARE the pre-decode codec — record it here. An SRT raw pad
+        // yields None (handled by the autoplug sniffer installed above).
+        if let Some(cell) = codec_cell
+            .as_ref()
+            .filter(|_| network_pad_media(pad) == NetworkMedia::Video)
+        {
+            let pad_caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+            if let Some(token) = network_input_codec_token(&pad_caps) {
+                cell.resolve(token);
+            }
+        }
+        pads.added(pad);
     });
 
     Ok(switch_pad)

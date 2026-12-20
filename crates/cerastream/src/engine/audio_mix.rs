@@ -212,6 +212,17 @@ pub(super) enum SessionLaunch {
 pub(super) struct LaunchReport {
     pub seq: u64,
     pub kind: Option<SessionLaunch>,
+    /// The network input's own sound is lost (`network::EmbeddedSound`).
+    pub embedded_silenced: Arc<AtomicBool>,
+}
+
+impl LaunchReport {
+    pub(super) fn with_embedded(self, embedded_silenced: Arc<AtomicBool>) -> Self {
+        Self {
+            embedded_silenced,
+            ..self
+        }
+    }
 }
 
 impl super::Session {
@@ -230,7 +241,7 @@ impl super::Session {
                     Some(branch) => branch
                         .try_lock()
                         .map(|branch| branch.active_id() == AUDIO_SILENCE_LEG_ID),
-                    None => Some(false),
+                    None => Some(self.launch.embedded_silenced.load(Ordering::Relaxed)),
                 },
             ),
         };
@@ -470,8 +481,8 @@ impl Engine {
                 mix: None,
                 mic_release: build.bound.and_then(|plan| plan.capture_owner()),
                 launch: LaunchReport {
-                    seq: 0,
                     kind: Some(launch),
+                    ..LaunchReport::default()
                 },
             });
         };
@@ -531,8 +542,8 @@ impl Engine {
             mix: Some(mix),
             mic_release: build.bound.and_then(|plan| plan.capture_owner()),
             launch: LaunchReport {
-                seq: 0,
                 kind: Some(SessionLaunch::Mix),
+                ..LaunchReport::default()
             },
         })
     }
@@ -771,24 +782,14 @@ fn build_embedded_switch(pipeline: &gst::Pipeline) -> Result<gst::Element, Engin
     Ok(switch)
 }
 
-pub(super) fn attach_embedded_mix_audio(
-    pipeline: &gst::Pipeline,
-    pad: &gst::Pad,
-    link_pad: &dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>,
-) -> Result<gst::Pad, EngineError> {
-    let head = pipeline
-        .by_name("a_in_embedded_head")
-        .ok_or_else(|| EngineError::Internal("embedded audio mix head is missing".into()))?;
-    let sink = head
-        .static_pad("sink")
-        .ok_or_else(|| EngineError::Internal("embedded audio mix head has no sink".into()))?;
-    if let Some(previous) = sink.peer() {
-        previous
-            .unlink(&sink)
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
-    }
-    link_pad(pipeline, pad, &sink)?;
-    Ok(sink)
+/// Where a network source's embedded sound enters a mix that reads it.
+pub(super) fn embedded_mix_head(pipeline: &gst::Pipeline) -> Option<Result<gst::Pad, EngineError>> {
+    pipeline.by_name("a_in_embedded_switch")?;
+    let sink = element(pipeline, "a_in_embedded_head").and_then(|head| {
+        head.static_pad("sink")
+            .ok_or_else(|| EngineError::Internal("embedded audio mix head has no sink".into()))
+    });
+    Some(sink)
 }
 
 pub(super) fn set_track_delays(pipeline: &gst::Pipeline, offset: i64) -> Result<(), EngineError> {

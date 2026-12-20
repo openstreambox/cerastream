@@ -16,7 +16,7 @@ use crate::engine::{network, platform_plan::PlatformPlan, teardown, InputKind};
 const STALL: Duration = Duration::from_secs(2);
 /// Picture has to be back within this long of the feed returning.
 const RECOVERY: Duration = Duration::from_secs(5);
-const ONE_SECOND: u64 = 30;
+pub(super) const ONE_SECOND: u64 = 30;
 
 #[test]
 fn picture_and_sound_resume_after_a_two_second_feed_stall() {
@@ -94,15 +94,15 @@ fn a_refused_second_sound_track_leaves_no_queue_running() {
     pipeline.set_state(gst::State::Null).unwrap();
 }
 
-struct Ingest {
-    feed: Feed,
-    pipeline: gst::Pipeline,
-    program: gst::Element,
-    source: gst::Element,
-    frames: Arc<AtomicU64>,
-    sound: Arc<AtomicU64>,
-    output: Arc<AtomicU64>,
-    _matrix: super::super::Matrix,
+pub(super) struct Ingest {
+    pub(super) feed: Feed,
+    pub(super) pipeline: gst::Pipeline,
+    pub(super) program: gst::Element,
+    pub(super) source: gst::Element,
+    pub(super) frames: Arc<AtomicU64>,
+    pub(super) sound: Arc<AtomicU64>,
+    pub(super) output: Arc<AtomicU64>,
+    pub(super) _matrix: super::super::Matrix,
 }
 
 impl Ingest {
@@ -150,7 +150,7 @@ impl Ingest {
             PlatformPlan::new(HardwareKind::Generic),
         )
         .unwrap();
-        let feed = Feed::start();
+        let feed = Feed::start(record());
         // This has to be the engine's real source: an appsrc would accept the
         // stop's EOS without reaching the stuck thread.
         let (source, demux) = network::network_source_elements_with(
@@ -204,7 +204,7 @@ impl Ingest {
     }
 
     /// Picture and sound both reach the muxer, and the muxer sends.
-    fn expect_program(&self, when: &str, wanted: u64) {
+    pub(super) fn expect_program(&self, when: &str, wanted: u64) {
         let sound = self.sound.load(Ordering::Relaxed);
         let output = self.output.load(Ordering::Relaxed);
         self.expect_frames(when, wanted);
@@ -221,7 +221,7 @@ impl Ingest {
     }
 
     /// The stop's EOS leaves the source and comes out of the program.
-    fn expect_drained_stop(self) {
+    pub(super) fn expect_drained_stop(self) {
         let left = Arc::new(AtomicBool::new(false));
         let seen = Arc::clone(&left);
         self.source.static_pad("src").unwrap().add_probe(
@@ -255,7 +255,7 @@ impl Ingest {
         );
     }
 
-    fn expect_frames(&self, when: &str, wanted: u64) {
+    pub(super) fn expect_frames(&self, when: &str, wanted: u64) {
         let before = self.frames();
         let deadline = Instant::now() + RECOVERY;
         while Instant::now() < deadline && self.frames() < before + wanted {
@@ -271,7 +271,7 @@ impl Ingest {
 }
 
 /// The platform's hardware decoder is not available to a test.
-fn decode_video(pipeline: &gst::Pipeline, pad: &gst::Pad, head: &gst::Pad) {
+pub(super) fn decode_video(pipeline: &gst::Pipeline, pad: &gst::Pad, head: &gst::Pad) {
     let chain = ["h264parse", "avdec_h264"].map(|factory| {
         let element = gst::ElementFactory::make(factory).build().unwrap();
         pipeline.add(&element).unwrap();
@@ -285,7 +285,7 @@ fn decode_video(pipeline: &gst::Pipeline, pad: &gst::Pad, head: &gst::Pad) {
     pad.link(&chain[0].static_pad("sink").unwrap()).unwrap();
 }
 
-fn count(pad: &gst::Pad) -> Arc<AtomicU64> {
+pub(super) fn count(pad: &gst::Pad) -> Arc<AtomicU64> {
     let seen = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&seen);
     pad.add_probe(
@@ -302,17 +302,16 @@ fn count(pad: &gst::Pad) -> Arc<AtomicU64> {
 /// stream, and resuming carries on from the same place, as a publisher does when
 /// its process is suspended: every later packet arrives late by the pause, so the
 /// demuxer moves its clock while one picture is still half received.
-struct Feed {
+pub(super) struct Feed {
     paused: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
     publisher: gst::Pipeline,
     sender: Option<thread::JoinHandle<()>>,
-    port: u16,
+    pub(super) port: u16,
 }
 
 impl Feed {
-    fn start() -> Self {
-        let recording = record();
+    pub(super) fn start(recording: Vec<(Duration, Vec<u8>)>) -> Self {
         let port = std::net::UdpSocket::bind("127.0.0.1:0")
             .and_then(|socket| socket.local_addr())
             .unwrap()

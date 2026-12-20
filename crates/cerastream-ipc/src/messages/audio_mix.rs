@@ -87,7 +87,8 @@ pub struct SessionAudio {
     /// For `single`: the device id or `embedded` fixed at Start, never `silence`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_device: Option<String>,
-    /// For `single`: whether the silence leg is selected.
+    /// For `single`: whether the silence leg is selected, or the embedded sound
+    /// of a network input ended or cannot be decoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_silenced: Option<bool>,
 }

@@ -1579,7 +1579,10 @@ new keys and keeps the event or reply.
   every start) and `audio_launch`: `none`, `silence` (only the silence track),
   `single` or `mix` (`AUDIO_LAUNCHES`). For `single`, `audio_device` is the leg
   fixed at Start (a device id or `embedded`, never `silence`) and
-  `audio_silenced` is true while the silence leg is selected. Absent is unknown.
+  `audio_silenced` is true while the silence leg is selected, and, for a network
+  input's `embedded` sound, while the input has no playable sound although it
+  announced some (its track ended, or cannot be decoded). An input that never
+  announced sound leaves it false. Absent is unknown.
 - `AUDIO_IDLE_INPUT_METERS_FEATURE = "audio-idle-input-meters"` and
   `AUDIO_MIX_SOURCE_FOLLOW_FEATURE = "audio-mix-source-follow"` (which also
   covers the Start legs and `get-audio-mix`) are negotiation constants. Gate on

@@ -78,6 +78,11 @@ impl Drop for Drain<'_> {
     }
 }
 
+/// Whether the session that owns this pipeline is ending its program.
+pub(super) fn is_draining(pipeline: &gst::Pipeline) -> bool {
+    STATE.lock().draining.contains(pipeline)
+}
+
 pub(super) fn contain(pad: &gst::Pad, on_end: impl Fn(&gst::Pad) + Send + Sync + 'static) {
     pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
         let Some(event) = info
