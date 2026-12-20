@@ -713,8 +713,13 @@ duplication at roughly 1.5 MB + 1.5 MB ≈ 4 s of content on a reconnect.
 
 ### 6.5 Skip-to-live
 
-> **If the backlog age exceeds `window_secs` at any instant, discard the entire
-> backlog, mark the next live chunk discontinuous, and resume live.**
+> **If the backlog age exceeds `window_secs` at any instant, discard the chunks
+> that are older than the window, mark the next one discontinuous, and go on with it.**
+
+*Amended: this used to discard the entire backlog. The chunks inside the window are
+stamped with their production time and can still arrive in time, so they stay. See
+[`egress-reconnect-recovery.md`](../notes/egress-reconnect-recovery.md#after-the-hold-production-time-and-a-paced-release).
+Sections 8 and 9 measured the earlier rule.*
 
 Evaluated on every worker iteration, not on a timer. This is the escape hatch
 `spool-default-analysis.md:§3.2` found missing from the disk spool ("nothing in the
@@ -726,10 +731,9 @@ window would essentially always age out and skip-to-live would fire on every out
 making retention pointless. At the event-driven rate the same backlog clears in
 0.36 s per second and the window does its job.
 
-Skip-to-live is a **single atomic operation on the deque** — clear + set the
+Skip-to-live is a **single atomic operation on the deque** — discard + set the
 discontinuity flag under one lock acquisition. There is no intermediate state in
-which the deque is half-cleared or the flag is set without the clear having
-happened.
+which the discard is half done or the flag is set without it having happened.
 
 #### 6.5.1 With a disk spool configured, the age check ENGAGES that tier (2026-09-20)
 
@@ -1088,7 +1092,8 @@ a wall-jitter regression; retain the continuity checks independently.
 **C2: skip-to-live is observable, and less lost media is not a regression.** There
 is no IPC skip counter, but `engine/egress.rs::egress_loop` already emits one
 `egress backlog aged past the catch-up window; resuming at live` line for every
-successful `CatchUpRing::skip_to_live`. The morning journal records **three** such
+successful `CatchUpRing::skip_to_live`. (Since the §6.5 amendment: one line per
+backlog that lost chunks.) The morning journal records **three** such
 events, not zero, before recovery at +38.202 s; its receiver media gap is 33.100 s.
 The fresh identical harness records **four**, the last at +38.208 s before recovery
 at +40.239 s; its media gap is 41.266656 s. Both survive without a process restart.

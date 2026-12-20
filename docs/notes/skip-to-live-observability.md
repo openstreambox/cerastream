@@ -7,7 +7,7 @@ PR #189's conclusion stands: none of the three reported numeric failures require
 a functional change. Its exact journal query remains valid for released engines.
 
 `CatchUpRing` already increments `RingStats::skip_to_live` under the mutex that
-commits a whole-backlog age discard. There is no new atomic, duplicate counter,
+commits an age discard. There is no new atomic, duplicate counter,
 polling loop, recovery action, or log message. `Session::active_encode` projects
 that existing snapshot onto `status.active_encode.skip_to_live`.
 
@@ -23,11 +23,15 @@ abandons expired content; a restart can happen with no egress discard at all.
 
 ## Contract
 
-- **Unit:** one successful age-based discard decision, however many chunks it drops.
-  An empty ring, an already-sent backlog or an age at/below the window is not a skip.
+- **Unit:** one backlog that lost chunks to age, however many, and however many
+  polls it took. The next one counts once the ring was drained in between.
+  An empty ring, an already-sent backlog or an age at/below the limit is not a skip.
+  The limit is the catch-up window, and while a backlog is released after a hold the
+  shorter age at which a chunk can still arrive in time.
 - **Excluded:** producer capacity evictions, disk-spool drops, reconnect attempts,
-  and receiver losses. One outage can cause several skips; a skip can happen before
-  the link recovers. Multiplying the count by the window is not lost media duration.
+  and receiver losses. A skip can happen before the link recovers. Multiplying the
+  count by the window is not lost media duration. (Engines that discarded the whole
+  backlog could count several skips in one outage.)
 - **Lifetime:** the ring/session. Reconnect does not reset it. Stop/start and a
   config change that replaces the session do. It is not process- or boot-cumulative.
 - **Presence:** every session with this emitter, including software and passthrough,
@@ -96,9 +100,9 @@ real Rock C2 counter verification remains unclaimed. No restoration was necessar
 
 ## Summary from the former README
 
-Session status exposes `active_encode.skip_to_live`, the existing count of aged
-RAM backlogs discarded to return to live. It remains available after missed
-heartbeats without counting journal lines; it is not a count of outages or lost
-frames. Missing means unknown, and session replacement resets it. This is an
-additive diagnostics improvement, not an ADR-0009 recovery fix. See
-[the counter contract](skip-to-live-observability.md).
+Session status exposes `active_encode.skip_to_live`, the existing count of RAM
+backlogs that lost media because it was too old to arrive in time. It remains
+available after missed heartbeats without counting journal lines; it is not a
+count of outages or lost frames. Missing means unknown, and session replacement
+resets it. This is an additive diagnostics improvement, not an ADR-0009 recovery
+fix. See [the counter contract](skip-to-live-observability.md).

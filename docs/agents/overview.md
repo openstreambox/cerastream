@@ -43,11 +43,19 @@ bounded-egress trade-off is unchanged. Host evidence and limits:
 [`session-retirement.md`](../notes/session-retirement.md).
 
 **Skip-to-live reporting:** `status.active_encode.skip_to_live` projects the
-EXISTING `RingStats` counter: successful age-based whole-backlog discards in this
-session, not capacity drops or outages. It is present for software/passthrough too;
+EXISTING `RingStats` counter: RAM backlogs that lost chunks to age in this session,
+once each, not capacity drops or outages. Only the late chunks go. It is present for
+software/passthrough too;
 absent is unknown, zero is not loss-free delivery. Reconnect preserves it; replacing
 the session resets it. No ring policy or journal event changed. Contract and tests:
 [`skip-to-live-observability.md`](../notes/skip-to-live-observability.md).
+
+**After a hold:** the worker releases the backlog in steps the socket can drain
+(`Release` in `engine/egress_signals.rs`, `Releasing` in `engine/egress.rs`) and
+stamps each chunk with its production time. Late chunks leave before the first send.
+The age limit and the release use the latency the socket connected with, not the
+requested one. Design and limits:
+[`egress-reconnect-recovery.md`](../notes/egress-reconnect-recovery.md#after-the-hold-production-time-and-a-paced-release).
 
 Raw capture classification is identity-based: only `0fd9:0066` plus the
 corroborating Cam Link card name yields `camlink`. Other raw video is `raw_video`

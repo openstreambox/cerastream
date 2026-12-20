@@ -276,10 +276,10 @@ the stream format or `ingest-proxy` behavior — it affects retransmission sched
 on the sender side only.
 
 cerastream also sets `SRTO_MININPUTBW`, which ceracoder left at 0, to the adaptive
-controller's current bitrate target (in bytes per second): the ceiling at Start,
-then every target change (applied by the sending thread with its next packet), and
-again on each reconnect. It floors libsrt's input-rate estimate, so sender pacing
-never falls below the target. Passthrough sessions leave it at 0. Like
+controller's current bitrate target plus 10 % for audio and packaging (in bytes per
+second): the bare ceiling at Start, then every target change (applied by the sending
+thread with its next packet), and again on each reconnect. It floors libsrt's
+input-rate estimate, so sender pacing never falls below the target. Passthrough sessions leave it at 0. Like
 `SRTO_OHEADBW` it is sender-side pacing only and never reaches the receiver.
 
 ### Analysis

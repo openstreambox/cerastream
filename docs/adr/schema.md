@@ -2217,7 +2217,7 @@ encoder-restart:` line naming the exact new count and the delta on every rise.
 
 The same schema `0.20.0` line, published in package `2026.9.10`, additionally exposes the existing RAM-ring
 counter as `active_encode.skip_to_live: z.number().int().nonnegative().optional()`.
-It counts successful age-triggered whole-backlog discards, not capacity evictions,
+It counts backlogs that lost chunks to age, once each, not capacity evictions,
 outages, reconnect attempts, dropped frames, lost seconds, or receiver recovery.
 It is read directly from the session ring when `active_encode` is built, including
 on the existing heartbeat and resume paths. No extra timer or event topic exists.
