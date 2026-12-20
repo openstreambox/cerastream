@@ -140,16 +140,7 @@ async fn stop_during_the_legacy_unwind(site: Unwound) {
                 source_mode: None,
             });
         },
-        // A non-RK3588 factory joins after the audit: a pixel-path violation.
-        Unwound::Audit => |session| {
-            session.pixel_audit = Some(cerastream_core::graph::Rk3588PipelineAudit::install(
-                &session.pipeline,
-            ));
-            let nested = gst::Bin::new();
-            session.pipeline.add(&nested).unwrap();
-            let software = gst::ElementFactory::make("identity").build().unwrap();
-            nested.add(&software).unwrap();
-        },
+        Unwound::Audit => super::transactions::audit_violation,
     };
     refusing_factory(&engine, &element, Arc::new(Counting::default()), shape);
     let (mut observer, _) = observe(&server).await;
