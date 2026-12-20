@@ -961,6 +961,8 @@ mod tests {
         DigitalSilence,
         /// This many levels with signal, then zero-filled buffers.
         SignalThenSilence(u32),
+        /// Four silent polls, one signal, then silence again.
+        PulseOnFifthPoll,
         StaleAfterReopen,
         ReadyOnSecondRealization,
         RecoversAfterLongPause,
@@ -1020,6 +1022,15 @@ mod tests {
                 Card::ZeroChannels => Some(AudioLevel::new(0, Vec::new(), Vec::new())),
                 Card::Producing => Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0])),
                 Card::Quiet => Some(AudioLevel::new(0, vec![-72.0, -73.0], vec![-66.0, -67.0])),
+                Card::PulseOnFifthPoll => {
+                    self.signal_levels += 1;
+                    let db = if self.signal_levels == 5 {
+                        -12.0
+                    } else {
+                        -350.0
+                    };
+                    Some(AudioLevel::new(0, vec![db; 2], vec![db; 2]))
+                }
                 Card::SignalThenSilence(levels) if self.signal_levels < levels => {
                     self.signal_levels += 1;
                     Some(AudioLevel::new(0, vec![-24.0, -25.0], vec![-11.0, -12.0]))

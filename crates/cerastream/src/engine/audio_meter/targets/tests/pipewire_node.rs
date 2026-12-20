@@ -172,3 +172,57 @@ fn a_pipewire_input_without_any_buffer_does_not_wait_for_an_answer() {
     let events = clock.run(&mut meter, &devices, steps);
     expect_states(&events, &[("a", MeterInputState::NoSignal)]);
 }
+
+/// Review finding: a stopped answer from before the signal came back once that
+/// signal faded, and reopened a running input while its next query was queued.
+#[test]
+fn older_stopped_answer_cannot_overrule_signal_while_refresh_queues() {
+    let mut clock = Clock::new();
+    let devices = registry(
+        &[
+            ("a-usb", "usbaudio"),
+            ("b-mini", "MINI"),
+            ("c-codec", "es8316"),
+            ("d-hdmi", "HDMIIN"),
+        ],
+        clock.t0,
+    );
+    let mut factory = FakeFactory::default().with(USB, Card::PulseOnFifthPoll);
+    let running = Rc::clone(&factory.node_running);
+    running.borrow_mut().insert(USB.into(), false);
+    for device in [MINI, CODEC, HDMI] {
+        factory = factory.with(device, Card::DigitalSilence);
+        running.borrow_mut().insert(device.into(), true);
+    }
+    let (factory, asked) = factory.with_node_delay(Duration::from_millis(500));
+    let opened = Rc::clone(&factory.opened);
+    let mut meter = AudioMeter::with_factory(AudioBackend::Pipewire, factory);
+    meter.set_targets(&[target("a", USB)]);
+
+    // Polls at 0.2 through 0.8 s. The stopped answer is collected at 0.8 s.
+    clock.run(&mut meter, &devices, 5);
+    assert_eq!(*asked.borrow(), [USB]);
+    running.borrow_mut().insert(USB.into(), true);
+    let pulse = clock.run(&mut meter, &devices, 1);
+    expect_states(&pulse, &[("a", MeterInputState::Level)]);
+    let quiet = clock.run(&mut meter, &devices, 7);
+    expect_states(&quiet, &[("a", MeterInputState::Quiet)]);
+
+    // Open three more inputs at 2.6 s. They queue at 2.8 s, before USB
+    // needs a fresh observation at 3.0 s. All four nodes are running.
+    meter.set_targets(&[
+        target("a", USB),
+        target("b", MINI),
+        target("c", CODEC),
+        target("d", HDMI),
+    ]);
+    let events = clock.run(&mut meter, &devices, 16);
+    let seen: Vec<_> = events.iter().flat_map(states).collect();
+    assert!(
+        !seen
+            .iter()
+            .any(|(id, state)| id == "a" && *state == MeterInputState::NoSignal),
+        "a stopped answer predating the pulse displaced real signal: {seen:?}, opens={opened:?}"
+    );
+    assert_eq!(opened.borrow().len(), 4);
+}

@@ -79,7 +79,8 @@ impl<S: MeterSidecar> Live<S> {
     /// held back (signal never is), so a fresh capture of a stopped node never
     /// counts a buffer, and its probe window waits for that answer (bounded by
     /// [`NODE_ANSWER_WAIT`]). Recent signal proves the node runs and needs no
-    /// question; once it fades, that proof stands until the next answer.
+    /// question; once it fades, that proof stands until an answer whose query
+    /// started after it.
     pub(super) fn check_pipewire_source<F: SidecarFactory>(
         &mut self,
         factory: &mut F,
@@ -88,10 +89,12 @@ impl<S: MeterSidecar> Live<S> {
         if self.route.backend != AudioBackend::Pipewire {
             return;
         }
-        let signal = self.host.last_sidecar_signal().is_some_and(|signal| {
-            self.owning_since.is_some_and(|since| signal >= since)
-                && now.saturating_duration_since(signal) < SILENT_PROBE_WINDOW
-        });
+        let last_signal = self
+            .host
+            .last_sidecar_signal()
+            .filter(|signal| self.owning_since.is_some_and(|since| *signal >= since));
+        let signal = last_signal
+            .is_some_and(|signal| now.saturating_duration_since(signal) < SILENT_PROBE_WINDOW);
         if signal || !self.host.is_metering() {
             self.host.set_source_stopped(false);
             if signal {
@@ -100,8 +103,9 @@ impl<S: MeterSidecar> Live<S> {
             return;
         }
         // Only evidence read during this owner window counts: an answer from
-        // before it may describe a node that has since gone and come back.
-        let since = self.owning_since.unwrap_or(now);
+        // before it may describe a node that has since gone and come back. Likewise
+        // signal outlasts every answer whose query started before it.
+        let since = last_signal.or(self.owning_since).unwrap_or(now);
         let node = factory.pipewire_source_node(&self.route.capture_target, since, now);
         let stopped = match node {
             SourceNode::Stopped => true,

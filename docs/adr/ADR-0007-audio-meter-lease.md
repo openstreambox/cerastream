@@ -467,7 +467,8 @@ held back, its probe window starts when its node is first answered (or signal
 arrives), at most `NODE_ANSWER_WAIT` (5 s) into the owner window, so inputs
 queued behind a slow `pw-dump` are not demoted for the queue. A capture that
 received no buffer at all keeps the plain window. Signal is never dropped, and it
-shows the node running until the next answer. A running node that is silent keeps
+shows the node running until an answer whose query started after it: an older
+answer does not come back once the signal fades. A running node that is silent keeps
 its level (after its first answer, normally tens of milliseconds), an unknown
 answer (including a query killed at its bound) counts every delivery, and the
 source meters again once its node runs. The per-input targets of §14 apply the
