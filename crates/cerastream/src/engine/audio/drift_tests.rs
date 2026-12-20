@@ -124,6 +124,28 @@ fn initial_and_rebuilt_alsa_sources_compensate_the_capture_clock() {
     }
 }
 
+/// The clock compensation brings a `capssetter`. An audited RK3588 program has to
+/// start with it, and to get a lost device back.
+#[test]
+fn initial_and_rebuilt_alsa_sources_pass_the_silicon_audit() {
+    gst::init().unwrap();
+    let program = gst::Pipeline::new();
+    let audit = cerastream_core::graph::Rk3588PipelineAudit::install(&program);
+    let device = ResolvedAudioDevice::new(AudioBackend::Alsa, "hw:CARD=fixture", "hw:CARD=fixture");
+    let mut branch = build_device_audio_source(
+        &program,
+        "fixture",
+        &device,
+        Arc::new(|_| make("audiotestsrc")),
+        false,
+        "alsa-audit",
+    )
+    .unwrap();
+    audit.violation().expect("the first source");
+    branch.rebuild().unwrap();
+    audit.violation().expect("the rebuilt source");
+}
+
 #[test]
 fn alsa_device_loss_keeps_black_video_silence_and_program_clock_running() {
     gst::init().unwrap();

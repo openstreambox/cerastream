@@ -101,6 +101,9 @@ timecode results, not listening results or a physical-device claim.
 M2 relabels a normalized 48 kHz input in integer-Hz steps through `capssetter`
 and resamples back to 48 kHz. Both factories already ship in the image's
 `gstreamer1.0-plugins-good` and base plugin packages; no package is added.
+RK3588 audits every element added to the program for software pixel paths. It
+admits this `capssetter` because its caps are audio only and `join` is on, so it
+cannot change video caps (see `docs/PREVIEW.md`). Keep both when changing it.
 The rate range is 47904 through 48096 Hz. The controller compares elapsed time
 from the first delivery with the corresponding delivered frame time, averages
 packet jitter over updates and uses a 30-second proportional loop. Integer-Hz

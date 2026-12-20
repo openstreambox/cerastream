@@ -91,6 +91,34 @@ fn audit_rk3588_factory_with_override(
     }
 }
 
+/// Whether `element` is a `capssetter` that can only relabel audio.
+///
+/// It never touches a buffer, and with `join` set it leaves caps of another media
+/// type alone. So one whose own caps are all audio has no effect on a picture,
+/// wherever it is linked. The ALSA drift adapter needs one. It is judged by this
+/// and not by [`RK3588_PIXEL_FACTORIES`], so a `capssetter` for video, or one in a
+/// [`GraphSpec`], stays refused.
+#[cfg(feature = "gst")]
+fn relabels_only_audio(element: &gstreamer::Element) -> bool {
+    use gstreamer::prelude::*;
+
+    if element
+        .factory()
+        .is_none_or(|factory| factory.name() != "capssetter")
+        || !element.property::<bool>("join")
+    {
+        return false;
+    }
+    let Some(caps) = element.property::<Option<gstreamer::Caps>>("caps") else {
+        return false;
+    };
+    !caps.is_any()
+        && !caps.is_empty()
+        && caps
+            .iter()
+            .all(|structure| structure.name().starts_with("audio/"))
+}
+
 #[cfg(feature = "gst")]
 pub struct Rk3588PipelineAudit {
     pipeline: gstreamer::Pipeline,
@@ -115,6 +143,11 @@ impl Rk3588PipelineAudit {
                 return;
             };
             let name = factory.name();
+            // A plain bin only groups elements, and each of those is judged here on
+            // its own.
+            if name == "bin" || relabels_only_audio(element) {
+                return;
+            }
             if audit_rk3588_factory(name.as_str()).is_err() {
                 *callback_violation.lock() = Some(name.to_string());
                 element.set_locked_state(true);
@@ -223,6 +256,111 @@ mod tests {
             banned.is_locked_state(),
             "rejected dynamic element cannot stream"
         );
+    }
+
+    /// A `capssetter` with `caps`, added to an audited pipeline inside a bin, as a
+    /// capture branch is.
+    fn add_capssetter(
+        caps: Option<&str>,
+        join: bool,
+    ) -> (gstreamer::Element, Result<(), GraphError>) {
+        use gstreamer::prelude::*;
+
+        gstreamer::init().expect("GStreamer init");
+        let pipeline = gstreamer::Pipeline::new();
+        let audit = Rk3588PipelineAudit::install(&pipeline);
+        let setter = gstreamer::ElementFactory::make("capssetter")
+            .property("join", join)
+            .build()
+            .expect("capssetter fixture");
+        if let Some(caps) = caps {
+            setter.set_property("caps", caps.parse::<gstreamer::Caps>().expect("caps"));
+        }
+        let branch = gstreamer::Bin::new();
+        branch.add(&setter).expect("fill the branch");
+        pipeline.add(&branch).expect("add the branch");
+        (setter, audit.violation())
+    }
+
+    #[test]
+    fn a_capssetter_for_audio_is_admitted() {
+        use gstreamer::prelude::*;
+
+        let (setter, verdict) = add_capssetter(Some("audio/x-raw,rate=48000"), true);
+        verdict.expect("relabelling audio touches no pixel");
+        assert!(!setter.is_locked_state());
+    }
+
+    #[test]
+    fn a_capssetter_that_could_relabel_video_is_refused() {
+        use gstreamer::prelude::*;
+
+        for (caps, join) in [
+            (Some("video/x-raw,format=NV12"), true),
+            (Some("video/x-raw(memory:DMABuf),format=DMA_DRM"), true),
+            (Some("audio/x-raw,rate=48000;video/x-raw"), true),
+            // Without `join` it forces its caps on any media type.
+            (Some("audio/x-raw,rate=48000"), false),
+            (Some("ANY"), true),
+            (Some("EMPTY"), true),
+            (None, true),
+        ] {
+            let (setter, verdict) = add_capssetter(caps, join);
+            assert!(
+                matches!(
+                    &verdict,
+                    Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "capssetter"
+                ),
+                "{caps:?}, join {join}: {verdict:?}"
+            );
+            assert!(setter.is_locked_state(), "{caps:?}, join {join}");
+        }
+    }
+
+    #[test]
+    fn a_banned_element_is_refused_at_any_depth_of_plain_bins() {
+        use gstreamer::prelude::*;
+
+        gstreamer::init().expect("GStreamer init");
+        let pipeline = gstreamer::Pipeline::new();
+        let audit = Rk3588PipelineAudit::install(&pipeline);
+        let outer = gstreamer::Bin::new();
+        pipeline.add(&outer).expect("add the outer bin");
+        let inner = gstreamer::Bin::new();
+        outer.add(&inner).expect("add the inner bin");
+        audit.violation().expect("a plain bin handles no pixel");
+
+        let banned = gstreamer::ElementFactory::make("videoconvert")
+            .build()
+            .expect("videoconvert fixture");
+        inner.add(&banned).expect("inject banned child");
+        assert!(matches!(
+            audit.violation(),
+            Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "videoconvert"
+        ));
+        assert!(banned.is_locked_state());
+    }
+
+    #[test]
+    fn a_capssetter_in_a_graph_description_is_refused() {
+        let mut graph = crate::graph::build(
+            PlatformProfile::Rk3588,
+            SourceKind::Hdmi,
+            EncodeSpec::new(VideoCodec::H264, AudioCodec::Aac),
+            &Overrides {
+                video_device: Some("/dev/test-capture".into()),
+                audio_device: Some("hw:CARD=test-capture".into()),
+                ..Overrides::default()
+            },
+        )
+        .expect("RK3588 fixture graph builds");
+        let mut setter = graph.elements[0].clone();
+        setter.factory = "capssetter".into();
+        graph.elements.push(setter);
+        assert!(matches!(
+            audit_rk3588_graph(&graph),
+            Err(GraphError::SoftwarePixelPathRejected { factory }) if factory == "capssetter"
+        ));
     }
 
     #[test]

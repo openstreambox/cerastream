@@ -77,9 +77,11 @@ write or a write stalled for five seconds.
 RK3588 runs a silicon-only video policy. Planned graphs and elements added later
 by GStreamer bins are checked against the RK3588 factory allow-list; software
 pixel paths fail as `software-pixel-path-rejected` unless the debug-only
-`CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` override is set. Its decoder ladder contains
-only `mppvideodec` / `mppjpegdec`, and `get-capabilities.pixel_paths` reports
-`silicon-only`.
+`CERASTREAM_ALLOW_SOFTWARE_PIXEL=1` override is set. A plain `bin` is not judged
+itself; every element put into it is. One factory is judged by its settings: a `capssetter` added later passes only while all its caps are audio and
+`join` is on, because it can't change video caps then. The ALSA program-audio
+adapter needs it. The decoder ladder contains only `mppvideodec` / `mppjpegdec`,
+and `get-capabilities.pixel_paths` reports `silicon-only`.
 
 Preview encode now defaults to the RK3588 `mpph264enc` descriptor for both live
 and idle preview. The idle director synchronously releases that encoder before a
