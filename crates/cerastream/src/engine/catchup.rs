@@ -364,6 +364,15 @@ impl CatchUpRing {
         }
     }
 
+    /// Whether media is missing ahead of the next unsent chunk, so that a marker
+    /// may have to go out before it.
+    pub(crate) fn next_is_discontinuous(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.sent_seq < inner.next_seq
+            && (inner.discontinuity_pending
+                || inner.chunks[(inner.sent_seq - inner.head_seq) as usize].prefix_removed)
+    }
+
     /// Worker side: `seq` was DELIVERED to the transport. A no-op when a
     /// concurrent overflow already moved the cursor past it.
     pub(crate) fn commit_sent(&self, seq: u64) {

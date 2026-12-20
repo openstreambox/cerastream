@@ -35,7 +35,9 @@ use super::catchup::{
     window_bytes, window_ms, CatchUpRing, RING_ABSOLUTE_CAP_BYTES, RING_MAX_WINDOW_MS,
     RING_MIN_WINDOW_MS,
 };
-use super::egress::{egress_loop, join_bounded, EgressCtx, EgressWorker, EGRESS_JOIN_DEADLINE_MS};
+use super::egress::{
+    egress_loop, join_bounded, EgressCtx, EgressWorker, Releasing, EGRESS_JOIN_DEADLINE_MS,
+};
 use super::egress_signals::{
     resume_rewind_chunks, LinkEdgeLog, Release, SendBufferDetector, RELEASE_MAX_MS,
     RTT_STALE_SAMPLES, SND_BUF_ALARM_PKTS,
@@ -2075,6 +2077,58 @@ fn the_gap_marker_takes_its_place_in_a_step() {
     let step = harness.link.sent().split_off(before);
     assert_eq!(step[0].len(), TS_PACKET_LEN, "the marker goes first");
     assert_eq!(step.len(), RELEASE_STEP_PKTS);
+}
+
+/// A step with room for a chunk but not for the marker ahead of it has to wait, and
+/// the chunk that says the socket is back goes with its marker however full it is.
+#[test]
+fn a_step_without_room_for_the_gap_marker_waits() {
+    if !gst_ready("a_step_without_room_for_the_gap_marker_waits") {
+        return;
+    }
+    let one_left = RELEASE_STEP_PKTS as i32 - 1;
+    for gap in [false, true] {
+        let harness = Harness::new(true, None, None);
+        let worker = harness.worker();
+        let now_ms = harness.engine.egress_ctx().now_ms() + 10_000;
+        if gap {
+            harness.ring.push(&ts_chunk(1), now_ms - 5_000);
+        }
+        for _ in 0..40 {
+            harness.ring.push(&ts_chunk(2), now_ms);
+        }
+        harness.link.set_snd_buf_pkts(one_left);
+        let mut releasing = Releasing::default();
+        releasing.note_rtt(5.0);
+        assert_eq!(releasing.begin(&worker, now_ms), gap);
+        assert_eq!(harness.ring.next_is_discontinuous(), gap);
+        assert!(!releasing.must_wait(&worker, now_ms), "the first one goes");
+
+        releasing.spend(TS_PACKET_LEN * 7, PAYLOAD_FULL, gap);
+        assert_eq!(releasing.must_wait(&worker, now_ms), gap);
+        harness.link.set_snd_buf_pkts(one_left - 1);
+        assert!(!releasing.must_wait(&worker, now_ms));
+    }
+}
+
+#[test]
+fn a_release_without_a_new_round_trip_drops_by_the_latency_alone() {
+    if !gst_ready("a_release_without_a_new_round_trip_drops_by_the_latency_alone") {
+        return;
+    }
+    let harness = Harness::new(true, None, None);
+    let mut worker = harness.worker();
+    worker.latency_ms = 500;
+    let now_ms = harness.engine.egress_ctx().now_ms() + 10_000;
+    harness.ring.push(&ts_chunk(1), now_ms - 600);
+    for _ in 0..40 {
+        harness.ring.push(&ts_chunk(2), now_ms - 350);
+    }
+    let mut releasing = Releasing::default();
+    releasing.note_rtt(400.0);
+    harness.link.broken.store(true, Ordering::Release);
+    assert!(releasing.begin(&worker, now_ms));
+    assert_eq!(harness.ring.stats().backlog_chunks, 40);
 }
 
 /// What a socket didn't take may be replayed on the next one, so a failure ends

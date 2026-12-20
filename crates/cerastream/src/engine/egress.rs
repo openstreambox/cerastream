@@ -375,7 +375,7 @@ impl EgressWorker {
 
 /// The worker's side of a [`Release`]: what it knows about the path, and how much
 /// the socket may still take in the current step.
-struct Releasing {
+pub(super) struct Releasing {
     release: Option<Release>,
     room: i64,
     rtt_ms: f64,
@@ -395,22 +395,27 @@ impl Default for Releasing {
 
 impl Releasing {
     /// Whether this dropped the first media of a backlog, as [`Self::drop_late`].
-    fn begin(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
+    pub(super) fn begin(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
         // A disk spool means completeness over liveness, so its backlog isn't
         // thinned out by a release.
         if worker.spool.is_some() {
             return false;
         }
         // The last reading is from before the hold, and the path may have changed.
-        if let Ok(stats) = worker.transport.stats() {
-            self.note_rtt(stats.rtt_ms);
-        }
+        // Without a new one the round trip counts as unknown: that drops less.
+        self.note_rtt(worker.transport.stats().map_or(0.0, |stats| stats.rtt_ms));
         self.release = Some(Release::starting_at(now_ms, worker.latency_ms));
         // The socket is back, and only a delivered chunk says so (§9.3): one goes
         // out however full the socket is. It must be one that can still arrive in
         // time.
-        self.room = worker.packets_per_chunk() as i64;
-        self.drop_late(worker, now_ms, false)
+        let dropped = self.drop_late(worker, now_ms, false);
+        self.room = Self::next_packets(worker);
+        dropped
+    }
+
+    /// How many packets the next chunk takes, with the marker of a gap ahead of it.
+    fn next_packets(worker: &EgressWorker) -> i64 {
+        worker.packets_per_chunk() as i64 + i64::from(worker.handles.ring.next_is_discontinuous())
     }
 
     /// The socket is in trouble again. What it didn't take may have to be replayed
@@ -426,7 +431,7 @@ impl Releasing {
         }
     }
 
-    fn note_rtt(&mut self, rtt_ms: f64) {
+    pub(super) fn note_rtt(&mut self, rtt_ms: f64) {
         self.rtt_ms = rtt_ms;
         if rtt_ms > 0.0 {
             self.min_rtt_ms = self.min_rtt_ms.min(rtt_ms);
@@ -445,12 +450,11 @@ impl Releasing {
     }
 
     /// Whether the next chunk has to wait until the socket has room for it.
-    fn must_wait(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
+    pub(super) fn must_wait(&mut self, worker: &EgressWorker, now_ms: u64) -> bool {
         let Some(release) = self.release else {
             return false;
         };
-        let packets_per_chunk = worker.packets_per_chunk();
-        let chunk_room = packets_per_chunk as i64;
+        let chunk_room = Self::next_packets(worker);
         let backlog = worker.handles.ring.stats().backlog_chunks as u64;
         if release.is_over(now_ms, backlog) {
             self.release = None;
@@ -461,8 +465,11 @@ impl Releasing {
                         worker.handles.target_bps.load(Ordering::Relaxed),
                         self.min_rtt_ms,
                         depth,
-                        packets_per_chunk,
+                        worker.packets_per_chunk(),
                     );
+                    if depth <= 0 {
+                        self.room = self.room.max(chunk_room);
+                    }
                     if self.room < chunk_room {
                         return true;
                     }
@@ -480,7 +487,7 @@ impl Releasing {
     }
 
     /// Charges a chunk, and the marker that goes ahead of it as its own packet.
-    fn spend(&mut self, bytes: usize, payload_size: usize, marked: bool) {
+    pub(super) fn spend(&mut self, bytes: usize, payload_size: usize, marked: bool) {
         if self.release.is_some() {
             self.room -= bytes.div_ceil(payload_size.max(1)) as i64 + i64::from(marked);
         }
