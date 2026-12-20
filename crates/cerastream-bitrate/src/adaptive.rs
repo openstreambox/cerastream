@@ -3,10 +3,10 @@
 // Copyright (C) 2026 CERALIVE
 //! Adaptive balancer: a port of ceracoder `bitrate_control.c` +
 //! `balancer_adaptive.c`. Every arithmetic step mirrors the C, including the
-//! `int`/`double` truncation points, with three exceptions: the previous RTT sample
+//! `int`/`double` truncation points, with four exceptions: the previous RTT sample
 //! keeps its fraction, a light cut does not delay a heavy one, and no increase happens
-//! while a decrease condition holds (see "Deliberate semantic deviations" in the crate
-//! README).
+//! while a decrease condition holds or while the stream does not fill the target (see
+//! "Deliberate semantic deviations" in the crate README).
 
 use crate::balancer::{Balancer, BalancerInput, BalancerOutput};
 use crate::config::BalancerConfig;
@@ -38,6 +38,11 @@ pub struct Adaptive {
     prev_rtt: f64,
 
     throughput: f64,
+    /// The target as handed out, averaged as `throughput` is, so both lag alike.
+    asked: f64,
+    /// The last target a stream filled up to the next increase, or the current one
+    /// where that is less.
+    proven: i32,
 
     prev_pkt_loss: i64,
     prev_pkt_retrans: i64,
@@ -75,6 +80,18 @@ impl Adaptive {
         // would read as congestion. Start it at the seeded rate, in the units `step`
         // accumulates (bps / 1024).
         self.throughput = f64::from(self.cur_bitrate.max(0)) / 1024.0;
+        self.asked = self.throughput;
+        self.proven = self.cur_bitrate;
+    }
+
+    /// The target as it is handed out.
+    const fn rounded(&self) -> i32 {
+        self.cur_bitrate / BITRATE_ROUNDING_BPS * BITRATE_ROUNDING_BPS
+    }
+
+    /// What the line is known to carry.
+    pub(crate) fn proven_bps(&self) -> i32 {
+        self.proven
     }
 
     #[must_use]
@@ -104,6 +121,8 @@ impl Adaptive {
             prev_rtt: f64::from(RTT_INITIAL),
 
             throughput: 0.0,
+            asked: 0.0,
+            proven: config.max_bitrate,
 
             prev_pkt_loss: 0,
             prev_pkt_retrans: 0,
@@ -128,7 +147,7 @@ impl Balancer for Adaptive {
     // Parity port of `bitrate_update`. `f64 == 0.0` sentinels and the int/double
     // truncations below are intentional: they reproduce the C controller. The
     // deviations are `prev_rtt`, which is not truncated, the separate heavy-cut
-    // deadline, and the congestion veto on increases.
+    // deadline, and the two vetoes on increases: congestion and an unfilled target.
     #[allow(clippy::float_cmp)]
     #[allow(
         clippy::suspicious_operation_groupings,
@@ -188,6 +207,10 @@ impl Balancer for Adaptive {
 
         self.throughput *= EMA_THROUGHPUT;
         self.throughput += (input.send_rate_mbps * 1000.0 * 1000.0 / 1024.0) * EMA_THROUGHPUT_NEW;
+        self.asked *= EMA_THROUGHPUT;
+        self.asked += f64::from(self.rounded()) / 1024.0 * EMA_THROUGHPUT_NEW;
+        // A transport that measures no round trip has no current send rate either.
+        let filled = rtt <= 0.0 || self.throughput >= self.asked * FILLED_FROM;
 
         let bs_th3 = ((self.bs_avg + self.bs_jitter) * BS_TH3_MULT) as i32;
 
@@ -232,9 +255,14 @@ impl Balancer for Adaptive {
             && !floor_congestion
             && !heavy_congestion
             && !light_congestion
+            // It also raises the rate while the encoder sends almost nothing. The
+            // line then looks empty at any target.
+            && filled
             && rtt_int < rtt_th_min
             && self.rtt_avg_delta < RTT_STABLE_DELTA
         {
+            // The stream has filled this target, but not the next one.
+            self.proven = self.cur_bitrate;
             bitrate += i64::from(self.incr_step) + bitrate / BITRATE_INCR_SCALE;
             self.next_bitrate_incr = input.timestamp + self.incr_interval as u64;
         }
@@ -243,11 +271,10 @@ impl Balancer for Adaptive {
             .min(i64::from(self.max_bitrate))
             .max(i64::from(self.min_bitrate));
         self.cur_bitrate = bitrate as i32;
-
-        let rounded_br = self.cur_bitrate / BITRATE_ROUNDING_BPS * BITRATE_ROUNDING_BPS;
+        self.proven = self.proven.min(self.cur_bitrate);
 
         BalancerOutput {
-            new_bitrate: rounded_br,
+            new_bitrate: self.rounded(),
             throughput: self.throughput,
             rtt: rtt_int,
             rtt_th_min,

@@ -22,7 +22,9 @@ use std::collections::VecDeque;
 
 use crate::balancer::{Balancer, BalancerInput, BalancerOutput, Delivery};
 use crate::config::BalancerConfig;
-use crate::constants::{AIMD_DEF_INCR_INTERVAL, AIMD_DEF_INCR_RATE, BITRATE_ROUNDING_BPS};
+use crate::constants::{
+    AIMD_DEF_INCR_INTERVAL, AIMD_DEF_INCR_RATE, BITRATE_ROUNDING_BPS, FILLED_FROM,
+};
 
 /// The lowest round trip of this time stands for the empty line. Long enough to
 /// outlive a queue, short enough to accept a new route.
@@ -133,16 +135,28 @@ struct Sample {
     /// Everything that can hold acknowledgements back: reported losses and packets
     /// the sender dropped.
     holes: u64,
+    /// What the targets handed out so far add up to, in bits.
+    asked: f64,
 }
 
 /// What happened between two samples.
 #[derive(Debug, Clone, Copy)]
 struct Span {
     acked_bps: f64,
+    /// The mean target, and what the encoder made of it.
+    asked_bps: f64,
+    sent_bps: f64,
     repairs: f64,
     /// Acknowledgements are cumulative. They only measure delivery while no packet
     /// is missing.
     whole: bool,
+}
+
+impl Span {
+    /// Whether the encoder sent about what it was asked for.
+    fn is_filled(&self) -> bool {
+        self.sent_bps >= self.asked_bps * FILLED_FROM
+    }
 }
 
 /// The readings an answer of the peer changes, and when they last did.
@@ -182,6 +196,10 @@ pub struct Aimd {
     care: Care,
 
     rate: f64,
+    /// The last rate a stream filled, or the current one where that is less.
+    proven: f64,
+    /// See [`Sample::asked`].
+    asked: f64,
     /// What the line last proved to carry, infinite until a cut measured it.
     /// Growth is fast below it.
     ceiling: f64,
@@ -228,6 +246,8 @@ impl Aimd {
             cut_pause: CUT_PAUSE_MS.max(config.aimd_decr_interval.max(0) as u64),
 
             rate: max,
+            proven: max,
+            asked: 0.0,
             ceiling: f64::INFINITY,
             grow: care.grow_first,
             care,
@@ -267,6 +287,7 @@ impl Aimd {
         self.next_cut = 0;
         self.grow = self.care.grow_first;
         self.rate = self.bounded(seed_bps.map_or(self.max, f64::from));
+        self.proven = self.rate;
         self.top = self.rate;
         self.ceiling = seed_bps.map_or(f64::INFINITY, |_| self.rate);
         self.next_grow = seed_bps.map_or(0, |_| now.saturating_add(self.incr_pause));
@@ -281,9 +302,40 @@ impl Aimd {
         delivery: Option<&Delivery>,
         held: bool,
     ) -> BalancerOutput {
+        let last_step = self.last_step.replace(input.timestamp);
+        if let Some(last) = last_step {
+            self.asked +=
+                f64::from(self.rounded()) * input.timestamp.saturating_sub(last) as f64 / 1_000.0;
+        }
+        let output = self.control(input, delivery, held, last_step);
+        self.proven = match self.span(DELIVERY_WINDOW_MS) {
+            _ if delivery.is_none() => self.rate,
+            // The mean, as an increase of this moment is not filled yet.
+            Some(span) if span.is_filled() => self.rate.min(span.asked_bps),
+            _ => self.proven.min(self.rate),
+        };
+        output
+    }
+
+    /// The target as it is handed out.
+    const fn rounded(&self) -> i32 {
+        self.rate as i32 / BITRATE_ROUNDING_BPS * BITRATE_ROUNDING_BPS
+    }
+
+    /// The last rate that a stream filled, or the current one where that is less.
+    pub(crate) fn proven_bps(&self) -> i32 {
+        self.proven as i32
+    }
+
+    fn control(
+        &mut self,
+        input: &BalancerInput,
+        delivery: Option<&Delivery>,
+        held: bool,
+        last_step: Option<u64>,
+    ) -> BalancerOutput {
         let now = input.timestamp;
         let rtt = input.rtt;
-        let last_step = self.last_step.replace(now);
         if rtt <= 0.0 {
             if held {
                 self.interrupt(now);
@@ -358,6 +410,11 @@ impl Aimd {
                 && !behind
                 && queue < limit * QUEUE_CLEAR
                 && repairs < REPAIR_LIMIT / 2.0
+                // An empty line shows no queue at any rate.
+                && (delivery.is_none()
+                    || self
+                        .span(DELIVERY_WINDOW_MS)
+                        .is_some_and(|span| span.is_filled()))
             {
                 self.raise(now, base as u64);
             }
@@ -433,6 +490,7 @@ impl Aimd {
                 holes: d
                     .dropped_pkts
                     .saturating_add(u64::try_from(input.pkt_loss_total).unwrap_or(0)),
+                asked: self.asked,
             });
         }
         while self
@@ -473,6 +531,8 @@ impl Aimd {
         let ms = last.at.saturating_sub(first.at).max(1) as f64;
         Some(Span {
             acked_bps: acked * self.pkt_bits * 1_000.0 / ms,
+            asked_bps: (last.asked - first.asked) * 1_000.0 / ms,
+            sent_bps: sent * self.pkt_bits * 1_000.0 / ms,
             repairs: repairs / (sent + repairs + 1.0),
             whole: last.holes == first.holes,
         })
@@ -579,7 +639,7 @@ impl Aimd {
         acked_bps: f64,
     ) -> BalancerOutput {
         BalancerOutput {
-            new_bitrate: self.rate as i32 / BITRATE_ROUNDING_BPS * BITRATE_ROUNDING_BPS,
+            new_bitrate: self.rounded(),
             throughput: acked_bps,
             rtt: input.rtt as i32,
             rtt_th_min: base as i32,

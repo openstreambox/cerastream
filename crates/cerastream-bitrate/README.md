@@ -12,7 +12,7 @@ decoupled from libsrt: it takes a transport-agnostic `LinkStats`, optionally a
 
 | Balancer | Behaviour |
 |----------|-----------|
-| `adaptive` (default) | RTT + send-buffer EMA control. Increase `30 Kbps + 3.3%` every ≥500 ms when stable; light decrease `100 Kbps` every ≥200 ms; heavy decrease `100 Kbps + 10%` every ≥250 ms; emergency drop to `min` on RTT ≥ latency/3 or buffer > `bs_th3`. Packet-loss congestion at `loss_rate > 0.5`. |
+| `adaptive` (default) | RTT + send-buffer EMA control. Increase `30 Kbps + 3.3%` every ≥500 ms when stable and the stream fills the target; light decrease `100 Kbps` every ≥200 ms; heavy decrease `100 Kbps + 10%` every ≥250 ms; emergency drop to `min` on RTT ≥ latency/3 or buffer > `bs_th3`. Packet-loss congestion at `loss_rate > 0.5`. |
 | `fixed` | Emits `max_bitrate` (rounded to 100 Kbps) unconditionally. |
 | `aimd` | Cuts to what the peer acknowledged when a queue builds, keeps the rate through an interruption, and goes back fast to what the line last carried. See [below](#aimd). |
 
@@ -34,6 +34,7 @@ tells the two apart.
 | Over 30 % of the packets are repairs | Cuts to 90 % of what was acknowledged. A radio's own loss stays far below that. |
 | The oldest packet is undelivered for a round trip and 450 ms (at most 80 % of the latency), without a queue | Cuts to 70 %. One of several links has died. |
 | Nothing comes back for a round trip and 200 ms, or the egress holds the media | Keeps the rate: an interruption says nothing about the line. Its backlog doesn't count for up to 10 s, its repairs for 3 s. |
+| The encoder sends less than three quarters of the target (over 600 ms) | Does not grow: the line looks empty at any target. Cuts still happen. |
 | None of these | Grows by half every 300 ms up to 95 % of what the line last carried, then by 6 % a step, and faster with every step that holds. |
 
 Below a latency of 2 s a missing packet has fewer repairs before it is late. There the
@@ -46,8 +47,9 @@ Then it decides nothing, and without a `Delivery` account the rate goes up to th
 maximum. The account names its connection, and a new one starts the measurements over.
 
 New bounds keep what is known about the line. When standby ends, the rate starts at the
-last live one and that counts as what the line last carried; after a long standby it
-starts at the maximum. The round trip seen during standby stays.
+last live one that the stream filled (see [Live limits](#live-limits)) and that counts as
+what the line last carried; after a long standby it starts at the maximum. The round trip
+seen during standby stays.
 
 Acknowledgements are cumulative and stop at the first missing packet, so they only
 measure the line while no packet is missing. With a hole, a cut is at most 25 % of the
@@ -104,7 +106,16 @@ moved only by heavy cuts and the floor; the light deadline is never earlier than
 
 Both change only the decisions made in congested steps; a later clean step can still differ
 because it starts from the state those decisions left. The cmocka cases are unchanged.
-[`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) covers all three deviations.
+[`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) covers these three deviations.
+
+**`adaptive`: no increase while the stream does not fill the target.** The C controller
+raises the target on an empty line, whatever the encoder makes of it. A dark picture takes
+almost no bitrate, so the target climbs to rates nobody tried, and the returning picture
+overruns the line. Here an increase also needs a send rate of at least three quarters of the
+target (`FILLED_FROM`), both averaged alike, the target as it was handed out. An encoder
+that stays somewhat below its target keeps the growth it had. A transport that measures no
+round trip has no current send rate either, so there the check is off.
+[`tests/dark_picture.rs`](tests/dark_picture.rs) covers it for `adaptive` and `aimd`.
 
 Two structural notes that are *not* behaviour changes:
 
@@ -130,6 +141,9 @@ cargo clippy -p cerastream-bitrate -- -D warnings
 - [`tests/adaptive_rtt_trend.rs`](tests/adaptive_rtt_trend.rs) — recovery from the floor at
   fractional RTTs, no increase on any step while the RTT climbs or the queue stays above
   the heavy threshold, and a heavy cut right after a light one.
+- [`tests/dark_picture.rs`](tests/dark_picture.rs) — a modelled line whose picture goes
+  dark and returns: no growth meanwhile, no resume above what the line carried, and
+  unchanged growth for a stream that fills its target.
 - [`tests/proptest_bounds.rs`](tests/proptest_bounds.rs) — 10 000 random stat sequences;
   output is always within `[min, max]` and a 100 Kbps multiple.
 - [`tests/pathological.rs`](tests/pathological.rs) — `rtt=0`, `loss=None`,
@@ -149,6 +163,9 @@ increase runs for one full interval, and adaptive also starts its throughput
 estimate at the seed, because a zero estimate puts the heavy-cut buffer limit at
 zero and the first in-flight packets would cut the seeded rate. Fixed ignores the
 seed. [`tests/standby_seed.rs`](tests/standby_seed.rs) covers it.
+
+`proven_bps` is the seed to save: the last target that the stream filled, or the current
+one where that is less. An increase counts only once the stream has filled it.
 
 ## Clock
 

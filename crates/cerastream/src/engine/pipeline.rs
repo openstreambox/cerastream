@@ -351,7 +351,7 @@ pub(crate) fn wait_switch_gap(metrics: &Arc<Mutex<SwitchMetrics>>) -> Option<f64
 /// have changed and the controller starts at the ceiling, as before.
 const STANDBY_SEED_TTL_MS: u64 = 60_000;
 
-/// The rate to resume from on leaving standby: the last live rate, if standby
+/// The rate to resume from on leaving standby: the saved live rate, if standby
 /// began at most [`STANDBY_SEED_TTL_MS`] ago.
 fn standby_seed(
     last_live_bps: Option<i32>,
@@ -440,7 +440,7 @@ pub(crate) fn bitrate_loop(
     // reload used to update the session and never reach the running balancer,
     // because the floor was copied in once at spawn time (see `bitrate_bounds`).
     let mut live = None;
-    // The last rate applied outside standby, and when the current standby began
+    // The last rate the stream filled outside standby, and when the current standby began
     // (ms since `origin`). Leaving standby resumes from that rate, so a short
     // standby does not restart the controller at the ceiling and collapse it.
     let mut last_live_bps: Option<i32> = None;
@@ -511,7 +511,9 @@ pub(crate) fn bitrate_loop(
         let out = runner.step_with_delivery(&input, delivery.as_ref(), held);
         let target_kbps = floor_bitrate_kbps((out.new_bitrate / 1000).max(0) as u32, min_kbps);
         if !standby {
-            last_live_bps = Some(i32::try_from(u64::from(target_kbps) * 1000).unwrap_or(i32::MAX));
+            // The camera is dark for seconds before the program leaves it. What the
+            // target did meanwhile was never tried.
+            last_live_bps = Some(kbps_to_bps_i32(target_kbps).min(runner.proven_bps()));
         }
         if let Err(error) = apply_bitrate(target_kbps) {
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");

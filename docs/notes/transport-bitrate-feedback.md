@@ -29,6 +29,9 @@ The transcode-session wire is:
 5. Commands and ticks publish the encoder target separately from the configured
    ceiling, and hand it to the egress worker, which sizes a paced release by it. During standby, a live edit updates the reported ceiling and the
    limits to restore without lifting the temporary floor.
+6. The loop saves the rate to resume from on every tick outside standby: the target, but
+   at most `runner.proven_bps`, the last one the stream filled. The camera can be dark for
+   seconds before standby begins, and the target says nothing about the line then.
 
 Passthrough has no encoder and starts no bitrate thread. A throttle is neither a
 start failure nor a reconnect request. No detector threshold, reconnect deadline,

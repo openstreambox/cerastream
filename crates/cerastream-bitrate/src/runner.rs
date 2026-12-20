@@ -30,7 +30,7 @@ impl std::error::Error for RunnerError {}
 enum BalancerState {
     Adaptive(Adaptive),
     Fixed(Fixed),
-    Aimd(Aimd),
+    Aimd(Box<Aimd>),
 }
 
 impl BalancerState {
@@ -38,7 +38,7 @@ impl BalancerState {
         match kind {
             BalancerKind::Adaptive => Self::Adaptive(Adaptive::new(config)),
             BalancerKind::Fixed => Self::Fixed(Fixed::new(config)),
-            BalancerKind::Aimd => Self::Aimd(Aimd::new(config)),
+            BalancerKind::Aimd => Self::Aimd(Box::new(Aimd::new(config))),
         }
     }
 
@@ -159,6 +159,18 @@ impl BalancerRunner {
             }
             BalancerState::Aimd(b) => b.resume(seed_bps, ts),
             BalancerState::Fixed(_) => {}
+        }
+    }
+
+    /// The last target, or less where the stream did not fill it: what the line is
+    /// known to carry. This is the rate to leave standby with. A transport that
+    /// measures nothing can't tell, so every target counts as filled there.
+    #[must_use]
+    pub fn proven_bps(&self) -> i32 {
+        match &self.state {
+            BalancerState::Adaptive(b) => b.proven_bps(),
+            BalancerState::Aimd(b) => b.proven_bps(),
+            BalancerState::Fixed(_) => self.config.max_bitrate,
         }
     }
 

@@ -756,6 +756,35 @@ fn standby_flap_does_not_sawtooth() {
     }
 }
 
+/// Standby begins on the tick of an increase, so no stream has filled that target.
+#[test]
+fn standby_resumes_at_a_rate_the_stream_has_filled() {
+    let mut raised = None;
+    let transport = Arc::new(SimulatedTransport::new(link_at(3_000, 6_000)));
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 3_000)));
+    let applied = run_loop(
+        BalancerAlgorithm::Adaptive,
+        Arc::clone(&transport),
+        Arc::clone(&bounds),
+        |values| {
+            let tick = values.len();
+            *transport.stats.lock() = link_at(values[tick - 1], 6_000);
+            match raised {
+                _ if tick == 1 => bounds.set(BitrateBounds::new(300, 8_000)),
+                None if values[tick - 1] > values[tick - 2] => {
+                    raised = Some(tick);
+                    bounds.standby(300, 8_000);
+                }
+                Some(at) if tick == at + 5 => bounds.set(BitrateBounds::new(300, 8_000)),
+                _ => {}
+            }
+            raised.is_some_and(|at| tick == at + 6) || tick == 500
+        },
+    );
+    let at = raised.expect("an increase");
+    assert_eq!(applied[at + 5], applied[at - 2], "{:?}", changes(&applied));
+}
+
 #[test]
 fn edit_during_standby_keeps_the_seed() {
     for algorithm in [BalancerAlgorithm::Adaptive, BalancerAlgorithm::Aimd] {
