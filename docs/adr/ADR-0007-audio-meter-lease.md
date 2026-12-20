@@ -449,7 +449,9 @@ link to the dead node stays `active`. Counting those as delivery kept a failed
 source on a permanent silent meter. A PipeWire capture that carries no recent
 signal therefore asks the factory for its source node's state, from its first
 tick on. Production reads it with one `pw-dump` of the target on its own thread,
-bounded by a kill timer and an output cap. Each answer carries the time its query
+bounded by a kill timer and an output cap. A node whose ALSA capture the kernel
+holds open but stopped counts as not running, and such a reading is taken twice
+(ADR-0010, "A stopped source in a running program"). Each answer carries the time its query
 started. Only an answer whose query started since the capture's owner window
 began counts, so a capture is never judged by a namesake from before a
 reconnect. The latest such answer stands from the moment it is collected,

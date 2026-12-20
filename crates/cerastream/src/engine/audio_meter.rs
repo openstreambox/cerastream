@@ -14,7 +14,7 @@
 mod barrier;
 mod demotion;
 pub(super) mod mode;
-mod node_state;
+pub(super) mod node_state;
 mod program_report;
 mod quarantine;
 mod targets;

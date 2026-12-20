@@ -31,7 +31,10 @@ use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 #[path = "audio/drift_tests.rs"]
 mod drift_tests;
 mod preflight;
+mod source_watch;
 mod target;
+
+use source_watch::{Delivery, SourceWatch};
 
 use super::audio_bridge::{attach_capture, fix_clock, program_source as pipewire_program_source};
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
@@ -128,7 +131,8 @@ pub(crate) struct ProgramAudioBranch {
     active: AudioLeg,
     rebuild_failure_log: Option<FailureLogLimiter>,
     availability: AudioDeviceAvailability,
-    delivered_buffers: Arc<AtomicU64>,
+    delivery: Arc<Delivery>,
+    source_watch: SourceWatch,
     /// Running time from which the output carries only the device, or `u64::MAX` while it
     /// carries the silence companion.
     device_since: Arc<AtomicU64>,
@@ -230,11 +234,14 @@ impl ProgramAudioBranch {
                 }
             }
         }
-        self.availability.health(
-            present,
-            self.device_healthy(),
-            self.delivered_buffers.load(Ordering::Relaxed),
-        )
+        let stopped = self.capture_bridge.is_some()
+            && self
+                .source_watch
+                .stopped(self.device.target(), &self.delivery, Instant::now());
+        let healthy =
+            self.availability
+                .health(present, self.device_healthy(), self.delivery.buffers());
+        healthy && !stopped
     }
 
     /// Point `active-pad` at `leg` and record it (so reporting/`switch-audio`
@@ -340,15 +347,19 @@ impl ProgramAudioBranch {
             guard.transfer();
         }
         self.source = src;
-        self.availability
-            .note_rebuilt(self.delivered_buffers.load(Ordering::Relaxed));
+        self.availability.note_rebuilt(self.delivery.buffers());
         Ok(())
     }
 
     fn rebuild_pipewire_bridge(&mut self) -> Result<(), EngineError> {
-        if self.capture_bridge.is_some() && !self.availability.rebuild_required {
+        if self.capture_bridge.is_some()
+            && !self.availability.rebuild_required
+            && !self.source_watch.needs_reopen()
+        {
             return Ok(());
         }
+        // Until the new capture is open, also when opening it fails.
+        self.availability.rebuild_required = true;
         if let Some(bridge) = self.capture_bridge.as_ref() {
             close_capture(bridge, self.device.release(), &self.device.safety)?;
             self.capture_bridge = None;
@@ -360,8 +371,8 @@ impl ProgramAudioBranch {
             &self.source,
         )?;
         self.capture_bridge = bridge.into_owned();
-        self.availability
-            .note_rebuilt(self.delivered_buffers.load(Ordering::Relaxed));
+        self.source_watch.note_opened(Instant::now());
+        self.availability.note_rebuilt(self.delivery.buffers());
         Ok(())
     }
 
@@ -474,17 +485,11 @@ pub(super) fn build_audio_leg_chain_named(
     Ok((convert, sink_pad))
 }
 
-fn watch_audio_delivery(head: &gst::Element) -> Result<Arc<AtomicU64>, EngineError> {
-    let delivered_buffers = Arc::new(AtomicU64::new(0));
-    let delivered_buffers_probe = Arc::clone(&delivered_buffers);
+fn watch_audio_delivery(head: &gst::Element) -> Result<Arc<Delivery>, EngineError> {
     let sink = head
         .static_pad("sink")
         .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
-    sink.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        delivered_buffers_probe.fetch_add(1, Ordering::Relaxed);
-        gst::PadProbeReturn::Ok
-    });
-    Ok(delivered_buffers)
+    Ok(Delivery::watch(&sink))
 }
 
 fn build_pipewire_capture_bridge<'a>(
@@ -509,7 +514,7 @@ fn build_pipewire_capture_bridge<'a>(
     if let Some(leaf) = leaf {
         leaf.transfer();
     }
-    let delivered_buffers = watch_audio_delivery(&sink)?;
+    let delivery = watch_audio_delivery(&sink)?;
     let safety = device.safety.clone();
     let playing = move |element: &gst::Element| {
         safety.admit().is_ok() && element.set_state(gst::State::Playing).is_ok()
@@ -528,7 +533,7 @@ fn build_pipewire_capture_bridge<'a>(
         || Instant::now() + PIPEWIRE_BRIDGE_OPEN_TIMEOUT,
         |release| release.deadline(PIPEWIRE_BRIDGE_OPEN_TIMEOUT),
     );
-    while delivered_buffers.load(Ordering::Relaxed) == 0 {
+    while delivery.buffers() == 0 {
         if Instant::now() >= deadline {
             return Err(audio_device_unavailable(AudioBackend::Pipewire, target));
         }
@@ -892,7 +897,7 @@ pub(super) fn build_device_audio_source(
             .ok_or_else(|| EngineError::Internal("audio device leg head has no sink pad".into()))?;
         super::capture_eos::contain(&input, |_| {});
     }
-    let delivered_buffers = watch_audio_delivery(&device_head)?;
+    let delivery = watch_audio_delivery(&device_head)?;
     link(&source, &device_head)?;
 
     let silence = make_silence_source(container)?;
@@ -942,7 +947,8 @@ pub(super) fn build_device_audio_source(
             rebuild_required: initially_lost,
             delivery_floor: None,
         },
-        delivered_buffers,
+        delivery,
+        source_watch: SourceWatch::new(Instant::now()),
         device_since: Arc::new(AtomicU64::new(if initially_lost { u64::MAX } else { 0 })),
         released: false,
     })
@@ -1218,7 +1224,7 @@ mod failure_log_tests {
             assert_eq!(branch.active_id(), "program");
             if backend == AudioBackend::Pipewire {
                 assert_eq!(
-                    branch.delivered_buffers.load(Ordering::Relaxed),
+                    branch.delivery.buffers(),
                     0,
                     "bridge delivery cannot stand in for delivery through the stable program leg"
                 );

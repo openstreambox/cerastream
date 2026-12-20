@@ -5,7 +5,8 @@
 //! after its source node failed to start (see [`super::demotion`]), so the samples
 //! alone cannot tell a stopped source from a quiet one. The node's own state can:
 //! a source that feeds our link is `running`; one whose start failed is left
-//! `suspended` or `error` while the link stays active.
+//! `suspended` or `error` while the link stays active. A source whose card fails later
+//! keeps reading `running`, so the kernel's state of its ALSA capture counts too.
 //!
 //! The state is read with one `pw-dump` of the target, bounded by a kill timer,
 //! an output cap and run off the engine tick on its own thread. Answers are
@@ -30,6 +31,9 @@ use super::SourceNode;
 /// The longest one `pw-dump` may run before it is killed.
 const QUERY_BOUND: Duration = Duration::from_secs(1);
 
+/// How long after a first "not running" the source is read again.
+const CONFIRM_AFTER: Duration = Duration::from_millis(250);
+
 /// How long a stopped or unknown answer goes before it is asked again: about how
 /// long a source that starts waits before its capture is metered again.
 const STOPPED_TTL: Duration = Duration::from_secs(1);
@@ -43,10 +47,10 @@ const RUNNING_TTL: Duration = SILENT_RETRY_WINDOW;
 const FORGET_AFTER: Duration = Duration::from_secs(60);
 
 /// A node state (`None`: unknown) and when the query that read it started.
-pub(super) type Observation = (Instant, Option<bool>);
+pub(in crate::engine) type Observation = (Instant, Option<bool>);
 
 /// One node-state query at a time.
-pub(super) trait Probe {
+pub(in crate::engine) trait Probe {
     /// Start reading `target`'s node state; `false` if no query could start.
     fn ask(&mut self, target: &str, now: Instant) -> bool;
     /// The started query's answer once it has one.
@@ -55,7 +59,7 @@ pub(super) trait Probe {
 
 /// The production probe: a bounded `pw-dump` on its own thread.
 #[derive(Default)]
-pub(super) struct PwDump {
+pub(in crate::engine) struct PwDump {
     answer: Option<Receiver<Observation>>,
 }
 
@@ -67,7 +71,7 @@ impl Probe for PwDump {
             .name("meter-node-state".into())
             .spawn(move || {
                 let started = Instant::now();
-                let _ = send.send((started, query(&queried)));
+                let _ = send.send((started, settled(|| query(&queried))));
             });
         self.answer = spawned.is_ok().then_some(answer);
         self.answer.is_some()
@@ -84,9 +88,19 @@ impl Probe for PwDump {
     }
 }
 
+impl Probe for Box<dyn Probe + Send> {
+    fn ask(&mut self, target: &str, now: Instant) -> bool {
+        (**self).ask(target, now)
+    }
+
+    fn answer(&mut self, now: Instant) -> Option<Observation> {
+        (**self).answer(now)
+    }
+}
+
 /// Cached node states, the targets waiting for a query and the one in flight.
 #[derive(Default)]
-pub(super) struct NodeStates<P: Probe = PwDump> {
+pub(in crate::engine) struct NodeStates<P: Probe = PwDump> {
     probe: P,
     answers: BTreeMap<String, Observation>,
     /// Per waiting target: when it joined the queue and when it last asked.
@@ -95,8 +109,7 @@ pub(super) struct NodeStates<P: Probe = PwDump> {
 }
 
 impl<P: Probe> NodeStates<P> {
-    #[cfg(test)]
-    pub(super) fn with_probe(probe: P) -> Self {
+    pub(in crate::engine) fn with_probe(probe: P) -> Self {
         Self {
             probe,
             answers: BTreeMap::new(),
@@ -109,7 +122,12 @@ impl<P: Probe> NodeStates<P> {
     /// than `since`. Every such answer counts from the moment it is collected,
     /// however long its query took; its age only decides when the next query is
     /// queued. Without one yet, a query is queued and the state is `Unanswered`.
-    pub(super) fn state(&mut self, target: &str, since: Instant, now: Instant) -> SourceNode {
+    pub(in crate::engine) fn state(
+        &mut self,
+        target: &str,
+        since: Instant,
+        now: Instant,
+    ) -> SourceNode {
         self.collect(now);
         let answer = self
             .answers
@@ -223,6 +241,18 @@ impl Probe for DelayedProbe {
     }
 }
 
+/// A source that reads not running is read again after [`CONFIRM_AFTER`] and only the
+/// second reading counts, so one caught between two states is not called stopped.
+fn settled(mut read: impl FnMut() -> Option<bool>) -> Option<bool> {
+    match read() {
+        Some(false) => {
+            std::thread::sleep(CONFIRM_AFTER);
+            read()
+        }
+        state => state,
+    }
+}
+
 /// One bounded `pw-dump` of `target`. It inherits the engine's environment, which
 /// is also how the meter's `pipewiresrc` finds its daemon, so both see one graph
 /// (`pw-dump` may connect through that daemon's manager socket; the answer is the
@@ -248,15 +278,18 @@ fn query(target: &str) -> Option<bool> {
     if !status.success() {
         return None;
     }
-    node_running(&bytes?, target)
+    node_running(&bytes?, target, |path| std::fs::read_to_string(path).ok())
 }
 
 /// Whether the one node `pw-dump` lists under `target` (its `node.name` or
 /// `object.serial`, as `target-object` accepts) is `running`. `pw-dump` matches
 /// its argument loosely, so only an exact, unambiguous match answers.
-fn node_running(dump: &[u8], target: &str) -> Option<bool> {
+///
+/// A node whose card fails while it runs keeps reading `running`, so its ALSA capture
+/// must not be stopped either ([`pcm_stopped`]). `read` reads one `/proc` file.
+fn node_running(dump: &[u8], target: &str, read: impl Fn(&str) -> Option<String>) -> Option<bool> {
     let rows: Vec<Value> = serde_json::from_slice(dump).ok()?;
-    let mut states = rows
+    let mut nodes = rows
         .iter()
         .filter(|row| row["type"] == "PipeWire:Interface:Node")
         .filter(|row| {
@@ -268,12 +301,45 @@ fn node_running(dump: &[u8], target: &str) -> Option<bool> {
                     _ => false,
                 }
         })
-        .map(|row| row["info"]["state"].as_str());
-    let state = states.next()??;
-    if states.next().is_some() {
+        .map(|row| &row["info"]);
+    let node = nodes.next()?;
+    if nodes.next().is_some() {
         return None;
     }
-    Some(state == "running")
+    let running = node["state"].as_str()? == "running";
+    Some(running && !pcm_stopped(&node["props"], read))
+}
+
+/// Whether the kernel holds the node's ALSA capture open but stopped. A card that
+/// failed and could not be started again is left so. Anything else is not stopped: a
+/// node without an ALSA capture, a status that cannot be read or is closed, and a
+/// capture that runs but gets no samples, which resumes by itself.
+fn pcm_stopped(props: &Value, read: impl Fn(&str) -> Option<String>) -> bool {
+    let index = |key: &str| match &props[key] {
+        Value::Number(number) => number.as_u64(),
+        Value::String(number) => number.parse().ok(),
+        _ => None,
+    };
+    if props["api.alsa.pcm.stream"] != "capture" {
+        return false;
+    }
+    let (Some(card), Some(device)) = (index("alsa.card"), index("alsa.device")) else {
+        return false;
+    };
+    let sub = index("alsa.subdevice").unwrap_or(0);
+    read(&format!(
+        "/proc/asound/card{card}/pcm{device}c/sub{sub}/status"
+    ))
+    .and_then(|status| {
+        let state = status
+            .lines()
+            .find_map(|line| line.strip_prefix("state:"))?;
+        Some(matches!(
+            state.trim(),
+            "SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED"
+        ))
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -303,7 +369,10 @@ mod tests {
     #[test]
     fn a_running_source_is_running() {
         let rows = dump(&[node("alsa_input.hdmi", 81, "running")]);
-        assert_eq!(node_running(&rows, "alsa_input.hdmi"), Some(true));
+        assert_eq!(
+            node_running(&rows, "alsa_input.hdmi", no_status),
+            Some(true)
+        );
     }
 
     /// The field fault: the source's start failed, its node is left suspended (or
@@ -313,7 +382,7 @@ mod tests {
         for state in ["suspended", "error", "idle", "creating"] {
             let rows = dump(&[node("alsa_input.hdmi", 81, state)]);
             assert_eq!(
-                node_running(&rows, "alsa_input.hdmi"),
+                node_running(&rows, "alsa_input.hdmi", no_status),
                 Some(false),
                 "{state}"
             );
@@ -323,7 +392,7 @@ mod tests {
     #[test]
     fn a_target_given_by_serial_matches_the_serial() {
         let rows = dump(&[node("alsa_input.hdmi", 81, "suspended")]);
-        assert_eq!(node_running(&rows, "81"), Some(false));
+        assert_eq!(node_running(&rows, "81", no_status), Some(false));
     }
 
     #[test]
@@ -332,13 +401,87 @@ mod tests {
             node("alsa_input.hdmi-2", 82, "running"),
             serde_json::json!({"id": 3, "type": "PipeWire:Interface:Link", "info": {"state": "active"}}),
         ]);
-        assert_eq!(node_running(&other, "alsa_input.hdmi"), None);
+        assert_eq!(node_running(&other, "alsa_input.hdmi", no_status), None);
         let twice = dump(&[
             node("alsa_input.hdmi", 81, "running"),
             node("alsa_input.hdmi", 83, "suspended"),
         ]);
-        assert_eq!(node_running(&twice, "alsa_input.hdmi"), None);
-        assert_eq!(node_running(b"not json", "alsa_input.hdmi"), None);
+        assert_eq!(node_running(&twice, "alsa_input.hdmi", no_status), None);
+        assert_eq!(
+            node_running(b"not json", "alsa_input.hdmi", no_status),
+            None
+        );
+    }
+
+    fn no_status(_: &str) -> Option<String> {
+        None
+    }
+
+    fn hdmi_node(state: &str) -> Vec<u8> {
+        let mut row = node("alsa_input.hdmi", 81, state);
+        let props = &mut row["info"]["props"];
+        props["api.alsa.pcm.stream"] = "capture".into();
+        props["alsa.card"] = 3.into();
+        props["alsa.device"] = "0".into();
+        props["alsa.subdevice"] = 0.into();
+        dump(&[row])
+    }
+
+    /// The fault: an I/O error on the running card. PipeWire cannot start it again,
+    /// its node still reads `running` and the kernel keeps the capture `PREPARED`.
+    #[test]
+    fn a_running_node_whose_card_stopped_is_not_running() {
+        let status = |text: &'static str| {
+            move |path: &str| {
+                assert_eq!(path, "/proc/asound/card3/pcm0c/sub0/status");
+                Some(text.to_owned())
+            }
+        };
+        let dump = hdmi_node("running");
+        for (text, running) in [
+            ("state: PREPARED\nowner_pid   : 812\n", false),
+            ("state: XRUN\nowner_pid   : 812\n", false),
+            ("state: RUNNING\nowner_pid   : 812\n", true),
+            ("closed\n", true),
+            ("", true),
+        ] {
+            assert_eq!(
+                node_running(&dump, "alsa_input.hdmi", status(text)),
+                Some(running),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            node_running(&dump, "alsa_input.hdmi", no_status),
+            Some(true),
+            "a status that cannot be read is no fault"
+        );
+        assert_eq!(
+            node_running(
+                &hdmi_node("suspended"),
+                "alsa_input.hdmi",
+                status("closed\n")
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_node_without_an_alsa_capture_reads_no_kernel_status() {
+        let unread = |path: &str| -> Option<String> { panic!("read {path}") };
+        let rows = dump(&[node("bluez_input.mic", 90, "running")]);
+        assert_eq!(node_running(&rows, "bluez_input.mic", unread), Some(true));
+    }
+
+    #[test]
+    fn a_source_between_two_states_is_read_again() {
+        let mut readings = vec![Some(true), Some(false)];
+        assert_eq!(settled(|| readings.pop().expect("reading")), Some(true));
+        assert!(readings.is_empty());
+        let mut readings = vec![Some(false), Some(false)];
+        assert_eq!(settled(|| readings.pop().expect("reading")), Some(false));
+        let mut readings = vec![Some(true)];
+        assert_eq!(settled(|| readings.pop().expect("reading")), Some(true));
     }
 
     const HDMI: &str = "alsa_input.hdmi";

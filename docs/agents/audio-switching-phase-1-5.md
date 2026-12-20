@@ -98,6 +98,11 @@ hand-over [EXISTS; host virtual source and synthetic PCM only]. Capture streams,
 including the meter, join `pipewire.dummy`; physical drift qualification remains
 separate.
 
+A program capture that delivers only digital silence asks whether its source still runs
+[EXISTS; host verified only]. A stopped source fails over to silence and its capture is
+reopened until it runs again; a silent source that runs is left alone. See
+[ADR-0010](../adr/ADR-0010-pipewire-capture.md).
+
 **Synthetic live-mix fixture admission [EXISTS].**
 The engine unit-test fixture admits one test thread's live mix graphs at a time
 within a libtest process. Independent synthetic graphs otherwise compete for

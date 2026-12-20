@@ -340,6 +340,8 @@ its target and bus remain unchanged, even when the stable program leg is silent.
 error/EOS, registry removal, or a resolved `target-object` change marks the bridge stale
 and keeps the existing replacement path. This separates delivery starvation from object
 invalidation and removes one fresh PipeWire client/thread graph per retry interval.
+A source node seen stopped also marks the bridge stale (see "A stopped source in a
+running program" below).
 
 ### Capture clock and hand-over bound (2026-11-15) [EXISTS; host verified only]
 
@@ -349,8 +351,9 @@ capture, including preflight, program inputs and the meter. No card, board,
 device-tree or transport name participates. The stock Dummy-Driver schedules both
 the stream and its source. That PipeWire change left ALSA capture policy unchanged.
 The grouping has one cost: a stream whose source node failed to start is still
-scheduled and receives zero-filled buffers. The meter therefore checks the source
-node's state before it trusts silence (ADR-0007 §10, PipeWire addendum).
+scheduled and receives zero-filled buffers. The meter and the program therefore
+check the source node's state before they trust silence (ADR-0007 §10, PipeWire
+addendum, and the next section).
 
 The former interaudio pair rewrote timestamps and retained about one second of
 pre-roll. Setting its buffer/latency/period properties to 100/20/10 ms still
@@ -368,6 +371,31 @@ delayed start and at most 50 ms over sixty seconds of steady delivery. These hos
 checks do not qualify HDMI, USB or Bluetooth hardware drift. The three-second
 capture-open budget, independent bridge replacement, sticky silence, signed
 pad-offset delay and black-standby contracts remain unchanged.
+
+### A stopped source in a running program (2026-12-20) [EXISTS; host verified only]
+
+A program capture whose source failed to start, or whose card failed later, kept
+delivering about 47 zero-filled buffers a second. Counted as delivery, they kept the
+input healthy: the program carried silence, nothing was reported, and a card that had
+failed stayed silent after the fault cleared until the next start.
+
+`ProgramAudioBranch` now asks for its source's state, with the meter's node query,
+once its capture has been open and has delivered only digital silence (every byte
+zero) for one second. A source is stopped when its node is not `running`, or when the
+kernel holds its ALSA capture open but not running
+(`/proc/asound/card*/pcm*c/sub*/status` reads `SETUP`, `PREPARED`, `XRUN`, `SUSPENDED`
+or `DISCONNECTED`): after an I/O error PipeWire cannot start the card again, yet its
+node keeps reading `running`. A reading that is not running is taken twice, 250 ms
+apart. The branch is then unhealthy, so the unchanged actuator selects the silence leg
+after one second and replaces the bridge every three seconds. A replaced bridge counts
+as stopped until its own source is read running or delivers sound. The change is logged
+once in each direction, and `audio_silenced` is set while the silence leg is selected.
+
+Only a source seen stopped fails the capture. A missing node, an unreadable status and
+a query that fails or runs into its bound never do, a capture with sound is not asked
+about, and a silent source that runs is asked once per ten seconds and left alone. A
+card that still reads `RUNNING` but delivers no samples is not detected; it resumes
+without a new capture. Picture and the other inputs of a mix are not touched.
 
 ### ALSA program clock and drift adapter (2026-11-15)
 
