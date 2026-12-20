@@ -18,6 +18,7 @@
 //! its turn in the queue), and a capture with signal none.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -42,9 +43,6 @@ const STOPPED_TTL: Duration = Duration::from_secs(1);
 /// How long a running answer goes before it is asked again: about how long a
 /// silent source that stops can go unnoticed.
 const RUNNING_TTL: Duration = SILENT_RETRY_WINDOW;
-
-/// The most substreams of one ALSA capture that are looked at.
-const MAX_SUBSTREAMS: u64 = 32;
 
 /// Answers older than this are dropped, so a long-gone target holds no entry; a
 /// target that has not asked for this long leaves the queue.
@@ -256,12 +254,18 @@ fn settled(bound: Duration, mut read: impl FnMut(Duration) -> Option<bool>) -> O
     let started = Instant::now();
     match read(bound) {
         Some(false) => {
-            let left = bound.checked_sub(started.elapsed() + CONFIRM_AFTER)?;
             std::thread::sleep(CONFIRM_AFTER);
-            read(left)
+            read(bound.checked_sub(started.elapsed())?)
         }
         state => state,
     }
+}
+
+/// `bound` as an argument of `timeout`, which takes zero for no limit at all: a bound
+/// too short to be written down is none.
+fn timeout_argument(bound: Duration) -> Option<String> {
+    let millis = bound.as_millis();
+    (millis > 0).then(|| format!("{}.{:03}s", millis / 1000, millis % 1000))
 }
 
 /// One `pw-dump` of `target`, killed after `bound`. It inherits the engine's environment, which
@@ -273,7 +277,7 @@ fn query(target: &str, bound: Duration) -> Option<bool> {
         .args([
             "-s",
             "KILL",
-            &format!("{:.3}s", bound.as_secs_f64()),
+            &timeout_argument(bound)?,
             "/usr/bin/pw-dump",
             "--",
             target,
@@ -289,7 +293,7 @@ fn query(target: &str, bound: Duration) -> Option<bool> {
     if !status.success() {
         return None;
     }
-    node_running(&bytes?, target, |path| std::fs::read_to_string(path).ok())
+    node_running(&bytes?, target, |path| std::fs::read_to_string(path))
 }
 
 /// Whether the one node `pw-dump` lists under `target` (its `node.name` or
@@ -299,7 +303,11 @@ fn query(target: &str, bound: Duration) -> Option<bool> {
 /// A node whose card fails while it runs keeps reading `running`, so the kernel's
 /// state of its ALSA capture decides then ([`pcm_running`]). `read` reads one `/proc`
 /// file.
-fn node_running(dump: &[u8], target: &str, read: impl Fn(&str) -> Option<String>) -> Option<bool> {
+fn node_running(
+    dump: &[u8],
+    target: &str,
+    read: impl Fn(&str) -> io::Result<String>,
+) -> Option<bool> {
     let rows: Vec<Value> = serde_json::from_slice(dump).ok()?;
     let mut nodes = rows
         .iter()
@@ -327,12 +335,12 @@ fn node_running(dump: &[u8], target: &str, read: impl Fn(&str) -> Option<String>
 /// Whether the kernel runs the ALSA capture of a node that reads `running`. A card that
 /// failed and could not be started again is left open but stopped.
 ///
-/// The node does not say which substream it holds, and another client may hold one
-/// too. So the capture is stopped only if one of its substreams is and none runs, and
-/// unknown if none is readable and open. A capture that runs but gets no samples counts
-/// as running; it resumes by itself. A node without an ALSA capture has only its own
-/// state.
-fn pcm_running(props: &Value, read: impl Fn(&str) -> Option<String>) -> Option<bool> {
+/// Another program may hold a substream of the same capture, so those whose owner is
+/// known not to be PipeWire are left out. The state is unknown unless every other open
+/// substream agrees, and if any status cannot be read. A capture that runs but gets no
+/// samples counts as running; it resumes by itself. A node without an ALSA capture has
+/// only its own state.
+fn pcm_running(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> Option<bool> {
     let index = |key: &str| match &props[key] {
         Value::Number(number) => number.as_u64(),
         Value::String(number) => number.parse().ok(),
@@ -345,19 +353,34 @@ fn pcm_running(props: &Value, read: impl Fn(&str) -> Option<String>) -> Option<b
         return Some(true);
     };
     let mut running = None;
-    for sub in 0..MAX_SUBSTREAMS {
-        let Some(status) = read(&format!(
-            "/proc/asound/card{card}/pcm{device}c/sub{sub}/status"
-        )) else {
-            break;
+    for sub in 0_u32.. {
+        let path = format!("/proc/asound/card{card}/pcm{device}c/sub{sub}/status");
+        let status = match read(&path) {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return None,
         };
-        let state = status.lines().find_map(|line| line.strip_prefix("state:"));
-        match state.map(str::trim) {
-            None => {}
-            Some("SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED") => {
-                running = Some(false);
-            }
-            Some(_) => return Some(true),
+        if status.trim() == "closed" {
+            continue;
+        }
+        let field = |name: &str| {
+            status.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == name).then(|| value.trim())
+            })
+        };
+        let runs = !matches!(
+            field("state")?,
+            "SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED"
+        );
+        let foreign = field("owner_pid")
+            .and_then(|pid| read(&format!("/proc/{pid}/comm")).ok())
+            .is_some_and(|owner| owner.trim() != "pipewire");
+        if foreign {
+            continue;
+        }
+        if *running.get_or_insert(runs) != runs {
+            return None;
         }
     }
     running
@@ -434,8 +457,8 @@ mod tests {
         );
     }
 
-    fn no_status(_: &str) -> Option<String> {
-        None
+    fn no_status(_: &str) -> io::Result<String> {
+        Err(io::ErrorKind::NotFound.into())
     }
 
     fn hdmi_node(state: &str) -> Vec<u8> {
@@ -447,69 +470,101 @@ mod tests {
         dump(&[row])
     }
 
-    /// The `/proc` status of each substream of the HDMI capture, in order.
-    fn substreams(texts: &'static [&'static str]) -> impl Fn(&str) -> Option<String> {
+    /// The `/proc` files of the HDMI capture: the status of each substream in order,
+    /// `None` for one that cannot be read, and the programs that hold them.
+    fn proc_files(
+        substreams: &'static [Option<&'static str>],
+    ) -> impl Fn(&str) -> io::Result<String> {
         move |path| {
+            match path {
+                "/proc/812/comm" => return Ok("pipewire\n".to_owned()),
+                "/proc/977/comm" => return Ok("recorder\n".to_owned()),
+                "/proc/13/comm" => return Err(io::ErrorKind::PermissionDenied.into()),
+                _ => {}
+            }
             let sub = path
                 .strip_prefix("/proc/asound/card3/pcm0c/sub")
                 .and_then(|rest| rest.strip_suffix("/status"))
                 .unwrap_or_else(|| panic!("read {path}"));
             let sub: usize = sub.parse().expect("substream");
-            texts.get(sub).map(|text| (*text).to_owned())
+            match substreams.get(sub) {
+                Some(Some(text)) => Ok((*text).to_owned()),
+                Some(None) => Err(io::ErrorKind::PermissionDenied.into()),
+                None => Err(io::ErrorKind::NotFound.into()),
+            }
         }
+    }
+
+    const CLOSED: Option<&str> = Some("closed\n");
+    const PREPARED: Option<&str> = Some("state: PREPARED\nowner_pid   : 812\n");
+    const RUNNING: Option<&str> = Some("state: RUNNING\nowner_pid   : 812\n");
+    const OTHER_PREPARED: Option<&str> = Some("state: PREPARED\nowner_pid   : 977\n");
+    const OTHER_RUNNING: Option<&str> = Some("state: RUNNING\nowner_pid   : 977\n");
+
+    fn hdmi_running(substreams: &'static [Option<&'static str>]) -> Option<bool> {
+        node_running(
+            &hdmi_node("running"),
+            "alsa_input.hdmi",
+            proc_files(substreams),
+        )
     }
 
     /// The fault: an I/O error on the running card. PipeWire cannot start it again,
     /// its node still reads `running` and the kernel keeps the capture `PREPARED`.
     #[test]
     fn a_running_node_whose_card_stopped_is_not_running() {
-        for (texts, running) in [
-            (&["state: PREPARED\nowner_pid   : 812\n"][..], Some(false)),
-            (&["state: XRUN\nowner_pid   : 812\n"], Some(false)),
-            (&["state: RUNNING\nowner_pid   : 812\n"], Some(true)),
-            (&["closed\n"], None),
-            (&[""], None),
+        for (substreams, running) in [
+            (&[PREPARED][..], Some(false)),
+            (&[Some("state: XRUN\nowner_pid   : 812\n")], Some(false)),
+            (&[RUNNING], Some(true)),
+            (&[CLOSED], None),
+            (&[Some("")], None),
+            (&[None], None),
             (&[], None),
         ] {
-            assert_eq!(
-                node_running(&hdmi_node("running"), "alsa_input.hdmi", substreams(texts)),
-                running,
-                "{texts:?}"
-            );
+            assert_eq!(hdmi_running(substreams), running, "{substreams:?}");
         }
+        let suspended = hdmi_node("suspended");
         assert_eq!(
-            node_running(
-                &hdmi_node("suspended"),
-                "alsa_input.hdmi",
-                substreams(&["closed\n"])
-            ),
+            node_running(&suspended, "alsa_input.hdmi", proc_files(&[CLOSED])),
             Some(false)
         );
     }
 
-    /// Another client may hold a prepared substream of the same capture, and the node
-    /// does not say which one is its own.
+    /// Another program on the same capture must neither fail a healthy source nor hide
+    /// a stopped one.
     #[test]
-    fn a_capture_with_a_running_substream_is_not_stopped() {
-        const PREPARED: &str = "state: PREPARED\n";
-        const RUNNING: &str = "state: RUNNING\n";
-        for (texts, running) in [
-            (&[PREPARED, RUNNING][..], Some(true)),
-            (&[RUNNING, PREPARED], Some(true)),
-            (&["closed\n", RUNNING], Some(true)),
-            (&["closed\n", PREPARED], Some(false)),
+    fn only_the_substream_pipewire_holds_decides() {
+        for (substreams, running) in [
+            (&[OTHER_PREPARED, RUNNING][..], Some(true)),
+            (&[RUNNING, OTHER_PREPARED], Some(true)),
+            (&[PREPARED, OTHER_RUNNING], Some(false)),
+            (&[OTHER_RUNNING, PREPARED], Some(false)),
+            (&[CLOSED, RUNNING], Some(true)),
+            (&[CLOSED, OTHER_RUNNING], None),
+            (&[CLOSED, OTHER_PREPARED], None),
         ] {
-            assert_eq!(
-                node_running(&hdmi_node("running"), "alsa_input.hdmi", substreams(texts)),
-                running,
-                "{texts:?}"
-            );
+            assert_eq!(hdmi_running(substreams), running, "{substreams:?}");
+        }
+    }
+
+    #[test]
+    fn incomplete_or_conflicting_substreams_are_unknown() {
+        const UNOWNED_PREPARED: Option<&str> = Some("state: PREPARED\nowner_pid   : 13\n");
+        for (substreams, running) in [
+            (&[PREPARED, None][..], None),
+            (&[None, PREPARED], None),
+            (&[UNOWNED_PREPARED, RUNNING], None),
+            (&[PREPARED, RUNNING], None),
+            (&[UNOWNED_PREPARED], Some(false)),
+        ] {
+            assert_eq!(hdmi_running(substreams), running, "{substreams:?}");
         }
     }
 
     #[test]
     fn a_node_without_an_alsa_capture_reads_no_kernel_status() {
-        let unread = |path: &str| -> Option<String> { panic!("read {path}") };
+        let unread = |path: &str| -> io::Result<String> { panic!("read {path}") };
         let rows = dump(&[node("bluez_input.mic", 90, "running")]);
         assert_eq!(node_running(&rows, "bluez_input.mic", unread), Some(true));
     }
@@ -548,6 +603,25 @@ mod tests {
             Some(false)
         });
         assert_eq!((slow, readings), (None, 1), "no time left to read it again");
+    }
+
+    /// `timeout 0.000s` would never end a hung dump, and every target waits for it.
+    #[test]
+    fn a_query_without_time_left_is_not_started_without_a_limit() {
+        for (micros, argument) in [
+            (1_000_000, Some("1.000s")),
+            (749_800, Some("0.749s")),
+            (1_000, Some("0.001s")),
+            (999, None),
+            (200, None),
+            (0, None),
+        ] {
+            assert_eq!(
+                timeout_argument(Duration::from_micros(micros)).as_deref(),
+                argument
+            );
+        }
+        assert_eq!(query("alsa_input.hdmi", Duration::from_micros(200)), None);
     }
 
     const HDMI: &str = "alsa_input.hdmi";

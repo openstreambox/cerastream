@@ -384,15 +384,15 @@ its capture has been open and has delivered only digital silence (every byte zer
 one second. A source is stopped when its node is not `running`, or when the kernel holds
 its ALSA capture open but not running (`/proc/asound/card*/pcm*c/sub*/status` reads
 `SETUP`, `PREPARED`, `XRUN`, `SUSPENDED` or `DISCONNECTED`): after an I/O error PipeWire
-cannot start the card again, yet its node keeps reading `running`. The node does not
-name its substream, so one that runs is enough to call the capture running. A reading
-that is not running is taken twice, 250 ms apart, within the one-second bound of a
-single query. The branch is then unhealthy, so the unchanged actuator selects the
-silence leg after one second and replaces the bridge every three seconds. Once stopped,
-a source counts as stopped until it is read running or a buffer with sound arrives after
-that reading, through every replaced bridge; an unknown answer leaves it stopped. The
-change is logged once in each direction, and `audio_silenced` is set while the silence
-leg is selected.
+cannot start the card again, yet its node keeps reading `running`. Substreams that
+another program holds are left out (`owner_pid`); if the others disagree or one cannot
+be read, the state is unknown. A reading that is not running is taken twice, 250 ms
+apart, within the one-second bound of a single query. The branch is then unhealthy, so
+the unchanged actuator selects the silence leg after one second and replaces the bridge
+every three seconds. Once stopped, a source counts as stopped until it is read running
+or a buffer with sound arrives after that reading, through every replaced bridge; an
+unknown answer leaves it stopped. The change is logged once in each direction, and
+`audio_silenced` is set while the silence leg is selected.
 
 Only a source seen stopped fails the capture. A missing node, an unreadable status and
 a query that fails or runs into its bound never do, a capture with sound is not asked
