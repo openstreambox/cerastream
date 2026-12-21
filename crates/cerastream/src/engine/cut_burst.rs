@@ -27,8 +27,9 @@
 //!   target. A dark frame stays as small as before. A dark window without a black
 //!   keyframe asks the encoder for one, at most every [`LIVE_ASK_MS`]: a picture
 //!   that hovers at the dark line, or a still one, costs one extra keyframe in
-//!   that time. A picture that fills its target again for [`REST_WINDOW_MS`] was
-//!   not that still, so its next dark spell may ask at once. A cut to black within
+//!   that time. A picture whose frames other than keyframes code
+//!   [`REARM_ABOVE_PERCENT`] of its target for [`REST_WINDOW_MS`] was not that
+//!   still, so its next dark spell may ask at once. A cut to black within
 //!   the time rests at the encoder's own next keyframe, as does one on an encoder
 //!   that ignores the ask. A dark window whose keyframe is large is a still
 //!   picture: it stays live and fills its target.
@@ -80,6 +81,10 @@ pub(crate) const REST_WINDOW_MS: u64 = 1_000;
 /// The share of its target below which a picture counts as dark. A black frame
 /// costs well under 1 % of a 3600 kbit/s target.
 pub(crate) const REST_BELOW_PERCENT: u64 = 10;
+/// The share of its target a picture's frames other than keyframes code before
+/// its next dark spell may ask a keyframe again, well above [`REST_BELOW_PERCENT`]
+/// so a still that hovers around the dark line keeps the [`LIVE_ASK_MS`] gap.
+pub(crate) const REARM_ABOVE_PERCENT: u64 = 50;
 /// The largest keyframe that counts as black, in bits per thousand pixels: 2 kB at
 /// 1080p. Measured on an RK3588 at 1080p, a black keyframe is 417 to 438 bytes on
 /// H.264 and 547 to 557 on H.265 (1.6 to 2.2 bits per thousand pixels) at any QP,
@@ -280,9 +285,10 @@ pub(crate) struct Plan {
 pub(crate) struct CutBurst {
     phase: Phase,
     /// The last keyframe ask of a live picture that went dark, until the picture
-    /// has filled its target again for [`REST_WINDOW_MS`].
+    /// has coded [`REARM_ABOVE_PERCENT`] of its target for [`REST_WINDOW_MS`].
     live_asked_ms: Option<u64>,
-    /// Since when a live picture has been above the dark line without a break.
+    /// Since when a live picture has coded [`REARM_ABOVE_PERCENT`] of its target
+    /// without a break.
     lit_since_ms: Option<u64>,
 }
 
@@ -314,18 +320,20 @@ impl CutBurst {
                 // Keyframes are judged on their own: a still picture's are large,
                 // its other frames as small as black ones.
                 let dark_below = u64::from(target_kbps) * REST_WINDOW_MS * REST_BELOW_PERCENT / 100;
+                let lit_from = u64::from(target_kbps) * REST_WINDOW_MS * REARM_ABOVE_PERCENT / 100;
                 let window = coded(REST_WINDOW_MS);
                 let dark = window.is_some_and(|c| c.bits - c.key_bits < dark_below);
-                if dark {
-                    self.lit_since_ms = None;
-                } else if window.is_some() {
+                if window.is_some_and(|c| c.bits - c.key_bits >= lit_from) {
                     // A picture that filled its target for a whole window was
                     // not the still that was asked about: its next dark spell
-                    // may ask again.
+                    // may ask again. One that only crosses the dark line keeps
+                    // the gap.
                     let lit_since = *self.lit_since_ms.get_or_insert(now_ms);
                     if now_ms >= lit_since + REST_WINDOW_MS {
                         self.live_asked_ms = None;
                     }
+                } else {
+                    self.lit_since_ms = None;
                 }
                 let window_from = now_ms.saturating_sub(REST_WINDOW_MS);
                 let key = meter.last_key().filter(|key| key.at_ms > window_from);

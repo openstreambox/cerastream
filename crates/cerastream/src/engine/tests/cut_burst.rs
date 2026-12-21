@@ -427,6 +427,26 @@ fn a_picture_at_the_dark_line_asks_a_keyframe_at_most_every_ten_seconds() {
 }
 
 #[test]
+fn a_still_that_spends_seconds_on_each_side_of_the_dark_line_keeps_the_ask_gap() {
+    let mut run = Run::new();
+    // A still at a 3600 kbit/s target whose frames other than keyframes code
+    // 1200 bytes for 1.5 s, under the dark line, then 1700 for 2.5 s, over it but
+    // far from filling the target. Every keyframe is a picture's.
+    let pattern = |n: u64, key: bool| {
+        if key {
+            100_000
+        } else if n % 120 < 45 {
+            1_200
+        } else {
+            1_700
+        }
+    };
+    let plans = run.run_frames(20_000, TARGET, pattern);
+    assert!(plans.iter().all(live), "{plans:?}");
+    assert!(run.asks <= 2, "{} asks", run.asks);
+}
+
+#[test]
 fn the_rest_request_never_goes_below_the_minimum_or_above_the_target() {
     let mut run = Run::new();
     // Standby: the controller's bounds are the floor, so the target is the minimum.
