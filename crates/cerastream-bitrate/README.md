@@ -34,7 +34,7 @@ tells the two apart.
 | Over 30 % of the packets are repairs | Cuts to 90 % of what was acknowledged. A radio's own loss stays far below that. |
 | The oldest packet is undelivered for a round trip and 450 ms (at most 80 % of the latency), without a queue | Cuts to 70 %. One of several links has died. |
 | Nothing comes back for a round trip and 200 ms, or the egress holds the media | Keeps the rate: an interruption says nothing about the line. Its backlog doesn't count for up to 10 s, its repairs for 3 s. |
-| The encoder sends less than three quarters of the target (over 600 ms) | Does not grow: the line looks empty at any target. Cuts still happen. |
+| The encoder sends less than half of the target (over 600 ms) | Does not grow: the line looks empty at any target. Cuts still happen. |
 | None of these | Grows by half every 300 ms up to 95 % of what the line last carried, then by 6 % a step, and faster with every step that holds. |
 
 Below a latency of 2 s a missing packet has fewer repairs before it is late. There the
@@ -111,7 +111,7 @@ because it starts from the state those decisions left. The cmocka cases are unch
 **`adaptive`: no increase while the stream does not fill the target.** The C controller
 raises the target on an empty line, whatever the encoder makes of it. A dark picture takes
 almost no bitrate, so the target climbs to rates nobody tried, and the returning picture
-overruns the line. Here an increase also needs a stream that sent at least three quarters of
+overruns the line. Here an increase also needs a stream that sent at least half of
 the handed-out target over the last 600 ms ([`src/fill.rs`](src/fill.rs)). The runner counts
 the sent packets of the `Delivery` account for it. The sampled send rate won't do: every
 reader of the socket's statistics starts it over. Nothing grows while the stream is held

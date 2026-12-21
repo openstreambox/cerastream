@@ -27,9 +27,7 @@ use gstreamer::prelude::*;
 use tokio::time::{timeout_at, Instant};
 
 use super::bitrate_bounds::{resolve_reload_bounds, BitrateBounds};
-use super::encode::{
-    clamp_audio_delay_ms, encoder_bitrate_kbps, floor_bitrate_kbps, set_encoder_bitrate,
-};
+use super::encode::{clamp_audio_delay_ms, floor_bitrate_kbps};
 use super::intent::LiveField;
 use super::preview_encode::config_mode_from_wire;
 use super::{Engine, Inner, Session};
@@ -416,19 +414,13 @@ fn commit_bitrate(
             let fixed = inner.current_params.as_ref().is_some_and(|p| {
                 p.bitrate.balancer == cerastream_ipc::messages::BalancerAlgorithm::Fixed
             });
-            let current =
-                encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit);
+            let current = session.running_target_kbps(encoder);
             let target = match bitrate.max_bitrate {
                 Some(max) if fixed || current == 0 => max,
                 _ => current.min(bounds.max_kbps),
             };
             let target = floor_bitrate_kbps(target, bounds.min_kbps);
-            set_encoder_bitrate(
-                encoder,
-                session.bitrate_property,
-                session.bitrate_unit,
-                target,
-            )?;
+            session.command_target_kbps(encoder, target, bounds.min_kbps)?;
             session.egress.set_target_kbps(target);
         }
         inner.commit_live_bounds(bounds, &mut writer);
@@ -530,6 +522,8 @@ mod tests {
     use cerastream_transport::{Transport, TransportConfig, TransportError, TransportStats};
 
     use super::super::bitrate_bounds::BitrateBounds;
+    use super::super::cut_burst::EncoderRequest;
+    use super::super::encode::{encoder_bitrate_kbps, set_encoder_bitrate};
     use super::super::Session;
     use super::*;
 
@@ -673,6 +667,124 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A resting encoder holds a quarter of the controller's target. Starts a
+    /// session whose guard rests (or holds) at a 3600 kbit/s target.
+    fn engine_with_resting_encoder(holding: bool) -> Engine {
+        let engine = engine_with_fake_session();
+        {
+            let mut inner = engine.inner.lock();
+            let session = inner.session.as_mut().unwrap();
+            let request = EncoderRequest::resting(
+                session.encoder.clone().unwrap(),
+                session.bitrate_property,
+                session.bitrate_unit,
+                Arc::clone(&session.bounds),
+                3_600,
+                holding,
+            );
+            request
+                .command(3_600, session.bounds.get().min_kbps)
+                .unwrap();
+            session.encoder_request = Some(request);
+            session.egress.set_target_kbps(3_600);
+        }
+        engine
+    }
+
+    /// The encoder's request, the transport's target, and the controller's target.
+    fn rates(engine: &Engine) -> (u32, u64, Option<u32>) {
+        let inner = engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let encoder = session.encoder.as_ref().unwrap();
+        (
+            encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit),
+            session
+                .egress
+                .target_bps
+                .load(std::sync::atomic::Ordering::Relaxed)
+                / 1_000,
+            session.encoder_request.as_ref().unwrap().target_kbps(),
+        )
+    }
+
+    #[tokio::test]
+    async fn commands_cap_the_controller_target_and_never_the_rest_request() {
+        for holding in [false, true] {
+            let engine = engine_with_resting_encoder(holding);
+            assert_eq!(rates(&engine), (900, 3_600, Some(3_600)), "{holding}");
+            let bus = cerastream_ipc::EventBus::new();
+            let mut events = bus.subscribe();
+            engine.set_bus(bus);
+
+            // A ceiling above the running target changes neither target.
+            engine
+                .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams {
+                    max_bitrate: 5_000,
+                })
+                .unwrap();
+            assert!(matches!(
+                events.try_recv().unwrap().params,
+                cerastream_ipc::events::Event::Bitrate {
+                    current_bitrate: 3_600,
+                    max_bitrate: 5_000,
+                    ..
+                }
+            ));
+            assert_eq!(rates(&engine), (900, 3_600, Some(3_600)), "{holding}");
+
+            // A ceiling below it caps the controller's target; the encoder keeps
+            // resting on a quarter of the new one.
+            engine
+                .set_bitrate_impl(&cerastream_ipc::messages::SetBitrateParams {
+                    max_bitrate: 2_000,
+                })
+                .unwrap();
+            assert!(matches!(
+                events.try_recv().unwrap().params,
+                cerastream_ipc::events::Event::Bitrate {
+                    current_bitrate: 2_000,
+                    max_bitrate: 2_000,
+                    ..
+                }
+            ));
+            assert_eq!(rates(&engine), (500, 2_000, Some(2_000)), "{holding}");
+
+            // A reload of the ceiling: the same.
+            engine
+                .reload_config_impl(reload_bitrate(None, Some(6_000)))
+                .await
+                .unwrap();
+            assert_eq!(rates(&engine), (500, 2_000, Some(2_000)), "{holding}");
+            engine
+                .reload_config_impl(reload_bitrate(None, Some(1_600)))
+                .await
+                .unwrap();
+            assert_eq!(rates(&engine), (500, 1_600, Some(1_600)), "{holding}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fixed_reload_raises_the_controller_target_and_the_encoder_keeps_resting() {
+        for holding in [false, true] {
+            let engine = engine_with_resting_encoder(holding);
+            let params: cerastream_ipc::messages::StartParams =
+                serde_json::from_value(serde_json::json!({
+                    "pipeline": "auto", "input_id": "chosen", "resolution": "1920x1080",
+                    "framerate": 30, "video_passthrough": "off",
+                    "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+                    "bitrate": {"min_bitrate": 500, "max_bitrate": 6000, "balancer": "fixed"},
+                    "audio": {"mode": "none"}
+                }))
+                .expect("valid intent");
+            engine.inner.lock().current_params = Some(params);
+            engine
+                .reload_config_impl(reload_bitrate(None, Some(8_000)))
+                .await
+                .unwrap();
+            assert_eq!(rates(&engine), (2_000, 8_000, Some(8_000)), "{holding}");
+        }
     }
 
     #[tokio::test]

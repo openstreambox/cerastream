@@ -501,9 +501,6 @@ fn a_stream_below_half_its_target_does_not_grow() {
         let start = 2_000_000;
         let mut stream = Stream::new(balancer, 50_000.0).starting_at(start);
         let grown = increases(start, &stream.picture(10_000, 0.45));
-        assert!(
-            grown.iter().all(|&(at, _)| at <= 600),
-            "{balancer:?}: {grown:?}"
-        );
+        assert!(grown.is_empty(), "{balancer:?}: {grown:?}");
     }
 }

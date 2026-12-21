@@ -445,6 +445,8 @@ pub(crate) fn bitrate_loop(
     // standby does not restart the controller at the ceiling and collapse it.
     let mut last_live_bps: Option<i32> = None;
     let mut standby_since_ms: Option<u64> = None;
+    // The last target the controller set, for ticks whose stats read fails.
+    let mut last_target_kbps: Option<u32> = None;
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if next > now {
@@ -461,6 +463,20 @@ pub(crate) fn bitrate_loop(
             origin.elapsed().as_millis() as u64,
         );
         let Ok(ts) = transport.stats() else {
+            // A reconnect can fail reads for seconds while the encoder still codes:
+            // its burst guard must keep watching the picture. The controller does
+            // not step without stats, so the last target goes on, inside the bounds
+            // now in force (standby's floor included).
+            if let Some(last) = last_target_kbps {
+                let _writer = bounds.writer.lock();
+                let (current, _) = bounds.snapshot();
+                let target = floor_bitrate_kbps(last.min(current.max_kbps), current.min_kbps);
+                if let Err(error) = apply_bitrate(target) {
+                    cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
+                    break;
+                }
+                egress.set_target_kbps(target);
+            }
             continue;
         };
         let stats = LinkStats {
@@ -519,6 +535,7 @@ pub(crate) fn bitrate_loop(
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }
+        last_target_kbps = Some(target_kbps);
         egress.set_target_kbps(target_kbps);
         // A live edit can publish its own event as soon as the writer is
         // released. Publish this tick first, before potentially slow pacing.

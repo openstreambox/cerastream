@@ -436,6 +436,10 @@ pub(crate) struct Session {
     bounds: Arc<LiveBitrateBounds>,
     bitrate_stop: Arc<AtomicBool>,
     bitrate_thread: Option<JoinHandle<()>>,
+    /// The way to the encoder's bitrate while the bitrate loop runs: it holds the
+    /// controller's target apart from the encoder's request (see [`cut_burst`]).
+    /// `None` before the loop starts and in a passthrough session.
+    encoder_request: Option<Arc<cut_burst::EncoderRequest>>,
     bus_stop: Arc<AtomicBool>,
     bus_thread: Option<JoinHandle<()>>,
     session_id: String,
@@ -575,6 +579,7 @@ impl Session {
             bounds: Arc::new(LiveBitrateBounds::new(BitrateBounds::new(500, 6000))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
+            encoder_request: None,
             bus_stop: Arc::new(AtomicBool::new(false)),
             bus_thread: None,
             session_id: String::new(),

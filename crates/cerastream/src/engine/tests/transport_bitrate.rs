@@ -15,6 +15,8 @@ struct SimulatedTransport {
     stats: Mutex<TransportStats>,
     floors: Mutex<Vec<u32>>,
     pacing: Option<std::sync::mpsc::SyncSender<std::sync::mpsc::Sender<()>>>,
+    /// Every stats read fails while set, as during a reconnect.
+    unreadable: AtomicBool,
 }
 
 impl SimulatedTransport {
@@ -23,6 +25,7 @@ impl SimulatedTransport {
             stats: Mutex::new(stats),
             floors: Mutex::default(),
             pacing: None,
+            unreadable: AtomicBool::new(false),
         }
     }
 }
@@ -48,6 +51,9 @@ impl Transport for SimulatedTransport {
     }
 
     fn stats(&self) -> Result<TransportStats, TransportError> {
+        if self.unreadable.load(Ordering::Relaxed) {
+            return Err(TransportError::Stats(-1));
+        }
         Ok(self.stats.lock().clone())
     }
 
@@ -449,6 +455,47 @@ fn run_loop_with(
     );
 
     applied
+}
+
+/// A reconnect fails stats reads for seconds. The encoder's burst guard must keep
+/// seeing ticks meanwhile, at the last target inside the bounds now in force.
+#[test]
+fn ticks_without_stats_keep_the_last_target_inside_the_live_bounds() {
+    let transport = Arc::new(SimulatedTransport::new(pressure()));
+    let bounds = Arc::new(LiveBitrateBounds::new(BitrateBounds::new(300, 6_000)));
+    let egress = EgressHandles::for_session(2_000, 6_000_000);
+    let mut last = 0;
+    let applied = run_loop_with(
+        BalancerAlgorithm::Fixed,
+        Arc::clone(&transport),
+        Arc::clone(&bounds),
+        egress.clone(),
+        |applied| {
+            match applied.len() {
+                10 => {
+                    last = applied[9];
+                    transport.unreadable.store(true, Ordering::Relaxed);
+                }
+                20 => bounds.standby(STANDBY_BITRATE_FLOOR_KBPS.max(300), 6_000),
+                _ => {}
+            }
+            applied.len() == 30
+        },
+    );
+    assert_eq!(last, 6_000);
+    assert!(
+        applied[10..20].iter().all(|kbps| *kbps == last),
+        "{applied:?}"
+    );
+    let floor = STANDBY_BITRATE_FLOOR_KBPS.max(300);
+    assert!(
+        applied[21..].iter().all(|kbps| *kbps == floor),
+        "{applied:?}"
+    );
+    assert_eq!(
+        egress.target_bps.load(Ordering::Relaxed),
+        u64::from(floor) * 1_000
+    );
 }
 
 #[test]

@@ -194,6 +194,37 @@ impl Session {
             .unwrap_or_else(|| self.bounds.get())
     }
 
+    /// The controller's running target. While a dark picture rests, the encoder
+    /// property holds the rest request instead, so it is read only before the
+    /// bitrate loop has set a target.
+    pub(super) fn running_target_kbps(&self, encoder: &gstreamer::Element) -> u32 {
+        self.encoder_request
+            .as_ref()
+            .and_then(|request| request.target_kbps())
+            .unwrap_or_else(|| {
+                encoder_bitrate_kbps(encoder, self.bitrate_property, self.bitrate_unit)
+            })
+    }
+
+    /// A live command's new target for the encoder, through the burst guard when
+    /// the bitrate loop runs. `min_kbps` is the floor the command commits.
+    pub(super) fn command_target_kbps(
+        &self,
+        encoder: &gstreamer::Element,
+        target_kbps: u32,
+        min_kbps: u32,
+    ) -> Result<(), EngineError> {
+        match &self.encoder_request {
+            Some(request) => request.command(target_kbps, min_kbps),
+            None => set_encoder_bitrate(
+                encoder,
+                self.bitrate_property,
+                self.bitrate_unit,
+                target_kbps,
+            ),
+        }
+    }
+
     /// Enter the standby bitrate floor (Todo 7): save the pair currently in
     /// force, then clamp both bounds to `max(session_min, STANDBY_BITRATE_FLOOR_KBPS)`
     /// so the SRT stream keeps producing a non-zero feed while on standby.
@@ -283,19 +314,13 @@ impl super::Engine {
         }
         let bounds = session.bounds.clone();
         let mut writer = bounds.writer.lock();
-        let current_kbps =
-            encoder_bitrate_kbps(encoder, session.bitrate_property, session.bitrate_unit);
+        let current_kbps = session.running_target_kbps(encoder);
         let current_bitrate = if session.standby_saved_bounds.is_some() {
             current_kbps
         } else {
             // Cap the running target without raising it to the ceiling.
             let target = floor_bitrate_kbps(current_kbps.min(params.max_bitrate), live.min_kbps);
-            set_encoder_bitrate(
-                encoder,
-                session.bitrate_property,
-                session.bitrate_unit,
-                target,
-            )?;
+            session.command_target_kbps(encoder, target, live.min_kbps)?;
             session.egress.set_target_kbps(target);
             target
         };

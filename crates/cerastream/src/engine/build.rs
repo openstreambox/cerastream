@@ -578,6 +578,7 @@ impl Engine {
             ))),
             bitrate_stop: Arc::new(AtomicBool::new(false)),
             bitrate_thread: None,
+            encoder_request: None,
             bus_stop: Arc::new(AtomicBool::new(false)),
             bus_thread: None,
             session_id: String::new(),

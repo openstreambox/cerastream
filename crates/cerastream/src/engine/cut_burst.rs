@@ -18,12 +18,15 @@
 //!   target for [`REST_WINDOW_MS`], `qp-init`, `qp-min` and `qp-min-i` go to
 //!   [`FLOOR_QP`] and the encoder is asked for [`REST_SHARE_PERCENT`] of the
 //!   target. A dark frame stays as small as before.
-//! - **Wake.** The first coded frames that reach [`WAKE_FROM_PERCENT`] of the rest
-//!   request over [`WAKE_WINDOW_MS`] lift the floor. The first frame after the cut
-//!   was coded at [`FLOOR_QP`]: about 0.2 MB instead of 1.2 MB.
+//! - **Wake.** Coded frames that reach [`WAKE_FROM_PERCENT`] of the rest request
+//!   over [`WAKE_WINDOW_MS`], not counting the largest of them, lift the floor. The
+//!   first frame after the cut was coded at [`FLOOR_QP`]: about 0.2 MB instead of
+//!   1.2 MB. One large frame alone (a flash or a keyframe on black) wakes nothing,
+//!   so the floor does not toggle, and restart MPP's rate model, on every spike.
 //! - **Hold.** The encoder keeps the rest request for [`HOLD_MS`], then gets the
 //!   full target again. Every property change restarts MPP's rate model, so the
-//!   floor and the rate come back in two steps rather than in a ramp.
+//!   floor and the rate come back in two steps rather than in a ramp. A picture
+//!   that goes dark again during the hold rests again at once.
 //!
 //! Measured with the same cut (ROCK 5B+, 3600 kbit/s, 1080p30), the bits sent over
 //! the target in the two seconds after the cut fall from +23 to +24 Mbit to about
@@ -31,7 +34,10 @@
 //!
 //! Only the encoder's own request changes. The controller's target, the transport's
 //! target and its pacing floor are left as they are, and a picture that fills its
-//! target (a still card included) never rests.
+//! target (a still card included) never rests. [`EncoderRequest`] keeps the
+//! controller's target apart from what the encoder was asked for, so a live
+//! command reads and caps the controller's target, never the rest request, and
+//! its write to the encoder goes through the same guard.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -62,6 +68,8 @@ pub(crate) const WAKE_FROM_PERCENT: u64 = 50;
 pub(crate) const HOLD_MS: u64 = 1_000;
 /// The QP the encoder is held at or above while resting.
 pub(crate) const FLOOR_QP: u32 = 30;
+/// The window in which a held picture that went dark again is seen.
+pub(crate) const DARK_AGAIN_WINDOW_MS: u64 = 400;
 
 /// The coded frames of the last moments: when each left the encoder and its size.
 #[derive(Debug)]
@@ -104,23 +112,39 @@ impl CodedMeter {
         }
     }
 
-    /// The bits coded in the last `window_ms` before `now_ms`, or nothing while the
-    /// meter hasn't counted that long.
-    pub(crate) fn bits_within(&self, now_ms: u64, window_ms: u64) -> Option<u64> {
+    /// What was coded in the last `window_ms` before `now_ms`, or nothing while
+    /// the meter hasn't counted that long.
+    pub(crate) fn coded_within(&self, now_ms: u64, window_ms: u64) -> Option<Coded> {
         let inner = self.inner.lock();
         let since = inner.since_ms?;
         if now_ms.saturating_sub(since) < window_ms {
             return None;
         }
         let from = now_ms.saturating_sub(window_ms);
-        let bytes: u64 = inner
+        let mut coded = Coded::default();
+        for (_, bytes) in inner
             .frames
             .iter()
             .filter(|(at, _)| *at > from && *at <= now_ms)
-            .map(|(_, bytes)| *bytes)
-            .sum();
-        Some(bytes * 8)
+        {
+            coded.bits += bytes * 8;
+            coded.largest_bits = coded.largest_bits.max(bytes * 8);
+        }
+        Some(coded)
     }
+
+    /// The bits coded in the last `window_ms` before `now_ms`.
+    #[cfg(test)]
+    pub(crate) fn bits_within(&self, now_ms: u64, window_ms: u64) -> Option<u64> {
+        self.coded_within(now_ms, window_ms).map(|coded| coded.bits)
+    }
+}
+
+/// The frames of one window: all their bits, and those of the largest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Coded {
+    pub(crate) bits: u64,
+    pub(crate) largest_bits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,55 +175,69 @@ impl Default for CutBurst {
 
 impl CutBurst {
     /// One step. `target_kbps` is what the controller hands the encoder, already at
-    /// or above `min_kbps`. `coded_bits(window)` is what the encoder coded in the last
+    /// or above `min_kbps`. `coded(window)` is what the encoder coded in the last
     /// `window` ms, or nothing while that is not known yet.
     pub(crate) fn plan(
         &mut self,
         now_ms: u64,
         target_kbps: u32,
         min_kbps: u32,
-        coded_bits: impl Fn(u64) -> Option<u64>,
+        coded: impl Fn(u64) -> Option<Coded>,
     ) -> Plan {
-        let rest_kbps = (u64::from(target_kbps) * u64::from(REST_SHARE_PERCENT) / 100)
-            .max(u64::from(min_kbps))
-            .max(1)
-            .min(u64::from(target_kbps.max(1))) as u32;
+        let rest_kbps = u64::from(rest_kbps(target_kbps, min_kbps));
         match self.phase {
             Phase::Live => {
                 let dark_below = u64::from(target_kbps) * REST_WINDOW_MS * REST_BELOW_PERCENT / 100;
-                if coded_bits(REST_WINDOW_MS).is_some_and(|bits| bits < dark_below) {
+                if coded(REST_WINDOW_MS).is_some_and(|c| c.bits < dark_below) {
                     self.phase = Phase::Rest;
                 }
             }
             Phase::Rest => {
-                let wake_from = u64::from(rest_kbps) * WAKE_WINDOW_MS * WAKE_FROM_PERCENT / 100;
-                if coded_bits(WAKE_WINDOW_MS).is_some_and(|bits| bits >= wake_from) {
+                let wake_from = rest_kbps * WAKE_WINDOW_MS * WAKE_FROM_PERCENT / 100;
+                if coded(WAKE_WINDOW_MS).is_some_and(|c| c.bits - c.largest_bits >= wake_from) {
                     self.phase = Phase::Hold {
                         until_ms: now_ms + HOLD_MS,
                     };
                 }
             }
             Phase::Hold { until_ms } => {
-                if now_ms >= until_ms {
+                let dark_below = rest_kbps * DARK_AGAIN_WINDOW_MS * REST_BELOW_PERCENT / 100;
+                if coded(DARK_AGAIN_WINDOW_MS).is_some_and(|c| c.bits < dark_below) {
+                    self.phase = Phase::Rest;
+                } else if now_ms >= until_ms {
                     self.phase = Phase::Live;
                 }
             }
         }
+        self.request(target_kbps, min_kbps)
+    }
+
+    /// What the encoder is asked for in the current phase, without a step.
+    pub(crate) fn request(&self, target_kbps: u32, min_kbps: u32) -> Plan {
         match self.phase {
             Phase::Live => Plan {
                 encoder_kbps: target_kbps,
                 floor: false,
             },
             Phase::Rest => Plan {
-                encoder_kbps: rest_kbps,
+                encoder_kbps: rest_kbps(target_kbps, min_kbps),
                 floor: true,
             },
             Phase::Hold { .. } => Plan {
-                encoder_kbps: rest_kbps,
+                encoder_kbps: rest_kbps(target_kbps, min_kbps),
                 floor: false,
             },
         }
     }
+}
+
+/// The request while resting: a share of the target, never below the minimum or
+/// above the target.
+fn rest_kbps(target_kbps: u32, min_kbps: u32) -> u32 {
+    (u64::from(target_kbps) * u64::from(REST_SHARE_PERCENT) / 100)
+        .max(u64::from(min_kbps))
+        .max(1)
+        .min(u64::from(target_kbps.max(1))) as u32
 }
 
 const QP_INIT: &str = "qp-init";
@@ -290,29 +328,124 @@ pub(crate) fn meter_encoder(encoder: &gst::Element, meter: &Arc<CodedMeter>) -> 
     probe.is_some()
 }
 
-/// The bitrate loop's way to the encoder. An MPP encoder gets the burst bound on
-/// the way; any other encoder gets the target as it is.
-pub(crate) fn cut_burst_apply(
+/// The one way to an encoder's bitrate while its bitrate loop runs. It keeps the
+/// controller's target apart from the encoder's request: during a rest the
+/// encoder property holds the rest request, which a command must never read back
+/// as the running target.
+pub(crate) struct EncoderRequest {
     encoder: gst::Element,
     property: &'static str,
     unit: BitrateUnit,
     bounds: Arc<LiveBitrateBounds>,
-    origin: Instant,
-) -> impl FnMut(u32) -> Result<(), EngineError> {
-    let meter = Arc::new(CodedMeter::new(origin));
-    let mut floor = EncoderFloor::of(&encoder).filter(|_| meter_encoder(&encoder, &meter));
-    let mut burst = CutBurst::default();
-    move |target_kbps| {
-        let Some(floor) = floor.as_mut() else {
-            return set_encoder_bitrate(&encoder, property, unit, target_kbps);
+    meter: Arc<CodedMeter>,
+    state: Mutex<RequestState>,
+}
+
+struct RequestState {
+    /// `None` for an encoder that takes the target as it is.
+    burst: Option<CutBurst>,
+    floor: Option<EncoderFloor>,
+    target_kbps: Option<u32>,
+}
+
+impl EncoderRequest {
+    /// An MPP encoder gets the burst bound; any other encoder gets the target as it
+    /// is.
+    pub(crate) fn new(
+        encoder: gst::Element,
+        property: &'static str,
+        unit: BitrateUnit,
+        bounds: Arc<LiveBitrateBounds>,
+        origin: Instant,
+    ) -> Arc<Self> {
+        let meter = Arc::new(CodedMeter::new(origin));
+        let floor = EncoderFloor::of(&encoder).filter(|_| meter_encoder(&encoder, &meter));
+        let burst = floor.is_some().then(CutBurst::default);
+        Arc::new(Self {
+            encoder,
+            property,
+            unit,
+            bounds,
+            meter,
+            state: Mutex::new(RequestState {
+                burst,
+                floor,
+                target_kbps: None,
+            }),
+        })
+    }
+
+    /// The controller's last target, as the loop or a command set it.
+    pub(crate) fn target_kbps(&self) -> Option<u32> {
+        self.state.lock().target_kbps
+    }
+
+    /// The loop's step: the guard advances and the encoder gets its request.
+    pub(crate) fn tick(&self, target_kbps: u32) -> Result<(), EngineError> {
+        let now_ms = self.meter.now_ms();
+        let min_kbps = self.bounds.get().min_kbps;
+        let mut state = self.state.lock();
+        state.target_kbps = Some(target_kbps);
+        let plan = match state.burst.as_mut() {
+            Some(burst) => burst.plan(now_ms, target_kbps, min_kbps, |window| {
+                self.meter.coded_within(now_ms, window)
+            }),
+            None => Plan {
+                encoder_kbps: target_kbps,
+                floor: false,
+            },
         };
-        let now_ms = meter.now_ms();
-        let min_kbps = bounds.get().min_kbps;
-        let plan = burst.plan(now_ms, target_kbps, min_kbps, |window| {
-            meter.bits_within(now_ms, window)
-        });
-        floor.set(plan.floor);
-        set_encoder_bitrate(&encoder, property, unit, plan.encoder_kbps)
+        self.write(&mut state, plan)
+    }
+
+    /// A live command's new target, under the bounds it is about to commit. The
+    /// guard keeps its phase: a resting encoder gets the rest request of the new
+    /// target.
+    pub(crate) fn command(&self, target_kbps: u32, min_kbps: u32) -> Result<(), EngineError> {
+        let mut state = self.state.lock();
+        state.target_kbps = Some(target_kbps);
+        let plan = match state.burst.as_ref() {
+            Some(burst) => burst.request(target_kbps, min_kbps),
+            None => Plan {
+                encoder_kbps: target_kbps,
+                floor: false,
+            },
+        };
+        self.write(&mut state, plan)
+    }
+
+    fn write(&self, state: &mut RequestState, plan: Plan) -> Result<(), EngineError> {
+        if let Some(floor) = state.floor.as_mut() {
+            floor.set(plan.floor);
+        }
+        set_encoder_bitrate(&self.encoder, self.property, self.unit, plan.encoder_kbps)
+    }
+}
+
+/// A request whose guard starts in `phase`, for an encoder without MPP's QP
+/// properties: the commands' tests drive a resting or holding encoder with it.
+#[cfg(test)]
+impl EncoderRequest {
+    pub(crate) fn resting(
+        encoder: gst::Element,
+        property: &'static str,
+        unit: BitrateUnit,
+        bounds: Arc<LiveBitrateBounds>,
+        target_kbps: u32,
+        holding: bool,
+    ) -> Arc<Self> {
+        let phase = if holding {
+            Phase::Hold { until_ms: u64::MAX }
+        } else {
+            Phase::Rest
+        };
+        let request = Self::new(encoder, property, unit, bounds, Instant::now());
+        {
+            let mut state = request.state.lock();
+            state.burst = Some(CutBurst { phase });
+            state.target_kbps = Some(target_kbps);
+        }
+        request
     }
 }
 
