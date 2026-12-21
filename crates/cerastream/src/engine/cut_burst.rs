@@ -25,13 +25,14 @@
 //!   keyframe lies within that window, `qp-init`, `qp-min` and `qp-min-i` go to
 //!   [`FLOOR_QP`] and the encoder is asked for [`REST_SHARE_PERCENT`] of the
 //!   target. A dark frame stays as small as before. A dark window without a black
-//!   keyframe asks the encoder for one, once until the window is no longer dark; an
-//!   encoder that ignores the ask is judged at its next keyframe. A dark window
-//!   whose keyframe is large is a still picture: it stays live and fills its
-//!   target.
+//!   keyframe asks the encoder for one, at most every [`LIVE_ASK_MS`]: a picture
+//!   that hovers at the dark line, or a still one, costs one extra keyframe in
+//!   that time, and a cut within it rests at the encoder's own next keyframe, as
+//!   does one on an encoder that ignores the ask. A dark window whose keyframe is
+//!   large is a still picture: it stays live and fills its target.
 //! - **Wake.** A keyframe larger than black lifts the floor, and so does output
-//!   that reaches [`WAKE_FROM_PERCENT`] of the rest request over [`WAKE_WINDOW_MS`],
-//!   not counting the largest frame. A frame larger than a black keyframe that is
+//!   coded since the rest began that reaches [`WAKE_FROM_PERCENT`] of the rest
+//!   request over [`WAKE_WINDOW_MS`], not counting the largest frame. A frame larger than a black keyframe that is
 //!   not itself a keyframe asks for one, at most every [`KEYFRAME_ASK_MS`]: a still
 //!   picture after black wakes on that keyframe, where its own frames after the
 //!   first are too small to wake it. The first frame after the cut was coded at
@@ -91,6 +92,8 @@ pub(crate) const WAKE_WINDOW_MS: u64 = 1_000;
 pub(crate) const WAKE_FROM_PERCENT: u64 = 25;
 /// The shortest time between two keyframe asks while resting.
 pub(crate) const KEYFRAME_ASK_MS: u64 = 1_000;
+/// The shortest time between two keyframe asks of a live picture that went dark.
+pub(crate) const LIVE_ASK_MS: u64 = 10_000;
 /// How long the rest request stands after the picture came back.
 pub(crate) const HOLD_MS: u64 = 1_000;
 /// The QP the encoder is held at or above while resting.
@@ -170,12 +173,18 @@ impl CodedMeter {
     /// What was coded in the last `window_ms` before `now_ms`, or nothing while
     /// the meter hasn't counted that long.
     pub(crate) fn coded_within(&self, now_ms: u64, window_ms: u64) -> Option<Coded> {
+        self.coded_after(now_ms, window_ms, 0)
+    }
+
+    /// What was coded in the last `window_ms` before `now_ms` and after
+    /// `after_ms`, or nothing while the meter hasn't counted `window_ms`.
+    pub(crate) fn coded_after(&self, now_ms: u64, window_ms: u64, after_ms: u64) -> Option<Coded> {
         let inner = self.inner.lock();
         let since = inner.since_ms?;
         if now_ms.saturating_sub(since) < window_ms {
             return None;
         }
-        let from = now_ms.saturating_sub(window_ms);
+        let from = now_ms.saturating_sub(window_ms).max(after_ms);
         let mut coded = Coded::default();
         for frame in inner
             .frames
@@ -224,10 +233,7 @@ pub(crate) struct Coded {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// `asked`: this dark stretch has asked for a keyframe.
-    Live {
-        asked: bool,
-    },
+    Live,
     /// `since_ms`: when the rest began. `asked_ms`: the last keyframe ask.
     Rest {
         since_ms: u64,
@@ -251,12 +257,15 @@ pub(crate) struct Plan {
 #[derive(Debug, Clone)]
 pub(crate) struct CutBurst {
     phase: Phase,
+    /// The last keyframe ask of a live picture that went dark, whatever came since.
+    live_asked_ms: Option<u64>,
 }
 
 impl Default for CutBurst {
     fn default() -> Self {
         Self {
-            phase: Phase::Live { asked: false },
+            phase: Phase::Live,
+            live_asked_ms: None,
         }
     }
 }
@@ -275,25 +284,26 @@ impl CutBurst {
         let coded = |window| meter.coded_within(now_ms, window);
         let mut keyframe = false;
         match self.phase {
-            Phase::Live { asked } => {
+            Phase::Live => {
                 // Keyframes are judged on their own: a still picture's are large,
                 // its other frames as small as black ones.
                 let dark_below = u64::from(target_kbps) * REST_WINDOW_MS * REST_BELOW_PERCENT / 100;
                 let dark = coded(REST_WINDOW_MS).is_some_and(|c| c.bits - c.key_bits < dark_below);
                 let window_from = now_ms.saturating_sub(REST_WINDOW_MS);
                 let key = meter.last_key().filter(|key| key.at_ms > window_from);
-                if !dark {
-                    self.phase = Phase::Live { asked: false };
-                } else if key.is_some_and(|key| key.black) {
+                let may_ask = self
+                    .live_asked_ms
+                    .is_none_or(|at| now_ms >= at + LIVE_ASK_MS);
+                if dark && key.is_some_and(|key| key.black) {
                     self.phase = Phase::Rest {
                         since_ms: now_ms,
                         asked_ms: None,
                     };
-                } else if !asked {
+                } else if dark && may_ask {
                     // No keyframe in the window, or one from before the picture
                     // went dark: a fresh one tells black from a still.
                     keyframe = true;
-                    self.phase = Phase::Live { asked: true };
+                    self.live_asked_ms = Some(now_ms);
                 }
             }
             Phase::Rest { since_ms, asked_ms } => {
@@ -301,8 +311,11 @@ impl CutBurst {
                 let picture_key = meter
                     .last_key()
                     .is_some_and(|key| key.at_ms > since_ms && !key.black);
-                let sustained =
-                    coded(WAKE_WINDOW_MS).is_some_and(|c| c.bits - c.largest_bits >= wake_from);
+                // Only what was coded since the rest began: the output that
+                // ended a hold must not end the rest that follows it.
+                let sustained = meter
+                    .coded_after(now_ms, WAKE_WINDOW_MS, since_ms)
+                    .is_some_and(|c| c.bits - c.largest_bits >= wake_from);
                 if picture_key || sustained {
                     self.phase = Phase::Hold {
                         until_ms: now_ms + HOLD_MS,
@@ -328,7 +341,7 @@ impl CutBurst {
                         asked_ms: None,
                     };
                 } else if now_ms >= until_ms {
-                    self.phase = Phase::Live { asked: false };
+                    self.phase = Phase::Live;
                 }
             }
         }
@@ -341,7 +354,7 @@ impl CutBurst {
     /// What the encoder is asked for in the current phase, without a step.
     pub(crate) fn request(&self, target_kbps: u32, min_kbps: u32) -> Plan {
         let (encoder_kbps, floor) = match self.phase {
-            Phase::Live { .. } => (target_kbps, false),
+            Phase::Live => (target_kbps, false),
             Phase::Rest { .. } => (rest_kbps(target_kbps, min_kbps), true),
             Phase::Hold { .. } => (rest_kbps(target_kbps, min_kbps), false),
         };
@@ -600,7 +613,10 @@ impl EncoderRequest {
         let request = Self::new(encoder, property, unit, bounds, Instant::now());
         {
             let mut state = request.state.lock();
-            state.burst = Some(CutBurst { phase });
+            state.burst = Some(CutBurst {
+                phase,
+                ..CutBurst::default()
+            });
             state.target_kbps = Some(target_kbps);
         }
         request

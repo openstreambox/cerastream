@@ -147,13 +147,14 @@ fn a_picture_that_fills_its_target_never_rests() {
 }
 
 #[test]
-fn a_still_picture_after_motion_never_rests_and_asks_one_keyframe() {
+fn a_still_picture_after_motion_never_rests_and_asks_a_keyframe_every_ten_seconds() {
     let mut run = Run::new();
     run.run(2_000, TARGET, MOTION);
     let plans = run.run(20_000, TARGET, STILL);
     assert!(plans.iter().all(live), "{plans:?}");
-    // Its frames look like black; its keyframe does not.
-    assert_eq!(run.asks, 1);
+    // Its frames look like black; its keyframe does not. The ask comes once when
+    // it goes dark and again once [`LIVE_ASK_MS`] has passed.
+    assert_eq!(run.asks, 2);
 }
 
 #[test]
@@ -334,6 +335,32 @@ fn a_held_picture_that_goes_dark_with_a_black_keyframe_rests_at_once() {
     );
     assert!(((rest - wake) as u64 * TICK) < HOLD_MS);
     assert!(plans[wake..].iter().all(|p| p.encoder_kbps == TARGET / 4));
+    // The output that ended the hold does not end the rest after it: the floor,
+    // once back, stays for the black that follows.
+    assert!(
+        plans[rest..].iter().all(|p| p.floor),
+        "{:?}",
+        &plans[rest..]
+    );
+}
+
+#[test]
+fn a_picture_at_the_dark_line_asks_a_keyframe_at_most_every_ten_seconds() {
+    let mut run = Run::new();
+    // Just at the dark line of a 3600 kbit/s target: the frames other than
+    // keyframes cross it back and forth, and every keyframe is a picture's.
+    let pattern = |n: u64, key: bool| {
+        if key {
+            100_000
+        } else if n % 4 < 2 {
+            2_900
+        } else {
+            80
+        }
+    };
+    let plans = run.run_frames(12_000, TARGET, pattern);
+    assert!(plans.iter().all(live), "{plans:?}");
+    assert!(run.asks <= 2, "{} asks", run.asks);
 }
 
 #[test]
