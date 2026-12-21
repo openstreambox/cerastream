@@ -29,8 +29,9 @@ use super::authority::CutIn;
 use super::capture_rebind::bus_error::CaptureErrorRouter;
 use super::capture_resilience::StartOrigin;
 use super::capture_resilience::{capture_degraded_notice, capture_degraded_selected_notice};
+use super::cut_burst::cut_burst_apply;
 use super::egress::{egress_loop, EgressWorker};
-use super::encode::{codec_str, set_encoder_bitrate, streaming_status};
+use super::encode::{codec_str, streaming_status};
 use super::hardware::{platform_profile, resolve_video_codec};
 use super::mic_routes::BoundAudio;
 use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, LinkShape};
@@ -724,17 +725,9 @@ impl Engine {
             let bus = self.bus.get().cloned();
             let origin = self.origin;
             let stop = Arc::clone(&session.bitrate_stop);
+            let apply = cut_burst_apply(encoder, property, unit, Arc::clone(&bounds), origin);
             session.bitrate_thread = Some(thread::spawn(move || {
-                bitrate_loop(
-                    transport,
-                    move |kbps| set_encoder_bitrate(&encoder, property, unit, kbps),
-                    runner,
-                    bounds,
-                    egress,
-                    bus,
-                    origin,
-                    stop,
-                );
+                bitrate_loop(transport, apply, runner, bounds, egress, bus, origin, stop);
             }));
         }
 

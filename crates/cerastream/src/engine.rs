@@ -89,6 +89,7 @@ mod composition;
 mod composition_suspend;
 mod config_change;
 mod converter_preflight;
+mod cut_burst;
 mod devices;
 mod egress;
 mod egress_signals;
