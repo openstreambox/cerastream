@@ -10,8 +10,9 @@ use std::collections::VecDeque;
 use crate::balancer::Delivery;
 
 /// The share of its target a stream has to send to fill it. An encoder stays above
-/// it with a picture, and far below it without one.
-const FILLED_FROM: f64 = 0.75;
+/// it with a picture, and far below it without one. H.265 codes a still picture at
+/// a little over half its target, so the share sits at a half.
+const FILLED_FROM: f64 = 0.5;
 /// The time this is judged over, or less while there is less.
 const WINDOW_MS: u64 = 600;
 /// How long a target has to be filled before it counts as carried.

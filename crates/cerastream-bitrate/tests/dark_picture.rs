@@ -20,6 +20,8 @@ const CEILING: i32 = 10_000_000;
 /// first second after the picture came back.
 const PICTURE: f64 = 1.1;
 const DARK_BPS: f64 = 216_000.0;
+/// A still picture on H.265 at its least.
+const STILL: f64 = 0.55;
 const RETURN: f64 = 1.35;
 
 /// The source is dark for this long before the program leaves it.
@@ -319,7 +321,7 @@ fn a_half_filled_target_resumes_no_higher_than_it_was() {
 #[test]
 fn growth_goes_on_within_a_second_of_the_picture() {
     for balancer in MEASURING {
-        for share in [PICTURE, 0.8] {
+        for share in [PICTURE, 0.8, STILL] {
             for dark_ms in [5_000, UNNOTICED_MS] {
                 let mut stream = Stream::new(balancer, 20_000.0).starting_at(3_000_000);
                 stream.picture(2_000, PICTURE);
@@ -366,7 +368,7 @@ const GROWTH: [(BalancerKind, [(u64, i32); 6]); 2] = [
 #[test]
 fn a_stream_somewhat_below_its_target_keeps_its_growth() {
     for (balancer, growth) in GROWTH {
-        for share in [0.8, 1.0, PICTURE] {
+        for share in [STILL, 0.8, 1.0, PICTURE] {
             let start = 2_000_000;
             let mut stream = Stream::new(balancer, 50_000.0).starting_at(start);
             let grown = increases(start, &stream.picture(10_000, share));
@@ -489,5 +491,19 @@ fn quick_increases_do_not_put_off_the_proof() {
             assert!(stream.target > 3_000_000, "{balancer:?}: no growth");
             flap(&mut stream, &format!("{balancer:?}, every {interval} ms"));
         }
+    }
+}
+
+/// Less than half the target is no picture to grow on, however long it lasts.
+#[test]
+fn a_stream_below_half_its_target_does_not_grow() {
+    for balancer in MEASURING {
+        let start = 2_000_000;
+        let mut stream = Stream::new(balancer, 50_000.0).starting_at(start);
+        let grown = increases(start, &stream.picture(10_000, 0.45));
+        assert!(
+            grown.iter().all(|&(at, _)| at <= 600),
+            "{balancer:?}: {grown:?}"
+        );
     }
 }
