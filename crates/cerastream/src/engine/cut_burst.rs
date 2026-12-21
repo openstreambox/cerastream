@@ -14,19 +14,35 @@
 //! What does hold it is a QP floor that is in place before the cut, together with a
 //! lower rate request while the picture is dark:
 //!
-//! - **Rest.** Once the encoder has sent less than [`REST_BELOW_PERCENT`] of its
-//!   target for [`REST_WINDOW_MS`], `qp-init`, `qp-min` and `qp-min-i` go to
+//! - **Black, not still.** A still picture codes almost nothing between its
+//!   keyframes, just as black does, so the bits sent alone cannot tell them apart.
+//!   The keyframe can: a black keyframe is tiny at any QP (420 to 560 bytes at
+//!   1080p, about 2 bits per thousand pixels), while a still card's is tens to
+//!   hundreds of kB. A keyframe up to [`BLACK_KEYFRAME_BITS_PER_KPIXEL`] counts as
+//!   black.
+//! - **Rest.** Once the encoder's frames other than keyframes have sent less than
+//!   [`REST_BELOW_PERCENT`] of its target for [`REST_WINDOW_MS`] and a black
+//!   keyframe lies within that window, `qp-init`, `qp-min` and `qp-min-i` go to
 //!   [`FLOOR_QP`] and the encoder is asked for [`REST_SHARE_PERCENT`] of the
-//!   target. A dark frame stays as small as before.
-//! - **Wake.** Coded frames that reach [`WAKE_FROM_PERCENT`] of the rest request
-//!   over [`WAKE_WINDOW_MS`], not counting the largest of them, lift the floor. The
-//!   first frame after the cut was coded at [`FLOOR_QP`]: about 0.2 MB instead of
-//!   1.2 MB. One large frame alone (a flash or a keyframe on black) wakes nothing,
-//!   so the floor does not toggle, and restart MPP's rate model, on every spike.
+//!   target. A dark frame stays as small as before. A dark window without a black
+//!   keyframe asks the encoder for one, once until the window is no longer dark; an
+//!   encoder that ignores the ask is judged at its next keyframe. A dark window
+//!   whose keyframe is large is a still picture: it stays live and fills its
+//!   target.
+//! - **Wake.** A keyframe larger than black lifts the floor, and so does output
+//!   that reaches [`WAKE_FROM_PERCENT`] of the rest request over [`WAKE_WINDOW_MS`],
+//!   not counting the largest frame. A frame larger than a black keyframe that is
+//!   not itself a keyframe asks for one, at most every [`KEYFRAME_ASK_MS`]: a still
+//!   picture after black wakes on that keyframe, where its own frames after the
+//!   first are too small to wake it. The first frame after the cut was coded at
+//!   [`FLOOR_QP`]: about 0.2 MB instead of 1.2 MB. A lone large frame on black, a
+//!   flash, wakes nothing, so the floor does not toggle, and restart MPP's rate
+//!   model, on every spike.
 //! - **Hold.** The encoder keeps the rest request for [`HOLD_MS`], then gets the
 //!   full target again. Every property change restarts MPP's rate model, so the
 //!   floor and the rate come back in two steps rather than in a ramp. A picture
-//!   that goes dark again during the hold rests again at once.
+//!   that goes dark again during the hold, with a black last keyframe, rests again
+//!   at once.
 //!
 //! Measured with the same cut (ROCK 5B+, 3600 kbit/s, 1080p30), the bits sent over
 //! the target in the two seconds after the cut fall from +23 to +24 Mbit to about
@@ -34,10 +50,10 @@
 //!
 //! Only the encoder's own request changes. The controller's target, the transport's
 //! target and its pacing floor are left as they are, and a picture that fills its
-//! target (a still card included) never rests. [`EncoderRequest`] keeps the
-//! controller's target apart from what the encoder was asked for, so a live
-//! command reads and caps the controller's target, never the rest request, and
-//! its write to the encoder goes through the same guard.
+//! target, or a still one, never rests. [`EncoderRequest`] keeps the controller's
+//! target apart from what the encoder was asked for, so a live command reads and
+//! caps the controller's target, never the rest request, and its write to the
+//! encoder goes through the same guard.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -56,14 +72,25 @@ use super::encode::set_encoder_bitrate;
 /// How long the encoder must stay below [`REST_BELOW_PERCENT`] to rest.
 pub(crate) const REST_WINDOW_MS: u64 = 1_000;
 /// The share of its target below which a picture counts as dark. A black frame
-/// costs well under 1 % of a 3600 kbit/s target, and a still card fills most of it.
+/// costs well under 1 % of a 3600 kbit/s target.
 pub(crate) const REST_BELOW_PERCENT: u64 = 10;
+/// The largest keyframe that counts as black, in bits per thousand pixels: 2 kB at
+/// 1080p. Measured on an RK3588 at 1080p, a black keyframe is 417 to 438 bytes on
+/// H.264 and 547 to 557 on H.265 (1.6 to 2.2 bits per thousand pixels) at any QP,
+/// a moving picture's keyframe at QP 38 3.5 kB on H.265 and 8.6 kB on H.264, and
+/// a still card's 21 to 426 kB.
+pub(crate) const BLACK_KEYFRAME_BITS_PER_KPIXEL: u64 = 8;
+/// The pixels assumed while the encoder's caps give no size: 1080p.
+pub(crate) const DEFAULT_PIXELS: u64 = 1_920 * 1_080;
 /// The encoder's request while resting and holding, in percent of the target.
 pub(crate) const REST_SHARE_PERCENT: u32 = 25;
-/// The window a returning picture is seen in.
-pub(crate) const WAKE_WINDOW_MS: u64 = 200;
-/// The share of the rest request that counts as a picture again.
-pub(crate) const WAKE_FROM_PERCENT: u64 = 50;
+/// The window sustained output is seen in.
+pub(crate) const WAKE_WINDOW_MS: u64 = 1_000;
+/// The share of the rest request that counts as sustained output. Black at the
+/// floor codes about 20 kbit/s at 30 frames a second.
+pub(crate) const WAKE_FROM_PERCENT: u64 = 25;
+/// The shortest time between two keyframe asks while resting.
+pub(crate) const KEYFRAME_ASK_MS: u64 = 1_000;
 /// How long the rest request stands after the picture came back.
 pub(crate) const HOLD_MS: u64 = 1_000;
 /// The QP the encoder is held at or above while resting.
@@ -71,7 +98,17 @@ pub(crate) const FLOOR_QP: u32 = 30;
 /// The window in which a held picture that went dark again is seen.
 pub(crate) const DARK_AGAIN_WINDOW_MS: u64 = 400;
 
-/// The coded frames of the last moments: when each left the encoder and its size.
+/// One coded frame: when it left the encoder, its size, and what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub(crate) at_ms: u64,
+    pub(crate) bytes: u64,
+    pub(crate) key: bool,
+    /// No larger than a black keyframe of the picture's size.
+    pub(crate) black: bool,
+}
+
+/// The coded frames of the last moments, and the last keyframe however old.
 #[derive(Debug)]
 pub(crate) struct CodedMeter {
     origin: Instant,
@@ -82,7 +119,10 @@ pub(crate) struct CodedMeter {
 struct MeterInner {
     /// When the meter began to count, in ms since `origin`.
     since_ms: Option<u64>,
-    frames: VecDeque<(u64, u64)>,
+    /// The picture's size, once the encoder's caps gave it.
+    pixels: Option<u64>,
+    frames: VecDeque<Frame>,
+    last_key: Option<Frame>,
 }
 
 impl CodedMeter {
@@ -102,12 +142,27 @@ impl CodedMeter {
         self.inner.lock().since_ms.get_or_insert(now_ms);
     }
 
-    pub(crate) fn push(&self, now_ms: u64, bytes: u64) {
+    /// The size of the picture the next frames code.
+    pub(crate) fn set_pixels(&self, pixels: u64) {
+        self.inner.lock().pixels = Some(pixels).filter(|p| *p > 0);
+    }
+
+    pub(crate) fn push(&self, now_ms: u64, bytes: u64, key: bool) {
         let mut inner = self.inner.lock();
         inner.since_ms.get_or_insert(now_ms);
-        inner.frames.push_back((now_ms, bytes));
-        let keep_from = now_ms.saturating_sub(REST_WINDOW_MS);
-        while inner.frames.front().is_some_and(|(at, _)| *at < keep_from) {
+        let pixels = inner.pixels.unwrap_or(DEFAULT_PIXELS);
+        let frame = Frame {
+            at_ms: now_ms,
+            bytes,
+            key,
+            black: bytes * 8 * 1_000 <= BLACK_KEYFRAME_BITS_PER_KPIXEL * pixels,
+        };
+        if key {
+            inner.last_key = Some(frame);
+        }
+        inner.frames.push_back(frame);
+        let keep_from = now_ms.saturating_sub(REST_WINDOW_MS.max(WAKE_WINDOW_MS));
+        while inner.frames.front().is_some_and(|f| f.at_ms < keep_from) {
             inner.frames.pop_front();
         }
     }
@@ -122,15 +177,33 @@ impl CodedMeter {
         }
         let from = now_ms.saturating_sub(window_ms);
         let mut coded = Coded::default();
-        for (_, bytes) in inner
+        for frame in inner
             .frames
             .iter()
-            .filter(|(at, _)| *at > from && *at <= now_ms)
+            .filter(|f| f.at_ms > from && f.at_ms <= now_ms)
         {
-            coded.bits += bytes * 8;
-            coded.largest_bits = coded.largest_bits.max(bytes * 8);
+            coded.bits += frame.bytes * 8;
+            coded.largest_bits = coded.largest_bits.max(frame.bytes * 8);
+            if frame.key {
+                coded.key_bits += frame.bytes * 8;
+            }
         }
         Some(coded)
+    }
+
+    /// The last keyframe the encoder coded.
+    pub(crate) fn last_key(&self) -> Option<Frame> {
+        self.inner.lock().last_key
+    }
+
+    /// Whether a frame that is not a keyframe, coded after `from_ms`, is larger
+    /// than black.
+    pub(crate) fn picture_since(&self, from_ms: u64) -> bool {
+        self.inner
+            .lock()
+            .frames
+            .iter()
+            .any(|f| f.at_ms > from_ms && !f.key && !f.black)
     }
 
     /// The bits coded in the last `window_ms` before `now_ms`.
@@ -140,18 +213,29 @@ impl CodedMeter {
     }
 }
 
-/// The frames of one window: all their bits, and those of the largest.
+/// The frames of one window: all their bits, those of the largest, and those of
+/// its keyframes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Coded {
     pub(crate) bits: u64,
     pub(crate) largest_bits: u64,
+    pub(crate) key_bits: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Live,
-    Rest,
-    Hold { until_ms: u64 },
+    /// `asked`: this dark stretch has asked for a keyframe.
+    Live {
+        asked: bool,
+    },
+    /// `since_ms`: when the rest began. `asked_ms`: the last keyframe ask.
+    Rest {
+        since_ms: u64,
+        asked_ms: Option<u64>,
+    },
+    Hold {
+        until_ms: u64,
+    },
 }
 
 /// What the encoder is asked for in one step.
@@ -159,6 +243,8 @@ enum Phase {
 pub(crate) struct Plan {
     pub(crate) encoder_kbps: u32,
     pub(crate) floor: bool,
+    /// Ask the encoder for a keyframe now.
+    pub(crate) keyframe: bool,
 }
 
 /// When to rest and wake, apart from the element it acts on.
@@ -169,64 +255,100 @@ pub(crate) struct CutBurst {
 
 impl Default for CutBurst {
     fn default() -> Self {
-        Self { phase: Phase::Live }
+        Self {
+            phase: Phase::Live { asked: false },
+        }
     }
 }
 
 impl CutBurst {
     /// One step. `target_kbps` is what the controller hands the encoder, already at
-    /// or above `min_kbps`. `coded(window)` is what the encoder coded in the last
-    /// `window` ms, or nothing while that is not known yet.
+    /// or above `min_kbps`; `meter` is what the encoder coded.
     pub(crate) fn plan(
         &mut self,
         now_ms: u64,
         target_kbps: u32,
         min_kbps: u32,
-        coded: impl Fn(u64) -> Option<Coded>,
+        meter: &CodedMeter,
     ) -> Plan {
         let rest_kbps = u64::from(rest_kbps(target_kbps, min_kbps));
+        let coded = |window| meter.coded_within(now_ms, window);
+        let mut keyframe = false;
         match self.phase {
-            Phase::Live => {
+            Phase::Live { asked } => {
+                // Keyframes are judged on their own: a still picture's are large,
+                // its other frames as small as black ones.
                 let dark_below = u64::from(target_kbps) * REST_WINDOW_MS * REST_BELOW_PERCENT / 100;
-                if coded(REST_WINDOW_MS).is_some_and(|c| c.bits < dark_below) {
-                    self.phase = Phase::Rest;
+                let dark = coded(REST_WINDOW_MS).is_some_and(|c| c.bits - c.key_bits < dark_below);
+                let window_from = now_ms.saturating_sub(REST_WINDOW_MS);
+                let key = meter.last_key().filter(|key| key.at_ms > window_from);
+                if !dark {
+                    self.phase = Phase::Live { asked: false };
+                } else if key.is_some_and(|key| key.black) {
+                    self.phase = Phase::Rest {
+                        since_ms: now_ms,
+                        asked_ms: None,
+                    };
+                } else if !asked {
+                    // No keyframe in the window, or one from before the picture
+                    // went dark: a fresh one tells black from a still.
+                    keyframe = true;
+                    self.phase = Phase::Live { asked: true };
                 }
             }
-            Phase::Rest => {
+            Phase::Rest { since_ms, asked_ms } => {
                 let wake_from = rest_kbps * WAKE_WINDOW_MS * WAKE_FROM_PERCENT / 100;
-                if coded(WAKE_WINDOW_MS).is_some_and(|c| c.bits - c.largest_bits >= wake_from) {
+                let picture_key = meter
+                    .last_key()
+                    .is_some_and(|key| key.at_ms > since_ms && !key.black);
+                let sustained =
+                    coded(WAKE_WINDOW_MS).is_some_and(|c| c.bits - c.largest_bits >= wake_from);
+                if picture_key || sustained {
                     self.phase = Phase::Hold {
                         until_ms: now_ms + HOLD_MS,
                     };
+                } else {
+                    let seen_from = asked_ms.unwrap_or(since_ms).max(since_ms);
+                    let may_ask = asked_ms.is_none_or(|at| now_ms >= at + KEYFRAME_ASK_MS);
+                    if may_ask && meter.picture_since(seen_from) {
+                        keyframe = true;
+                        self.phase = Phase::Rest {
+                            since_ms,
+                            asked_ms: Some(now_ms),
+                        };
+                    }
                 }
             }
             Phase::Hold { until_ms } => {
                 let dark_below = rest_kbps * DARK_AGAIN_WINDOW_MS * REST_BELOW_PERCENT / 100;
-                if coded(DARK_AGAIN_WINDOW_MS).is_some_and(|c| c.bits < dark_below) {
-                    self.phase = Phase::Rest;
+                let dark = coded(DARK_AGAIN_WINDOW_MS).is_some_and(|c| c.bits < dark_below);
+                if dark && meter.last_key().is_none_or(|key| key.black) {
+                    self.phase = Phase::Rest {
+                        since_ms: now_ms,
+                        asked_ms: None,
+                    };
                 } else if now_ms >= until_ms {
-                    self.phase = Phase::Live;
+                    self.phase = Phase::Live { asked: false };
                 }
             }
         }
-        self.request(target_kbps, min_kbps)
+        Plan {
+            keyframe,
+            ..self.request(target_kbps, min_kbps)
+        }
     }
 
     /// What the encoder is asked for in the current phase, without a step.
     pub(crate) fn request(&self, target_kbps: u32, min_kbps: u32) -> Plan {
-        match self.phase {
-            Phase::Live => Plan {
-                encoder_kbps: target_kbps,
-                floor: false,
-            },
-            Phase::Rest => Plan {
-                encoder_kbps: rest_kbps(target_kbps, min_kbps),
-                floor: true,
-            },
-            Phase::Hold { .. } => Plan {
-                encoder_kbps: rest_kbps(target_kbps, min_kbps),
-                floor: false,
-            },
+        let (encoder_kbps, floor) = match self.phase {
+            Phase::Live { .. } => (target_kbps, false),
+            Phase::Rest { .. } => (rest_kbps(target_kbps, min_kbps), true),
+            Phase::Hold { .. } => (rest_kbps(target_kbps, min_kbps), false),
+        };
+        Plan {
+            encoder_kbps,
+            floor,
+            keyframe: false,
         }
     }
 }
@@ -310,15 +432,30 @@ impl EncoderFloor {
     }
 }
 
+/// The picture size the pad's caps give.
+fn caps_pixels(pad: &gst::Pad) -> Option<u64> {
+    let caps = pad.current_caps()?;
+    let structure = caps.structure(0)?;
+    let width = structure.get::<i32>("width").ok()?;
+    let height = structure.get::<i32>("height").ok()?;
+    (width > 0 && height > 0).then(|| width as u64 * height as u64)
+}
+
 /// Counts every coded buffer that leaves `encoder` into `meter`.
 pub(crate) fn meter_encoder(encoder: &gst::Element, meter: &Arc<CodedMeter>) -> bool {
     let Some(pad) = encoder.static_pad("src") else {
         return false;
     };
     let meter_for_probe = Arc::clone(meter);
-    let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    let probe = pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         if let Some(buffer) = info.buffer() {
-            meter_for_probe.push(meter_for_probe.now_ms(), buffer.size() as u64);
+            let key = !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+            if key {
+                if let Some(pixels) = caps_pixels(pad) {
+                    meter_for_probe.set_pixels(pixels);
+                }
+            }
+            meter_for_probe.push(meter_for_probe.now_ms(), buffer.size() as u64, key);
         }
         gst::PadProbeReturn::Ok
     });
@@ -384,18 +521,35 @@ impl EncoderRequest {
     pub(crate) fn tick(&self, target_kbps: u32) -> Result<(), EngineError> {
         let now_ms = self.meter.now_ms();
         let min_kbps = self.bounds.get().min_kbps;
-        let mut state = self.state.lock();
-        state.target_kbps = Some(target_kbps);
-        let plan = match state.burst.as_mut() {
-            Some(burst) => burst.plan(now_ms, target_kbps, min_kbps, |window| {
-                self.meter.coded_within(now_ms, window)
-            }),
-            None => Plan {
-                encoder_kbps: target_kbps,
-                floor: false,
-            },
+        let plan = {
+            let mut state = self.state.lock();
+            state.target_kbps = Some(target_kbps);
+            let plan = match state.burst.as_mut() {
+                Some(burst) => burst.plan(now_ms, target_kbps, min_kbps, &self.meter),
+                None => Plan {
+                    encoder_kbps: target_kbps,
+                    floor: false,
+                    keyframe: false,
+                },
+            };
+            self.write(&mut state, plan)?;
+            plan
         };
-        self.write(&mut state, plan)
+        if plan.keyframe {
+            self.ask_keyframe();
+        }
+        Ok(())
+    }
+
+    /// Asks the encoder for a keyframe, as `request-keyframe` does: the guard
+    /// judges a dark picture by its keyframe's size.
+    fn ask_keyframe(&self) {
+        if let Some(src) = self.encoder.static_pad("src") {
+            let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                .all_headers(true)
+                .build();
+            src.send_event(event);
+        }
     }
 
     /// A live command's new target, under the bounds it is about to commit. The
@@ -409,6 +563,7 @@ impl EncoderRequest {
             None => Plan {
                 encoder_kbps: target_kbps,
                 floor: false,
+                keyframe: false,
             },
         };
         self.write(&mut state, plan)
@@ -437,7 +592,10 @@ impl EncoderRequest {
         let phase = if holding {
             Phase::Hold { until_ms: u64::MAX }
         } else {
-            Phase::Rest
+            Phase::Rest {
+                since_ms: 0,
+                asked_ms: None,
+            }
         };
         let request = Self::new(encoder, property, unit, bounds, Instant::now());
         {

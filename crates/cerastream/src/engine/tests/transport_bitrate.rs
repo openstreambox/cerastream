@@ -435,17 +435,26 @@ fn run_loop_with(
     let runner = BalancerRunner::new(&cfg, None, 2_000, PAYLOAD_FULL as i32).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let mut applied = Vec::new();
+    // `x264enc` takes no QP floor: the request writes the target as it is.
+    let request = crate::engine::cut_burst::EncoderRequest::new(
+        encoder.clone(),
+        "bitrate",
+        BitrateUnit::KilobitsPerSecond,
+        Arc::clone(&bounds),
+        Instant::now(),
+    );
 
     bitrate_loop(
         transport,
         |kbps| {
-            set_encoder_bitrate(&encoder, "bitrate", BitrateUnit::KilobitsPerSecond, kbps)?;
+            request.tick(kbps)?;
             applied.push(encoder.property::<u32>("bitrate"));
             if finished(&applied) {
                 stop.store(true, Ordering::Release);
             }
             Ok(())
         },
+        || request.target_kbps(),
         runner,
         bounds,
         egress,
@@ -496,6 +505,200 @@ fn ticks_without_stats_keep_the_last_target_inside_the_live_bounds() {
         egress.target_bps.load(Ordering::Relaxed),
         u64::from(floor) * 1_000
     );
+}
+
+/// A healthy link: the adaptive controller keeps its ceiling.
+fn healthy() -> TransportStats {
+    TransportStats {
+        rtt_ms: 40.0,
+        send_buf_pkts: Some(1),
+        send_rate_mbps: 6.0,
+        pkt_send_loss: Some(0),
+        peer_feedback_packets: None,
+        delivery: None,
+    }
+}
+
+/// Production's loop on a fake session's encoder, through its burst guard as
+/// `spawn_threads` wires it, with commands reaching it through the engine.
+struct CommandedLoop {
+    engine: crate::engine::Engine,
+    transport: Arc<SimulatedTransport>,
+    applied: Arc<Mutex<Vec<u32>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CommandedLoop {
+    fn start(algorithm: BalancerAlgorithm, fixed_intent: bool) -> Self {
+        use crate::engine::cut_burst::EncoderRequest;
+        use crate::engine::{Engine, Session};
+
+        gst::init().unwrap();
+        let transport = Arc::new(SimulatedTransport::new(healthy()));
+        let engine = Engine::new(Config::default(), cerastream_hal::HardwareKind::Generic);
+        let mut session = Session::fake(transport.clone());
+        let bounds = session.bounds.clone();
+        let egress = session.egress.clone();
+        let request = EncoderRequest::new(
+            session.encoder.clone().unwrap(),
+            session.bitrate_property,
+            session.bitrate_unit,
+            Arc::clone(&bounds),
+            Instant::now(),
+        );
+        session.encoder_request = Some(Arc::clone(&request));
+        {
+            let mut inner = engine.inner.lock();
+            inner.session = Some(session);
+            if fixed_intent {
+                inner.current_params = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "pipeline": "auto", "input_id": "chosen", "resolution": "1920x1080",
+                        "framerate": 30, "video_passthrough": "off",
+                        "srt": {"host": "127.0.0.1", "port": 9000, "latency_ms": 200},
+                        "bitrate": {"min_bitrate": 500, "max_bitrate": 6000, "balancer": "fixed"},
+                        "audio": {"mode": "none"}
+                    }))
+                    .expect("valid intent"),
+                );
+            }
+        }
+        let start = bounds.get();
+        let cfg = bitrate_config(
+            &Config::default(),
+            start.min_kbps,
+            start.max_kbps,
+            algorithm,
+        );
+        let runner = BalancerRunner::new(&cfg, None, 2_000, PAYLOAD_FULL as i32).unwrap();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let (transport, applied, stop): (Arc<dyn Transport>, _, _) =
+                (transport.clone(), Arc::clone(&applied), Arc::clone(&stop));
+            thread::spawn(move || {
+                bitrate_loop(
+                    transport,
+                    |kbps| {
+                        request.tick(kbps)?;
+                        applied.lock().push(kbps);
+                        Ok(())
+                    },
+                    || request.target_kbps(),
+                    runner,
+                    bounds,
+                    egress,
+                    None,
+                    Instant::now(),
+                    stop,
+                );
+            })
+        };
+        Self {
+            engine,
+            transport,
+            applied,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// Waits for `more` ticks after the ones so far; returns the count before.
+    fn ticks(&self, more: usize) -> usize {
+        let before = self.applied.lock().len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.applied.lock().len() < before + more {
+            assert!(Instant::now() < deadline, "the loop stopped ticking");
+            thread::sleep(Duration::from_millis(5));
+        }
+        before
+    }
+
+    /// The ticks from `from` on.
+    fn applied_from(&self, from: usize) -> Vec<u32> {
+        self.applied.lock()[from..].to_vec()
+    }
+
+    /// The encoder's request and the transport's target.
+    fn rates(&self) -> (u32, u64) {
+        let inner = self.engine.inner.lock();
+        let session = inner.session.as_ref().unwrap();
+        let encoder = session.encoder.as_ref().unwrap();
+        (
+            crate::engine::encode::encoder_bitrate_kbps(
+                encoder,
+                session.bitrate_property,
+                session.bitrate_unit,
+            ),
+            session.egress.target_bps.load(Ordering::Relaxed) / 1_000,
+        )
+    }
+}
+
+impl Drop for CommandedLoop {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A Fixed reload raises the target while stats are unreadable: the ticks that
+/// follow keep the raise, not the last target a readable tick set.
+#[tokio::test]
+async fn a_fixed_raise_during_unreadable_stats_holds() {
+    let run = CommandedLoop::start(BalancerAlgorithm::Fixed, true);
+    run.ticks(5);
+    assert_eq!(*run.applied.lock().last().unwrap(), 6_000);
+    run.transport.unreadable.store(true, Ordering::Relaxed);
+    run.ticks(5);
+    run.engine
+        .reload_config_impl(cerastream_ipc::messages::ReloadConfigParams {
+            bitrate: Some(cerastream_ipc::messages::ReloadBitrate {
+                min_bitrate: None,
+                max_bitrate: Some(8_000),
+                balancer: None,
+            }),
+            ..cerastream_ipc::messages::ReloadConfigParams::default()
+        })
+        .await
+        .unwrap();
+    let from = run.ticks(10);
+    let after = run.applied_from(from);
+    assert!(after.iter().all(|kbps| *kbps == 8_000), "{after:?}");
+    assert_eq!(run.rates(), (8_000, 8_000));
+}
+
+/// An adaptive ceiling cut, then widened again, while stats are unreadable: the
+/// running target stays at the cut, as the widening left it, rather than going
+/// back to the last target a readable tick set.
+#[test]
+fn an_adaptive_cut_then_widened_during_unreadable_stats_stays_cut() {
+    use cerastream_ipc::messages::SetBitrateParams;
+
+    let run = CommandedLoop::start(BalancerAlgorithm::Adaptive, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while run.applied.lock().last().is_none_or(|kbps| *kbps <= 2_000) {
+        assert!(
+            Instant::now() < deadline,
+            "the target never rose above 2000"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    run.transport.unreadable.store(true, Ordering::Relaxed);
+    run.ticks(5);
+    run.engine
+        .set_bitrate_impl(&SetBitrateParams { max_bitrate: 2_000 })
+        .unwrap();
+    run.engine
+        .set_bitrate_impl(&SetBitrateParams { max_bitrate: 6_000 })
+        .unwrap();
+    let from = run.ticks(10);
+    let after = run.applied_from(from);
+    assert!(after.iter().all(|kbps| *kbps == 2_000), "{after:?}");
+    assert_eq!(run.rates(), (2_000, 2_000));
 }
 
 #[test]
@@ -663,6 +866,7 @@ fn check_published_ceiling(standby: bool) {
         bitrate_loop(
             transport,
             |_| Ok(()),
+            || None,
             runner,
             bounds,
             EgressHandles::for_session(2_000, 6_000_000),

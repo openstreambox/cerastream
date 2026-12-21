@@ -731,6 +731,7 @@ impl Engine {
                 bitrate_loop(
                     transport,
                     |kbps| request.tick(kbps),
+                    || request.target_kbps(),
                     runner,
                     bounds,
                     egress,

@@ -3092,6 +3092,7 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
             super::bitrate_loop(
                 transport,
                 spy,
+                || None,
                 runner,
                 bounds,
                 egress,
