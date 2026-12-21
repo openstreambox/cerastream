@@ -6,7 +6,9 @@
 //! alone cannot tell a stopped source from a quiet one. The node's own state can:
 //! a source that feeds our link is `running`; one whose start failed is left
 //! `suspended` or `error` while the link stays active. A source whose card fails later
-//! keeps reading `running`, so the kernel's state of its ALSA capture counts too.
+//! keeps reading `running`, so the kernel's state of its ALSA capture counts too. A
+//! source that joined a running driver can keep reading `idle` while it is scheduled;
+//! its ALSA capture running in the kernel tells it apart from a stopped one.
 //!
 //! The state is read with one `pw-dump` of the target, bounded by a kill timer,
 //! an output cap and run off the engine tick on its own thread. Answers are
@@ -311,8 +313,8 @@ fn query(target: &str, bound: Duration) -> Option<bool> {
 /// its argument loosely, so only an exact, unambiguous match answers.
 ///
 /// A node whose card fails while it runs keeps reading `running`, so the kernel's
-/// state of its ALSA capture decides then ([`pcm_running`]). `read` reads one `/proc`
-/// file.
+/// state of its ALSA capture decides then ([`pcm_running`]), and also for a node that
+/// reads `idle`. `read` reads one `/proc` file.
 fn node_running(
     dump: &[u8],
     target: &str,
@@ -336,10 +338,29 @@ fn node_running(
     if nodes.next().is_some() {
         return None;
     }
-    if node["state"].as_str()? != "running" {
-        return Some(false);
+    match node["state"].as_str()? {
+        "running" => pcm_running(&node["props"], read),
+        // PipeWire can leave a source that joined a running driver reading `idle`
+        // while the driver schedules it every cycle. Only its capture running in the
+        // kernel under PipeWire makes it running.
+        "idle" if alsa_capture(&node["props"]).is_some() => {
+            Some(pcm_running(&node["props"], read) == Some(true))
+        }
+        _ => Some(false),
     }
-    pcm_running(&node["props"], read)
+}
+
+/// The card and device of a node's ALSA capture.
+fn alsa_capture(props: &Value) -> Option<(u64, u64)> {
+    let index = |key: &str| match &props[key] {
+        Value::Number(number) => number.as_u64(),
+        Value::String(number) => number.parse().ok(),
+        _ => None,
+    };
+    if props["api.alsa.pcm.stream"] != "capture" {
+        return None;
+    }
+    Some((index("alsa.card")?, index("alsa.device")?))
 }
 
 /// Whether the kernel runs the ALSA capture of a node that reads `running`. A card that
@@ -351,15 +372,7 @@ fn node_running(
 /// samples counts as running; it resumes by itself. A node without an ALSA capture has
 /// only its own state.
 fn pcm_running(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> Option<bool> {
-    let index = |key: &str| match &props[key] {
-        Value::Number(number) => number.as_u64(),
-        Value::String(number) => number.parse().ok(),
-        _ => None,
-    };
-    if props["api.alsa.pcm.stream"] != "capture" {
-        return Some(true);
-    }
-    let (Some(card), Some(device)) = (index("alsa.card"), index("alsa.device")) else {
+    let Some((card, device)) = alsa_capture(props) else {
         return Some(true);
     };
     let mut running = None;
@@ -539,6 +552,44 @@ mod tests {
             node_running(&suspended, "alsa_input.hdmi", proc_files(&[CLOSED])),
             Some(false)
         );
+    }
+
+    /// PipeWire 1.4 can leave a source that joined a running driver reading `idle`
+    /// while the driver schedules it every cycle: a healthy silent input. Only its
+    /// capture running in the kernel under PipeWire makes it running.
+    #[test]
+    fn an_idle_node_whose_capture_runs_is_running() {
+        for (substreams, running) in [
+            (&[RUNNING][..], Some(true)),
+            (&[CLOSED, RUNNING], Some(true)),
+            (&[OTHER_PREPARED, RUNNING], Some(true)),
+            (&[PREPARED], Some(false)),
+            (&[CLOSED], Some(false)),
+            (&[CLOSED, OTHER_RUNNING], Some(false)),
+            (&[PREPARED, RUNNING], Some(false)),
+            (&[None], Some(false)),
+            (&[], Some(false)),
+        ] {
+            assert_eq!(
+                node_running(
+                    &hdmi_node("idle"),
+                    "alsa_input.hdmi",
+                    proc_files(substreams)
+                ),
+                running,
+                "{substreams:?}"
+            );
+        }
+        for state in ["suspended", "error", "creating"] {
+            assert_eq!(
+                node_running(&hdmi_node(state), "alsa_input.hdmi", proc_files(&[RUNNING])),
+                Some(false),
+                "{state}"
+            );
+        }
+        let unread = |path: &str| -> io::Result<String> { panic!("read {path}") };
+        let rows = dump(&[node("bluez_input.mic", 90, "idle")]);
+        assert_eq!(node_running(&rows, "bluez_input.mic", unread), Some(false));
     }
 
     /// Another program on the same capture must neither fail a healthy source nor hide
