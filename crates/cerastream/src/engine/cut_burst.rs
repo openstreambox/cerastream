@@ -27,15 +27,19 @@
 //!   target. A dark frame stays as small as before. A dark window without a black
 //!   keyframe asks the encoder for one, at most every [`LIVE_ASK_MS`]: a picture
 //!   that hovers at the dark line, or a still one, costs one extra keyframe in
-//!   that time, and a cut within it rests at the encoder's own next keyframe, as
-//!   does one on an encoder that ignores the ask. A dark window whose keyframe is
-//!   large is a still picture: it stays live and fills its target.
+//!   that time. A picture that fills its target again for [`REST_WINDOW_MS`] was
+//!   not that still, so its next dark spell may ask at once. A cut to black within
+//!   the time rests at the encoder's own next keyframe, as does one on an encoder
+//!   that ignores the ask. A dark window whose keyframe is large is a still
+//!   picture: it stays live and fills its target.
 //! - **Wake.** A keyframe larger than black lifts the floor, and so does output
 //!   coded since the rest began that reaches [`WAKE_FROM_PERCENT`] of the rest
-//!   request over [`WAKE_WINDOW_MS`], not counting the largest frame. A frame larger than a black keyframe that is
-//!   not itself a keyframe asks for one, at most every [`KEYFRAME_ASK_MS`]: a still
-//!   picture after black wakes on that keyframe, where its own frames after the
-//!   first are too small to wake it. The first frame after the cut was coded at
+//!   request over [`WAKE_WINDOW_MS`]. That output counts what each frame codes
+//!   above a black frame's [`BLACK_FRAME_BYTES`], so black never wakes itself at
+//!   a low target, and leaves out the largest frame. A frame larger than a black
+//!   keyframe that is not itself a keyframe asks for one, at most every
+//!   [`KEYFRAME_ASK_MS`]: a still picture after black wakes on that keyframe,
+//!   where its own frames after the first are too small to wake it. The first frame after the cut was coded at
 //!   [`FLOOR_QP`]: about 0.2 MB instead of 1.2 MB. A lone large frame on black, a
 //!   flash, wakes nothing, so the floor does not toggle, and restart MPP's rate
 //!   model, on every spike.
@@ -69,6 +73,7 @@ use parking_lot::Mutex;
 
 use super::bitrate_bounds::LiveBitrateBounds;
 use super::encode::set_encoder_bitrate;
+use super::pipeline::Step;
 
 /// How long the encoder must stay below [`REST_BELOW_PERCENT`] to rest.
 pub(crate) const REST_WINDOW_MS: u64 = 1_000;
@@ -87,9 +92,15 @@ pub(crate) const DEFAULT_PIXELS: u64 = 1_920 * 1_080;
 pub(crate) const REST_SHARE_PERCENT: u32 = 25;
 /// The window sustained output is seen in.
 pub(crate) const WAKE_WINDOW_MS: u64 = 1_000;
-/// The share of the rest request that counts as sustained output. Black at the
-/// floor codes about 20 kbit/s at 30 frames a second.
+/// The share of the rest request that counts as sustained output, in what the
+/// frames code above [`BLACK_FRAME_BYTES`] each.
 pub(crate) const WAKE_FROM_PERCENT: u64 = 25;
+/// What a black frame other than a keyframe codes at most, which sustained output
+/// does not count. Measured on an RK3588 at 1080p, 76 to 79 bytes on H.264 and 40
+/// to 44 on H.265 at any QP. Black alone so never wakes a rest, however low the
+/// target and however many frames a second, while a picture at a 50 kbit/s rest
+/// request, 208 bytes a frame at 30 frames a second, does.
+pub(crate) const BLACK_FRAME_BYTES: u64 = 128;
 /// The shortest time between two keyframe asks while resting.
 pub(crate) const KEYFRAME_ASK_MS: u64 = 1_000;
 /// The shortest time between two keyframe asks of a live picture that went dark.
@@ -192,6 +203,7 @@ impl CodedMeter {
             .filter(|f| f.at_ms > from && f.at_ms <= now_ms)
         {
             coded.bits += frame.bytes * 8;
+            coded.above_black_bits += frame.bytes.saturating_sub(BLACK_FRAME_BYTES) * 8;
             coded.largest_bits = coded.largest_bits.max(frame.bytes * 8);
             if frame.key {
                 coded.key_bits += frame.bytes * 8;
@@ -222,13 +234,23 @@ impl CodedMeter {
     }
 }
 
-/// The frames of one window: all their bits, those of the largest, and those of
-/// its keyframes.
+/// The frames of one window: all their bits, those above a black frame's, those of
+/// the largest, and those of its keyframes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Coded {
     pub(crate) bits: u64,
+    pub(crate) above_black_bits: u64,
     pub(crate) largest_bits: u64,
     pub(crate) key_bits: u64,
+}
+
+impl Coded {
+    /// What the frames coded above black's, without the largest frame: one large
+    /// frame is a flash, not a picture.
+    fn sustained_bits(&self) -> u64 {
+        let largest = self.largest_bits.saturating_sub(BLACK_FRAME_BYTES * 8);
+        self.above_black_bits.saturating_sub(largest)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,8 +279,11 @@ pub(crate) struct Plan {
 #[derive(Debug, Clone)]
 pub(crate) struct CutBurst {
     phase: Phase,
-    /// The last keyframe ask of a live picture that went dark, whatever came since.
+    /// The last keyframe ask of a live picture that went dark, until the picture
+    /// has filled its target again for [`REST_WINDOW_MS`].
     live_asked_ms: Option<u64>,
+    /// Since when a live picture has been above the dark line without a break.
+    lit_since_ms: Option<u64>,
 }
 
 impl Default for CutBurst {
@@ -266,6 +291,7 @@ impl Default for CutBurst {
         Self {
             phase: Phase::Live,
             live_asked_ms: None,
+            lit_since_ms: None,
         }
     }
 }
@@ -288,7 +314,19 @@ impl CutBurst {
                 // Keyframes are judged on their own: a still picture's are large,
                 // its other frames as small as black ones.
                 let dark_below = u64::from(target_kbps) * REST_WINDOW_MS * REST_BELOW_PERCENT / 100;
-                let dark = coded(REST_WINDOW_MS).is_some_and(|c| c.bits - c.key_bits < dark_below);
+                let window = coded(REST_WINDOW_MS);
+                let dark = window.is_some_and(|c| c.bits - c.key_bits < dark_below);
+                if dark {
+                    self.lit_since_ms = None;
+                } else if window.is_some() {
+                    // A picture that filled its target for a whole window was
+                    // not the still that was asked about: its next dark spell
+                    // may ask again.
+                    let lit_since = *self.lit_since_ms.get_or_insert(now_ms);
+                    if now_ms >= lit_since + REST_WINDOW_MS {
+                        self.live_asked_ms = None;
+                    }
+                }
                 let window_from = now_ms.saturating_sub(REST_WINDOW_MS);
                 let key = meter.last_key().filter(|key| key.at_ms > window_from);
                 let may_ask = self
@@ -315,7 +353,7 @@ impl CutBurst {
                 // ended a hold must not end the rest that follows it.
                 let sustained = meter
                     .coded_after(now_ms, WAKE_WINDOW_MS, since_ms)
-                    .is_some_and(|c| c.bits - c.largest_bits >= wake_from);
+                    .is_some_and(|c| c.sustained_bits() >= wake_from);
                 if picture_key || sustained {
                     self.phase = Phase::Hold {
                         until_ms: now_ms + HOLD_MS,
@@ -342,6 +380,7 @@ impl CutBurst {
                     };
                 } else if now_ms >= until_ms {
                     self.phase = Phase::Live;
+                    self.lit_since_ms = None;
                 }
             }
         }
@@ -530,13 +569,19 @@ impl EncoderRequest {
         self.state.lock().target_kbps
     }
 
-    /// The loop's step: the guard advances and the encoder gets its request.
-    pub(crate) fn tick(&self, target_kbps: u32) -> Result<(), EngineError> {
+    /// The loop's step: the guard advances and the encoder gets its request. Only a
+    /// new target from the controller becomes the running target: a tick without
+    /// stats hands on the one in force, clamped to the bounds of the moment, and a
+    /// standby clamp must not outlast the standby.
+    pub(crate) fn tick(&self, step: Step) -> Result<(), EngineError> {
         let now_ms = self.meter.now_ms();
         let min_kbps = self.bounds.get().min_kbps;
+        let target_kbps = step.kbps();
         let plan = {
             let mut state = self.state.lock();
-            state.target_kbps = Some(target_kbps);
+            if let Step::Target(kbps) = step {
+                state.target_kbps = Some(kbps);
+            }
             let plan = match state.burst.as_mut() {
                 Some(burst) => burst.plan(now_ms, target_kbps, min_kbps, &self.meter),
                 None => Plan {
@@ -555,14 +600,18 @@ impl EncoderRequest {
     }
 
     /// Asks the encoder for a keyframe, as `request-keyframe` does: the guard
-    /// judges a dark picture by its keyframe's size.
+    /// judges a dark picture by its keyframe's size. The event goes from a
+    /// GStreamer worker, never from the tick: the loop holds the bounds writer, and
+    /// a slow event handler must not hold up a live bitrate edit.
     fn ask_keyframe(&self) {
-        if let Some(src) = self.encoder.static_pad("src") {
-            let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            src.send_event(event);
-        }
+        self.encoder.call_async(|encoder| {
+            if let Some(src) = encoder.static_pad("src") {
+                let event = gstreamer_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build();
+                src.send_event(event);
+            }
+        });
     }
 
     /// A live command's new target, under the bounds it is about to commit. The

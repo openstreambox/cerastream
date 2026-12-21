@@ -446,8 +446,8 @@ fn run_loop_with(
 
     bitrate_loop(
         transport,
-        |kbps| {
-            request.tick(kbps)?;
+        |step| {
+            request.tick(step)?;
             applied.push(encoder.property::<u32>("bitrate"));
             if finished(&applied) {
                 stop.store(true, Ordering::Release);
@@ -467,7 +467,9 @@ fn run_loop_with(
 }
 
 /// A reconnect fails stats reads for seconds. The encoder's burst guard must keep
-/// seeing ticks meanwhile, at the last target inside the bounds now in force.
+/// seeing ticks meanwhile, at the last target inside the bounds now in force. A
+/// standby during the reconnect clamps those ticks to its floor, and its end
+/// brings the last target back: the clamp is never taken for a new target.
 #[test]
 fn ticks_without_stats_keep_the_last_target_inside_the_live_bounds() {
     let transport = Arc::new(SimulatedTransport::new(pressure()));
@@ -486,9 +488,10 @@ fn ticks_without_stats_keep_the_last_target_inside_the_live_bounds() {
                     transport.unreadable.store(true, Ordering::Relaxed);
                 }
                 20 => bounds.standby(STANDBY_BITRATE_FLOOR_KBPS.max(300), 6_000),
+                30 => bounds.set(BitrateBounds::new(300, 6_000)),
                 _ => {}
             }
-            applied.len() == 30
+            applied.len() == 40
         },
     );
     assert_eq!(last, 6_000);
@@ -498,12 +501,16 @@ fn ticks_without_stats_keep_the_last_target_inside_the_live_bounds() {
     );
     let floor = STANDBY_BITRATE_FLOOR_KBPS.max(300);
     assert!(
-        applied[21..].iter().all(|kbps| *kbps == floor),
+        applied[21..30].iter().all(|kbps| *kbps == floor),
+        "{applied:?}"
+    );
+    assert!(
+        applied[31..].iter().all(|kbps| *kbps == last),
         "{applied:?}"
     );
     assert_eq!(
         egress.target_bps.load(Ordering::Relaxed),
-        u64::from(floor) * 1_000
+        u64::from(last) * 1_000
     );
 }
 
@@ -580,9 +587,9 @@ impl CommandedLoop {
             thread::spawn(move || {
                 bitrate_loop(
                     transport,
-                    |kbps| {
-                        request.tick(kbps)?;
-                        applied.lock().push(kbps);
+                    |step| {
+                        request.tick(step)?;
+                        applied.lock().push(step.kbps());
                         Ok(())
                     },
                     || request.target_kbps(),

@@ -422,10 +422,28 @@ pub(crate) fn delivery_reading(
     })
 }
 
+/// What one tick of the bitrate loop hands the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The controller's new target.
+    Target(u32),
+    /// A tick without stats: the target in force, clamped to the bounds of the
+    /// moment. It is not a new target, so a standby clamp ends with the standby.
+    Reapply(u32),
+}
+
+impl Step {
+    pub(crate) fn kbps(self) -> u32 {
+        match self {
+            Self::Target(kbps) | Self::Reapply(kbps) => kbps,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bitrate_loop(
     transport: Arc<dyn Transport>,
-    mut apply_bitrate: impl FnMut(u32) -> Result<(), EngineError>,
+    mut apply_bitrate: impl FnMut(Step) -> Result<(), EngineError>,
     running_target: impl Fn() -> Option<u32>,
     mut runner: BalancerRunner,
     bounds: Arc<LiveBitrateBounds>,
@@ -472,7 +490,7 @@ pub(crate) fn bitrate_loop(
             if let Some(last) = running_target() {
                 let (current, _) = bounds.snapshot();
                 let target = floor_bitrate_kbps(last.min(current.max_kbps), current.min_kbps);
-                if let Err(error) = apply_bitrate(target) {
+                if let Err(error) = apply_bitrate(Step::Reapply(target)) {
                     cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
                     break;
                 }
@@ -533,7 +551,7 @@ pub(crate) fn bitrate_loop(
             // target did meanwhile was never tried.
             last_live_bps = Some(kbps_to_bps_i32(target_kbps).min(runner.proven_bps()));
         }
-        if let Err(error) = apply_bitrate(target_kbps) {
+        if let Err(error) = apply_bitrate(Step::Target(target_kbps)) {
             cerastream_core::jlog!(Error, "bitrate control disabled: {error}");
             break;
         }

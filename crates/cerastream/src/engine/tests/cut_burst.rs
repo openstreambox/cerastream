@@ -45,6 +45,8 @@ struct Run {
     /// Whether the encoder codes a keyframe it was asked for.
     honours_asks: bool,
     asks: usize,
+    /// The controller's minimum.
+    min: u32,
 }
 
 impl Run {
@@ -60,6 +62,7 @@ impl Run {
             key_asked: false,
             honours_asks: true,
             asks: 0,
+            min: MIN,
         }
     }
 
@@ -104,7 +107,7 @@ impl Run {
                 );
                 self.frame += 1;
             }
-            let plan = self.burst.plan(self.now, target, MIN, &self.meter);
+            let plan = self.burst.plan(self.now, target, self.min, &self.meter);
             if plan.keyframe {
                 self.asks += 1;
                 self.key_asked = true;
@@ -155,6 +158,66 @@ fn a_still_picture_after_motion_never_rests_and_asks_a_keyframe_every_ten_second
     // Its frames look like black; its keyframe does not. The ask comes once when
     // it goes dark and again once [`LIVE_ASK_MS`] has passed.
     assert_eq!(run.asks, 2);
+}
+
+/// The reviewed case: a still asked about, motion, then black shorter than the
+/// ten seconds between live asks. The motion rearms the ask, so the black rests
+/// before the motion comes back.
+#[test]
+fn black_after_motion_after_an_asked_still_rests_before_the_motion_returns() {
+    let mut run = Run::new();
+    let cut = |n: u64, key: bool| {
+        let picture = match n {
+            0..=31 => STILL,
+            32..=92 => MOTION,
+            93..=137 => BLACK,
+            _ => MOTION,
+        };
+        if key {
+            picture.key
+        } else {
+            picture.other
+        }
+    };
+    let plans = run.run_frames(6_000, TARGET, cut);
+    let at = |ms: u64| &plans[(ms / TICK - 1) as usize];
+    // The still asked once; so does the black, whose answer is black, and the
+    // motion that wakes the rest.
+    assert_eq!(run.asks, 3);
+    let back = Run::frame_ms(138);
+    assert!(at(back).floor, "{plans:?}");
+    let rested = plans.iter().position(|p| p.floor).expect("rests") as u64 * TICK;
+    assert!(rested > Run::frame_ms(93), "{rested}");
+}
+
+/// The reviewed case: at a 200 kbit/s target with a 50 kbit/s minimum the rest
+/// request is 50 kbit/s, and black's own 19 kbit/s must not wake it. A picture at
+/// that request does.
+#[test]
+fn black_at_a_low_target_stays_resting_and_a_picture_at_its_request_wakes() {
+    let mut run = Run::new();
+    run.min = 50;
+    let target = 200;
+    // Fills 200 kbit/s.
+    let low = Picture {
+        key: 8_000,
+        other: 700,
+    };
+    run.run(2_000, target, low);
+    let plans = run.run(3_000, target, BLACK);
+    let first_rest = plans.iter().position(|p| p.floor).expect("rests");
+    assert!(plans[first_rest..].iter().all(|p| p.floor));
+    assert_eq!(plans[first_rest].encoder_kbps, 50);
+    let plans = run.run(10_000, target, BLACK);
+    assert!(plans.iter().all(|p| p.floor), "{plans:?}");
+    // At the rest request: 208 bytes a frame, keyframes below black's line.
+    let at_request = Picture {
+        key: 1_500,
+        other: 208,
+    };
+    let plans = run.run(3_000, target, at_request);
+    let wake = plans.iter().position(|p| !p.floor).expect("wakes");
+    assert!(wake as u64 * TICK <= WAKE_WINDOW_MS + 2 * TICK, "{wake}");
 }
 
 #[test]

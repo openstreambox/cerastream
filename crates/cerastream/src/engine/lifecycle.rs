@@ -730,7 +730,7 @@ impl Engine {
             session.bitrate_thread = Some(thread::spawn(move || {
                 bitrate_loop(
                     transport,
-                    |kbps| request.tick(kbps),
+                    |step| request.tick(step),
                     || request.target_kbps(),
                     runner,
                     bounds,

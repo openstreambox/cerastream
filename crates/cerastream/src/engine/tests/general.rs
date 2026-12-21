@@ -3075,8 +3075,8 @@ fn bitrate_loop_never_sets_encoder_below_floor() {
     let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
     let spy = {
         let seen = Arc::clone(&seen);
-        move |kbps: u32| {
-            seen.lock().unwrap().push(kbps);
+        move |step: crate::engine::pipeline::Step| {
+            seen.lock().unwrap().push(step.kbps());
             Ok(())
         }
     };
