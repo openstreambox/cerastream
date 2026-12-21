@@ -388,7 +388,11 @@ its ALSA capture open but not running (`/proc/asound/card*/pcm*c/sub*/status` re
 `SETUP`, `PREPARED`, `XRUN`, `SUSPENDED` or `DISCONNECTED`): after an I/O error PipeWire
 cannot start the card again, yet its node keeps reading `running`. Substreams that
 another program holds are left out (`owner_pid`); if the others disagree or one cannot
-be read, the state is unknown. A reading that is not running is taken twice, 250 ms
+be read, the state is unknown. PipeWire 1.4 can also leave a source that joined a running
+driver reading `idle` while the driver schedules it every cycle, so a node that reads
+`idle` runs when its capture is known to run under PipeWire: a substream whose owner is
+`pipewire` reads `RUNNING` and every other open one belongs to a known other program.
+Any other `idle` node, one whose owner or status cannot be read included, is stopped. A reading that is not running is taken twice, 250 ms
 apart, within the one-second bound of a single query. The branch is then unhealthy, so
 the unchanged actuator selects the silence leg after one second and replaces the bridge
 every three seconds. Once stopped, a source counts as stopped until it is read running

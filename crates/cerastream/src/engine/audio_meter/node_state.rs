@@ -313,8 +313,9 @@ fn query(target: &str, bound: Duration) -> Option<bool> {
 /// its argument loosely, so only an exact, unambiguous match answers.
 ///
 /// A node whose card fails while it runs keeps reading `running`, so the kernel's
-/// state of its ALSA capture decides then ([`pcm_running`]), and also for a node that
-/// reads `idle`. `read` reads one `/proc` file.
+/// state of its ALSA capture decides then ([`pcm_running`]). A node that reads `idle` is
+/// running only when PipeWire is known to run its capture ([`pipewire_runs_capture`]).
+/// `read` reads one `/proc` file.
 fn node_running(
     dump: &[u8],
     target: &str,
@@ -344,10 +345,49 @@ fn node_running(
         // while the driver schedules it every cycle. Only its capture running in the
         // kernel under PipeWire makes it running.
         "idle" if alsa_capture(&node["props"]).is_some() => {
-            Some(pcm_running(&node["props"], read) == Some(true))
+            Some(pipewire_runs_capture(&node["props"], read))
         }
         _ => Some(false),
     }
+}
+
+/// One open substream of a node's ALSA capture: its kernel state, and whether PipeWire
+/// holds it (`None` when its owner cannot be told).
+struct Substream {
+    state: String,
+    pipewire: Option<bool>,
+}
+
+/// The open substreams of an ALSA capture, or `None` when a status cannot be read or
+/// lacks its state.
+fn substreams(
+    (card, device): (u64, u64),
+    read: impl Fn(&str) -> io::Result<String>,
+) -> Option<Vec<Substream>> {
+    let mut open = Vec::new();
+    for sub in 0_u32.. {
+        let path = format!("/proc/asound/card{card}/pcm{device}c/sub{sub}/status");
+        let status = match read(&path) {
+            Ok(status) => status,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return None,
+        };
+        if status.trim() == "closed" {
+            continue;
+        }
+        let field = |name: &str| {
+            status.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == name).then(|| value.trim())
+            })
+        };
+        let state = field("state")?.to_owned();
+        let pipewire = field("owner_pid")
+            .and_then(|pid| read(&format!("/proc/{pid}/comm")).ok())
+            .map(|owner| owner.trim() == "pipewire");
+        open.push(Substream { state, pipewire });
+    }
+    Some(open)
 }
 
 /// The card and device of a node's ALSA capture.
@@ -372,41 +412,39 @@ fn alsa_capture(props: &Value) -> Option<(u64, u64)> {
 /// samples counts as running; it resumes by itself. A node without an ALSA capture has
 /// only its own state.
 fn pcm_running(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> Option<bool> {
-    let Some((card, device)) = alsa_capture(props) else {
+    let Some(capture) = alsa_capture(props) else {
         return Some(true);
     };
     let mut running = None;
-    for sub in 0_u32.. {
-        let path = format!("/proc/asound/card{card}/pcm{device}c/sub{sub}/status");
-        let status = match read(&path) {
-            Ok(status) => status,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            Err(_) => return None,
-        };
-        if status.trim() == "closed" {
+    for sub in substreams(capture, read)? {
+        if sub.pipewire == Some(false) {
             continue;
         }
-        let field = |name: &str| {
-            status.lines().find_map(|line| {
-                let (key, value) = line.split_once(':')?;
-                (key.trim() == name).then(|| value.trim())
-            })
-        };
         let runs = !matches!(
-            field("state")?,
+            sub.state.as_str(),
             "SETUP" | "PREPARED" | "XRUN" | "SUSPENDED" | "DISCONNECTED"
         );
-        let foreign = field("owner_pid")
-            .and_then(|pid| read(&format!("/proc/{pid}/comm")).ok())
-            .is_some_and(|owner| owner.trim() != "pipewire");
-        if foreign {
-            continue;
-        }
         if *running.get_or_insert(runs) != runs {
             return None;
         }
     }
     running
+}
+
+/// Whether PipeWire runs the ALSA capture of a node that reads `idle`, which only the
+/// kernel can show: a substream that PipeWire is known to hold reads `RUNNING`, and every
+/// other open one is known to belong to another program. Anything less, an unreadable
+/// status included, leaves the node stopped, as `idle` always was.
+fn pipewire_runs_capture(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> bool {
+    let Some(open) = alsa_capture(props).and_then(|capture| substreams(capture, read)) else {
+        return false;
+    };
+    open.iter().any(|sub| sub.pipewire == Some(true))
+        && open.iter().all(|sub| match sub.pipewire {
+            Some(true) => sub.state == "RUNNING",
+            Some(false) => true,
+            None => false,
+        })
 }
 
 #[cfg(test)]
@@ -523,6 +561,11 @@ mod tests {
     const RUNNING: Option<&str> = Some("state: RUNNING\nowner_pid   : 812\n");
     const OTHER_PREPARED: Option<&str> = Some("state: PREPARED\nowner_pid   : 977\n");
     const OTHER_RUNNING: Option<&str> = Some("state: RUNNING\nowner_pid   : 977\n");
+    const PAUSED: Option<&str> = Some("state: PAUSED\nowner_pid   : 812\n");
+    const DRAINING: Option<&str> = Some("state: DRAINING\nowner_pid   : 812\n");
+    const OPEN: Option<&str> = Some("state: OPEN\nowner_pid   : 812\n");
+    const UNOWNED_RUNNING: Option<&str> = Some("state: RUNNING\nowner_pid   : 13\n");
+    const OWNERLESS_RUNNING: Option<&str> = Some("state: RUNNING\n");
 
     fn hdmi_running(substreams: &'static [Option<&'static str>]) -> Option<bool> {
         node_running(
@@ -556,7 +599,8 @@ mod tests {
 
     /// PipeWire 1.4 can leave a source that joined a running driver reading `idle`
     /// while the driver schedules it every cycle: a healthy silent input. Only its
-    /// capture running in the kernel under PipeWire makes it running.
+    /// capture known to run in the kernel under PipeWire makes it running: not a paused,
+    /// draining or merely open one, nor one whose owner cannot be told.
     #[test]
     fn an_idle_node_whose_capture_runs_is_running() {
         for (substreams, running) in [
@@ -567,7 +611,16 @@ mod tests {
             (&[CLOSED], Some(false)),
             (&[CLOSED, OTHER_RUNNING], Some(false)),
             (&[PREPARED, RUNNING], Some(false)),
+            (&[PAUSED], Some(false)),
+            (&[DRAINING], Some(false)),
+            (&[OPEN], Some(false)),
+            (&[UNOWNED_RUNNING], Some(false)),
+            (&[CLOSED, UNOWNED_RUNNING], Some(false)),
+            (&[RUNNING, UNOWNED_RUNNING], Some(false)),
+            (&[OWNERLESS_RUNNING], Some(false)),
+            (&[RUNNING, OWNERLESS_RUNNING], Some(false)),
             (&[None], Some(false)),
+            (&[RUNNING, None], Some(false)),
             (&[], Some(false)),
         ] {
             assert_eq!(
