@@ -432,9 +432,10 @@ fn pcm_running(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> Opti
 }
 
 /// Whether PipeWire runs the ALSA capture of a node that reads `idle`, which only the
-/// kernel can show: a substream that PipeWire is known to hold reads `RUNNING`, and every
-/// other open one is known to belong to another program. Anything less, an unreadable
-/// status included, leaves the node stopped, as `idle` always was.
+/// kernel can show: PipeWire is known to hold at least one open substream, every one it
+/// holds reads `RUNNING`, and every other open one is known to belong to another program.
+/// Anything less, an unknown owner or an unreadable status included, leaves the node
+/// stopped, as `idle` always was.
 fn pipewire_runs_capture(props: &Value, read: impl Fn(&str) -> io::Result<String>) -> bool {
     let Some(open) = alsa_capture(props).and_then(|capture| substreams(capture, read)) else {
         return false;
@@ -607,6 +608,7 @@ mod tests {
             (&[RUNNING][..], Some(true)),
             (&[CLOSED, RUNNING], Some(true)),
             (&[OTHER_PREPARED, RUNNING], Some(true)),
+            (&[RUNNING, RUNNING], Some(true)),
             (&[PREPARED], Some(false)),
             (&[CLOSED], Some(false)),
             (&[CLOSED, OTHER_RUNNING], Some(false)),

@@ -390,9 +390,10 @@ cannot start the card again, yet its node keeps reading `running`. Substreams th
 another program holds are left out (`owner_pid`); if the others disagree or one cannot
 be read, the state is unknown. PipeWire 1.4 can also leave a source that joined a running
 driver reading `idle` while the driver schedules it every cycle, so a node that reads
-`idle` runs when its capture is known to run under PipeWire: a substream whose owner is
-`pipewire` reads `RUNNING` and every other open one belongs to a known other program.
-Any other `idle` node, one whose owner or status cannot be read included, is stopped. A reading that is not running is taken twice, 250 ms
+`idle` runs when its capture is known to run under PipeWire: at least one open substream
+is owned by `pipewire`, every substream it owns reads `RUNNING`, and every other open one
+belongs to a known other program. Any other `idle` node, one whose owner or status cannot
+be read included, is stopped. A reading that is not running is taken twice, 250 ms
 apart, within the one-second bound of a single query. The branch is then unhealthy, so
 the unchanged actuator selects the silence leg after one second and replaces the bridge
 every three seconds. Once stopped, a source counts as stopped until it is read running
@@ -400,8 +401,9 @@ or a buffer with sound arrives after that reading, through every replaced bridge
 unknown answer leaves it stopped. The change is logged once in each direction, and
 `audio_silenced` is set while the silence leg is selected.
 
-Only a source seen stopped fails the capture. A missing node, an unreadable status and
-a query that fails or runs into its bound never do, a capture with sound is not asked
+Only a source seen stopped fails the capture. A missing node, an unreadable status of a
+node that reads `running` and a query that fails or runs into its bound never do (an
+`idle` node whose status cannot be read is stopped, as above), a capture with sound is not asked
 about, and a silent source that runs is asked once per ten seconds and left alone. A
 card that still reads `RUNNING` but delivers no samples is not detected; it resumes
 without a new capture. Picture and the other inputs of a mix are not touched.
