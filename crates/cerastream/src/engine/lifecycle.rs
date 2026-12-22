@@ -76,7 +76,7 @@ impl Inner {
     /// S1: a fresh Start needs no graph, fence or identity: a current identity
     /// always fences it, a retained one fences it through its slot, and a pending
     /// end is finished first by every admission.
-    fn check_vacant(&self) -> Result<(), EngineError> {
+    pub(super) fn check_vacant(&self) -> Result<(), EngineError> {
         if self.start_fenced()
             || self.current_record().is_some()
             || self.stop_ledger.pending.is_some()

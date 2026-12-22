@@ -100,11 +100,12 @@ async fn ordinary_stop_releases_without_waiting_for_a_held_reconnect() {
         cancelled: Notify::new(),
         candidate_closed: AtomicUsize::new(0),
     });
-    let (_engine, _server, mut operator, _, egress) =
+    let (engine, _server, mut operator, _, egress) =
         start_disconnected(connector.clone(), 1_500, &[0x47; 188]).await;
     timeout(Duration::from_secs(5), connector.entered.notified())
         .await
         .expect("egress did not enter reconnect");
+    assert!(!engine.leave_if_idle() && !engine.is_idle());
     let reply = operator.call("stop", Value::Null).await;
     assert_eq!(reply["result"], json!({"state":"idle"}), "{reply}");
     assert!(

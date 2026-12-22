@@ -21,6 +21,9 @@ pub(crate) trait AudioMonitorHandle: Send {
     fn retarget(&self, _backend: AudioBackend) -> bool {
         false
     }
+    fn started_late(&self) -> bool {
+        false
+    }
     fn stop(&mut self);
 }
 
@@ -35,6 +38,10 @@ impl AudioMonitorHandle for DeviceMonitor {
 
     fn retarget(&self, backend: AudioBackend) -> bool {
         Self::retarget(self, backend)
+    }
+
+    fn started_late(&self) -> bool {
+        Self::started_late(self)
     }
 
     fn stop(&mut self) {
@@ -191,6 +198,25 @@ impl super::Engine {
     pub(crate) fn start_device_monitor(&self) -> Result<bool, String> {
         let backend = self.cfg.lock().audio.backend;
         self.audio_monitor.lock().start_initial(backend)
+    }
+
+    /// Whether the device monitor's providers did not start in time, also if they have
+    /// started since. `false` while the backend is being changed: that holds the monitor for
+    /// seconds, and the caller's tick must not wait for it.
+    pub(crate) fn device_providers_are_late(&self) -> bool {
+        self.audio_monitor.try_lock().is_some_and(|monitor| {
+            monitor
+                .running
+                .as_ref()
+                .is_some_and(|running| running.handle.started_late())
+        })
+    }
+
+    /// Whether audio comes from PipeWire. `false` while the backend is being changed.
+    pub(crate) fn uses_pipewire(&self) -> bool {
+        self.audio_monitor
+            .try_lock()
+            .is_some_and(|monitor| monitor.active_backend() == Some(AudioBackend::Pipewire))
     }
 
     pub(super) async fn prepare_audio_backend(

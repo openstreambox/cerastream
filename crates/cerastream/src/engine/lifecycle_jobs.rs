@@ -16,6 +16,7 @@ pub(super) struct LifecycleJobs {
 #[derive(Default)]
 struct State {
     sealed: bool,
+    leaving: bool,
     accepted: usize,
 }
 
@@ -52,6 +53,23 @@ impl LifecycleJobs {
             return Err(shutting_down());
         }
         admit()
+    }
+
+    /// Seal admission so that the process can be replaced, unless a job is admitted
+    /// or `vacant` refuses. Whatever is admitted first keeps the engine; after the
+    /// seal nothing is.
+    pub(super) fn leave_if(&self, vacant: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock();
+        if state.sealed || state.accepted != 0 || !vacant() {
+            return false;
+        }
+        state.sealed = true;
+        state.leaving = true;
+        true
+    }
+
+    pub(super) fn leaving(&self) -> bool {
+        self.state.lock().leaving
     }
 
     #[cfg(test)]

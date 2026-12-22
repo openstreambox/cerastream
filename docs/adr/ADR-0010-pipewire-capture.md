@@ -678,6 +678,25 @@ exclusivity and the shipped PipeWire image does not carry `bluealsad`.
 - The device image ships a system-mode PipeWire service, a session manager unit, a
   group-based access model on the system socket, and a package-set rule that
   `bluealsad` and PipeWire's BlueZ backend are mutually exclusive.
+- **PipeWire can restart underneath the engine, and the engine then restarts itself.**
+  The GStreamer plugin shares one daemon connection across the process and the device
+  provider keeps it while the device monitor runs, so nothing in the process can replace
+  a dead one safely. The engine therefore follows PipeWire on a connection of its own
+  (`pipewire_watch.rs`), made before the device providers start. Once PipeWire has gone
+  away, was missing at the start or held the device providers' start for too long, that
+  loss counts until the process ends, even if the plugin recovers by itself: what state
+  the plugin's connection is in cannot be told from outside, and a needless restart
+  costs an idle engine about 6 s. A late answer after the start is no loss: a connection
+  survives a stall. When PipeWire has then answered for 15 s without a gap, an idle
+  engine exits with a failure and `Restart=on-failure` starts it again
+  (`idle_restart.rs`). A prepared, starting, live, reconnecting or stopping stream
+  always comes first, and an engine that no service manager supervises never leaves. No
+  engine leaves in its first five minutes. That spacing doubles with each restart in a
+  row, up to an hour, so a PipeWire that keeps failing cannot loop the engine, and the
+  engine never gives up on it either. An engine that kept PipeWire for its whole spacing
+  ends the row. If the count of restarts cannot be stored, the spacing is an hour. One
+  case stays unnoticed: a PipeWire that keeps running and closes the plugin's connection
+  alone. The plugin does not report it.
 - No IPC schema version moves for this decision. Backend capability, if it needs to
   be advertised at all, is an additive `features` token.
 - **The migration is complete.** The first Trixie run exposed the idle-sidecar

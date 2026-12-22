@@ -69,6 +69,11 @@ impl Reservations {
         self.prune(Instant::now());
     }
 
+    pub(super) fn is_empty(&mut self) -> bool {
+        self.prune_now();
+        self.0.is_empty()
+    }
+
     /// Remove a prepared id that never started; returns whether it was reserved.
     pub(super) fn remove(&mut self, id: &StartAttemptId) -> bool {
         self.0.remove(id).is_some()

@@ -47,6 +47,14 @@ pub trait EngineControl: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The engine has decided to leave and be started again. Every request it then
+    /// refuses ends its connection without a reply, as if the engine had already
+    /// gone, so the peer connects to the next engine instead of reading a refusal
+    /// from this one.
+    fn leaving(&self) -> bool {
+        false
+    }
+
     async fn prepare_start(
         &self,
         _connection: crate::start_attempt::StartConnection,

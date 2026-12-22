@@ -106,6 +106,7 @@ mod hdmirx;
 #[path = "engine/tests/hdmirx_formats.rs"]
 mod hdmirx_formats_tests;
 mod held_devices;
+mod idle;
 mod intent;
 mod internal_transition;
 #[cfg(test)]
@@ -1029,6 +1030,10 @@ impl EngineControl for Engine {
     fn lifecycle_permit(&self) -> Result<Option<Box<dyn Send>>, EngineError> {
         let permit = self.lifecycle_jobs.admit()?;
         Ok(Some(Box::new(permit)))
+    }
+
+    fn leaving(&self) -> bool {
+        self.lifecycle_jobs.leaving()
     }
 
     async fn prepare_start(

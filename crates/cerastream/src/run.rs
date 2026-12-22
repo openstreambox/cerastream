@@ -38,6 +38,7 @@ use tokio::net::TcpListener;
 use crate::engine::{
     hardware_override_warning, resolve_board, resolve_hardware_kind, Engine, HardwareProbes,
 };
+use crate::idle_restart::{self, IdleRestart};
 use crate::notify::{self, Notifier, State};
 use crate::stream_history;
 use crate::watchdog;
@@ -117,6 +118,10 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut idle_restart = IdleRestart::start(Duration::from_millis(env_u64(
+        "CERASTREAM_PIPEWIRE_RESTART_SPACING_MS",
+        idle_restart::SPACING.as_millis() as u64,
+    )));
     let device_enumeration = match engine.start_device_monitor() {
         Ok(settled) => Some(settled),
         Err(e) => {
@@ -127,6 +132,9 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
             None
         }
     };
+    if let Some(restart) = &idle_restart {
+        restart.check_providers(&engine);
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -286,7 +294,15 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     let mut watchdog_schedule = watchdog::WatchdogSchedule::new();
     let mut allocator_maintenance =
         crate::memory_policy::maintenance::Maintenance::new(crate::memory_policy::current());
+    let mut leaving = false;
     while !term.load(Ordering::Relaxed) {
+        if idle_restart
+            .as_mut()
+            .is_some_and(|restart| restart.tick(&engine, limit_exit))
+        {
+            leaving = true;
+            break;
+        }
         if let Some(after) = stall_after_ms {
             if loop_origin.elapsed().as_millis() as u64 >= after && !stall.is_engaged() {
                 stall.engage();
@@ -347,7 +363,13 @@ pub fn run<N: Notifier>(notifier: &N, config_path: &Path) -> ExitCode {
     runtime.shutdown_timeout(Duration::from_millis(500));
     let _ = std::fs::remove_file(&path);
 
-    finish_shutdown(&engine, notifier)
+    let finished = finish_shutdown(&engine, notifier);
+    // Only a failure makes the service manager start the engine again. A stop that was
+    // asked for in the meantime stands.
+    if leaving && !term.load(Ordering::Relaxed) {
+        return ExitCode::FAILURE;
+    }
+    finished
 }
 
 pub(crate) fn finish_shutdown(engine: &Engine, notifier: &impl Notifier) -> ExitCode {
@@ -398,6 +420,19 @@ pub(crate) fn pet_watchdog(
         );
         watchdog::Tick::Withhold(watchdog::WithholdReason::FramesNotAdvancing)
     })
+}
+
+/// Bound a shutdown that no signal asked for like one that a signal did.
+fn limit_exit() {
+    let watch = thread::Builder::new()
+        .name("shutdown-deadline".into())
+        .spawn(|| {
+            thread::sleep(PROCESS_EXIT_LIMIT);
+            signal_hook::low_level::exit(1);
+        });
+    if let Err(error) = watch {
+        cerastream_core::jlog!(Warning, "this shutdown has no time limit: {error}");
+    }
 }
 
 fn install_signals(term: &Arc<AtomicBool>, stall: &watchdog::StallHook) -> std::io::Result<()> {

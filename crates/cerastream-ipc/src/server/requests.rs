@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::call::{drive_request, Call, InFlight};
 use super::outbox::{encode_line, Outbox};
@@ -102,7 +102,8 @@ impl IpcServer {
     }
 
     /// Apply a completed dispatch: mutate the connection's handshake/subscription
-    /// state and queue the response for the connection's single writer.
+    /// state and queue the response for the connection's single writer. `Err(())`
+    /// means that the connection is finished.
     pub(super) fn finish_request(
         &self,
         call: Call,
@@ -112,6 +113,10 @@ impl IpcServer {
         subscription: &mut Subscription,
         hydration: &mut Option<Hydration>,
     ) -> Result<(), ()> {
+        if outcome.is_err() && self.engine.leaving() {
+            info!("the engine is leaving; closing connection");
+            return Err(());
+        }
         // Its reply is queued below, before the writer can start a held level.
         outbox.end_retarget();
         let Call { id, stop, .. } = call;

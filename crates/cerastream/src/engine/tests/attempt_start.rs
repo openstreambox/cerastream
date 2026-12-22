@@ -19,6 +19,8 @@ use crate::engine::probe::NetworkCodecCell;
 
 #[path = "idle_backend_reload.rs"]
 mod idle_backend_reload;
+#[path = "idle_leave.rs"]
+mod idle_leave;
 #[path = "previous_stream.rs"]
 mod previous_stream;
 #[path = "previous_stream_queue.rs"]

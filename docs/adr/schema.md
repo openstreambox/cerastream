@@ -1651,6 +1651,12 @@ constructing the IPC server, startup uses only what remains of the reader's
 never waits for a read. Absence means no usable evidence, not a successful Stop.
 There is no guarantee for power loss or for a process killed before the rename.
 
+`/run/cerastream.pipewire-restart` exists between two engines: an idle engine that exits
+to be started again after PipeWire was lost writes the milliseconds since boot to it and,
+after a space, how many such restarts there were in a row. The next start removes it and
+counts it if it is at most two minutes old. A request that comes in between is not
+answered: its connection closes, as for an engine that is not running.
+
 #### Lifecycle authority (0.30.0)
 
 Gate on the `get-capabilities.features` token `lifecycle-authority`. It is

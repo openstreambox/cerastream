@@ -115,6 +115,7 @@ pub struct DeviceMonitor {
     handle: Option<JoinHandle<()>>,
     registry: Arc<Mutex<DeviceRegistry>>,
     initial: InitialEnumeration,
+    started_late: bool,
 }
 
 impl DeviceMonitor {
@@ -180,7 +181,7 @@ impl DeviceMonitor {
             })
             .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
 
-        match init_rx.recv_timeout(bound) {
+        let started_late = match init_rx.recv_timeout(bound) {
             Ok(Err(e)) => {
                 let _ = handle.join();
                 return Err(e);
@@ -188,20 +189,24 @@ impl DeviceMonitor {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("device-monitor thread exited before init".to_string());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => crate::jlog!(
-                Warning,
-                "device providers did not start within {} ms (PipeWire does not answer?); \
-                 going on without them",
-                bound.as_millis()
-            ),
-            Ok(Ok(())) => {}
-        }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                crate::jlog!(
+                    Warning,
+                    "device providers did not start within {} ms (PipeWire does not answer?); \
+                     going on without them",
+                    bound.as_millis()
+                );
+                true
+            }
+            Ok(Ok(())) => false,
+        };
         Ok(Self {
             start,
             stop,
             handle: Some(handle),
             registry,
             initial,
+            started_late,
         })
     }
 
@@ -209,6 +214,12 @@ impl DeviceMonitor {
     #[must_use]
     pub fn is_started(&self) -> bool {
         *lock_start(&self.start) == Start::Done
+    }
+
+    /// Whether the providers had not started within the bound, also if they have by now.
+    #[must_use]
+    pub const fn started_late(&self) -> bool {
+        self.started_late
     }
 
     /// Read the devices for `backend` instead, if the providers have yet to start: the
@@ -765,7 +776,7 @@ mod tests {
         assert!(!monitor.is_started() && !monitor.initial_enumeration_settled());
         release.send(()).unwrap();
         assert!(eventually(|| !lock_recover(&registry).list().is_empty()));
-        assert!(monitor.is_started());
+        assert!(monitor.is_started() && monitor.started_late());
         assert!(eventually(|| monitor.initial_enumeration_settled()));
     }
 
