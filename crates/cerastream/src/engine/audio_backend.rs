@@ -17,6 +17,10 @@ pub(crate) trait AudioMonitorHandle: Send {
     fn initial_enumeration_settled(&self) -> bool {
         false
     }
+    /// List for another backend, if the devices' providers have yet to start.
+    fn retarget(&self, _backend: AudioBackend) -> bool {
+        false
+    }
     fn stop(&mut self);
 }
 
@@ -27,6 +31,10 @@ impl AudioMonitorHandle for DeviceMonitor {
 
     fn initial_enumeration_settled(&self) -> bool {
         Self::initial_enumeration_settled(self)
+    }
+
+    fn retarget(&self, backend: AudioBackend) -> bool {
+        Self::retarget(self, backend)
     }
 
     fn stop(&mut self) {
@@ -108,6 +116,12 @@ impl AudioMonitorController {
 
     fn restart(&mut self, backend: AudioBackend) -> Result<bool, String> {
         self.generation = self.generation.wrapping_add(1);
+        if let Some(running) = &mut self.running {
+            if running.handle.retarget(backend) {
+                running.backend = backend;
+                return Ok(false);
+            }
+        }
         let previous_backend = self.active_backend();
         if let Some(mut running) = self.running.take() {
             running.handle.stop();

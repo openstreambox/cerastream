@@ -49,10 +49,12 @@ impl EventSink for NullSink {
 struct FakeMonitorFactory {
     starts: parking_lot::Mutex<Vec<AudioBackend>>,
     stops: Arc<std::sync::atomic::AtomicUsize>,
+    held: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct FakeMonitorHandle {
     stops: Arc<std::sync::atomic::AtomicUsize>,
+    held: Arc<std::sync::atomic::AtomicBool>,
     registry: Arc<std::sync::Mutex<DeviceRegistry>>,
 }
 
@@ -64,7 +66,11 @@ impl AudioMonitorHandle for FakeMonitorHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let settled = std::time::Instant::now() + registry.debounce_window();
         registry.flush(settled);
-        true
+        !self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn retarget(&self, _backend: AudioBackend) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn stop(&mut self) {
@@ -90,6 +96,7 @@ impl AudioMonitorFactory for FakeMonitorFactory {
         drop(guard);
         Ok(Box::new(FakeMonitorHandle {
             stops: Arc::clone(&self.stops),
+            held: Arc::clone(&self.held),
             registry: Arc::clone(&registry),
         }))
     }
@@ -167,6 +174,31 @@ fn per_start_override_restarts_monitor_reseeds_registry_and_matches_graph() {
         vec!["alsa-device"],
         "the old backend's registry rows are cleared before reseeding"
     );
+}
+
+/// Stopping a held start leaves its worker behind, so a change must not do that.
+#[test]
+fn repeated_backend_changes_keep_the_one_monitor_whose_providers_are_held() {
+    use std::sync::atomic::Ordering;
+
+    let factory = Arc::new(FakeMonitorFactory::default());
+    factory.held.store(true, Ordering::SeqCst);
+    let mut controller = AudioMonitorController::new(registry(), factory.clone());
+    assert_eq!(controller.start_initial(AudioBackend::Pipewire), Ok(false));
+    for _ in 0..20 {
+        for backend in [AudioBackend::Alsa, AudioBackend::Pipewire] {
+            assert_eq!(controller.apply(backend), Ok(false));
+            assert_eq!(controller.active_backend(), Some(backend));
+            assert_eq!(controller.observed_generation(), None);
+        }
+    }
+    assert_eq!(*factory.starts.lock(), [AudioBackend::Pipewire]);
+    assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
+
+    factory.held.store(false, Ordering::SeqCst);
+    assert_eq!(controller.apply(AudioBackend::Alsa), Ok(true));
+    assert_eq!(factory.starts.lock().len(), 2);
+    assert_eq!(factory.stops.load(Ordering::SeqCst), 1);
 }
 
 #[test]

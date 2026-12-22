@@ -91,8 +91,26 @@ impl MonitorConfig {
 /// Bound for the initial enumeration barrier.
 pub use initial_enumeration::INITIAL_ENUMERATION_BOUND;
 
+/// How long [`DeviceMonitor::start`] waits for the providers. The PipeWire one waits
+/// for the daemon's answer without a limit, and a daemon can hold its socket open and
+/// never answer.
+pub const START_BOUND: Duration = Duration::from_secs(5);
+
+/// Decided once, by whichever comes first: the providers' start or the owner's stop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// The providers are starting. Their devices will be read for this backend.
+    Pending(AudioBackend),
+    Done,
+    Failed,
+    /// Stopped before the providers had started. The worker must leave the registry
+    /// alone, and nobody waits for it.
+    Abandoned,
+}
+
 /// A running device monitor. Owns the worker thread; stops it on drop.
 pub struct DeviceMonitor {
+    start: Arc<Mutex<Start>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     registry: Arc<Mutex<DeviceRegistry>>,
@@ -100,8 +118,10 @@ pub struct DeviceMonitor {
 }
 
 impl DeviceMonitor {
-    /// Start watching, feeding `registry` from a worker thread. Blocks only until
-    /// the monitor's filters are installed and `start()` succeeds.
+    /// Start watching, feeding `registry` from a worker thread. Blocks until the
+    /// monitor's filters are installed and `start()` succeeds, for [`START_BOUND`] at
+    /// most. A start that takes longer goes on in the worker, which lists the devices
+    /// once it is through: see [`Self::is_started`].
     ///
     /// # Errors
     /// Returns the GStreamer error string if `gst::init` or `DeviceMonitor::start`
@@ -110,18 +130,34 @@ impl DeviceMonitor {
         registry: Arc<Mutex<DeviceRegistry>>,
         config: MonitorConfig,
     ) -> Result<Self, String> {
+        Self::start_with(registry, config, START_BOUND, build_monitor)
+    }
+
+    fn start_with(
+        registry: Arc<Mutex<DeviceRegistry>>,
+        mut config: MonitorConfig,
+        bound: Duration,
+        build: impl FnOnce(&MonitorConfig) -> Result<gst::DeviceMonitor, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let start = Arc::new(Mutex::new(Start::Pending(config.audio_backend)));
         let stop = Arc::new(AtomicBool::new(false));
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
         let initial = InitialEnumeration::new();
 
         let worker_reg = Arc::clone(&registry);
+        let worker_start = Arc::clone(&start);
         let worker_stop = Arc::clone(&stop);
         let worker_initial = initial.clone();
         let sink = lock_recover(&registry).sink_handle();
         let handle = thread::Builder::new()
             .name("cerastream-devmon".to_string())
-            .spawn(move || match build_monitor(&config) {
+            .spawn(move || match build(&config) {
                 Ok(monitor) => {
+                    let Some(backend) = settle(&worker_start, Start::Done) else {
+                        monitor.stop();
+                        return;
+                    };
+                    config.audio_backend = backend;
                     let _ = init_tx.send(Ok(()));
                     run_loop(
                         &monitor,
@@ -135,31 +171,63 @@ impl DeviceMonitor {
                     monitor.stop();
                 }
                 Err(e) => {
+                    settle(&worker_start, Start::Failed);
                     worker_initial.raise();
-                    let _ = init_tx.send(Err(e));
+                    if let Err(mpsc::SendError(Err(e))) = init_tx.send(Err(e)) {
+                        crate::jlog!(Error, "device monitor failed after a slow start: {e}");
+                    }
                 }
             })
             .map_err(|e| format!("spawn device-monitor thread: {e}"))?;
 
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                stop,
-                handle: Some(handle),
-                registry,
-                initial,
-            }),
+        match init_rx.recv_timeout(bound) {
             Ok(Err(e)) => {
                 let _ = handle.join();
-                Err(e)
+                return Err(e);
             }
-            Err(_) => Err("device-monitor thread exited before init".to_string()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("device-monitor thread exited before init".to_string());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => crate::jlog!(
+                Warning,
+                "device providers did not start within {} ms (PipeWire does not answer?); \
+                 going on without them",
+                bound.as_millis()
+            ),
+            Ok(Ok(())) => {}
         }
+        Ok(Self {
+            start,
+            stop,
+            handle: Some(handle),
+            registry,
+            initial,
+        })
     }
 
-    /// Wait for the initial enumeration, bounded so boot cannot hang.
+    /// Whether the providers have started. Until then no device is listed.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        *lock_start(&self.start) == Start::Done
+    }
+
+    /// Read the devices for `backend` instead, if the providers have yet to start: the
+    /// same ones start for either backend. A held start then serves every change of
+    /// the backend, and no change leaves another held worker behind.
+    pub fn retarget(&self, backend: AudioBackend) -> bool {
+        let mut start = lock_start(&self.start);
+        let pending = matches!(*start, Start::Pending(_));
+        if pending {
+            *start = Start::Pending(backend);
+        }
+        pending
+    }
+
+    /// Wait for the initial enumeration, bounded so boot cannot hang. Not at all while
+    /// the providers have yet to start: that wait is already spent.
     #[must_use]
     pub fn wait_initial_enumeration(&self, bound: Duration) -> bool {
-        self.initial.wait(bound)
+        self.is_started() && self.initial.wait(bound)
     }
 
     /// Nonblocking readiness check, including a seed that settled after the startup wait.
@@ -174,10 +242,12 @@ impl DeviceMonitor {
         &self.registry
     }
 
-    /// Signal the worker to stop and join it.
+    /// Signal the worker to stop and join it. A worker whose providers have not started
+    /// is left behind instead: it may never return, and changes nothing if it does.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
+        let abandoned = settle(&self.start, Start::Abandoned).is_some();
+        if let Some(handle) = self.handle.take().filter(|_| !abandoned) {
             let _ = handle.join();
         }
     }
@@ -187,6 +257,21 @@ impl Drop for DeviceMonitor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn lock_start(start: &Mutex<Start>) -> MutexGuard<'_, Start> {
+    start.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Settle a pending start on `outcome` and return the backend it was for. `None` if it
+/// was settled before.
+fn settle(start: &Mutex<Start>, outcome: Start) -> Option<AudioBackend> {
+    let mut start = lock_start(start);
+    let Start::Pending(backend) = *start else {
+        return None;
+    };
+    *start = outcome;
+    Some(backend)
 }
 
 fn build_monitor(config: &MonitorConfig) -> Result<gst::DeviceMonitor, String> {
@@ -615,6 +700,120 @@ mod tests {
             }
             self.seen.lock().unwrap().push(event);
         }
+    }
+
+    /// A provider start that ends only when the test lets it, listing one microphone.
+    fn held_start(
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    ) -> impl FnOnce(&MonitorConfig) -> Result<gst::DeviceMonitor, String> + Send {
+        move |_| {
+            entered.send(()).unwrap();
+            let _ = release.recv();
+            let monitor = gst::DeviceMonitor::new();
+            let bus = monitor.bus();
+            bus.set_flushing(false);
+            let props = gst::Structure::builder("alsa")
+                .field("alsa.id", "Mic")
+                .build();
+            let mic = FakeDevice::build("Mic", "Audio/Source", &gst::Caps::new_any(), &props);
+            bus.post(gst::message::DeviceAdded::new(&mic)).unwrap();
+            Ok(monitor)
+        }
+    }
+
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if done() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    const HELD: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_provider_start_that_never_returns_does_not_hold_the_engine() {
+        gst::init().unwrap();
+        let (entered, entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let build = held_start(entered, released);
+        let mut monitor =
+            DeviceMonitor::start_with(registry(), MonitorConfig::default(), HELD, build).unwrap();
+        entries.recv().unwrap();
+        assert!(!monitor.is_started());
+        let before = Instant::now();
+        assert!(!monitor.wait_initial_enumeration(Duration::from_secs(60)));
+        monitor.stop();
+        assert!(before.elapsed() < Duration::from_secs(30));
+        drop(release);
+    }
+
+    #[test]
+    fn a_slow_provider_start_lists_its_devices_once_it_is_through() {
+        gst::init().unwrap();
+        let (entered, _entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let registry = registry();
+        let build = held_start(entered, released);
+        let config = MonitorConfig::default();
+        let monitor =
+            DeviceMonitor::start_with(Arc::clone(&registry), config, HELD, build).unwrap();
+        assert!(!monitor.is_started() && !monitor.initial_enumeration_settled());
+        release.send(()).unwrap();
+        assert!(eventually(|| !lock_recover(&registry).list().is_empty()));
+        assert!(monitor.is_started());
+        assert!(eventually(|| monitor.initial_enumeration_settled()));
+    }
+
+    /// The listed microphone is an ALSA one, which the PipeWire backend leaves out.
+    #[test]
+    fn a_held_provider_start_lists_for_the_backend_it_was_last_given() {
+        gst::init().unwrap();
+        let (alsa, pipewire) = (AudioBackend::Alsa, AudioBackend::Pipewire);
+        for (first, last, listed) in [(pipewire, alsa, true), (alsa, pipewire, false)] {
+            let (entered, _entries) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let registry = registry();
+            let config = MonitorConfig {
+                audio_backend: first,
+                ..MonitorConfig::default()
+            };
+            let build = held_start(entered, released);
+            let monitor =
+                DeviceMonitor::start_with(Arc::clone(&registry), config, HELD, build).unwrap();
+            assert!(monitor.retarget(first) && monitor.retarget(last));
+            release.send(()).unwrap();
+            assert!(eventually(|| monitor.initial_enumeration_settled()));
+            // The host's own cards come from its hotplug scan.
+            let listing = lock_recover(&registry);
+            let devices = listing.list();
+            let mic = devices.iter().any(|device| device.display_name == "Mic");
+            assert_eq!(mic, listed, "{last}: {devices:?}");
+            assert!(!monitor.retarget(first), "the providers have started");
+        }
+    }
+
+    /// The registry has another owner by then.
+    #[test]
+    fn a_provider_start_that_returns_after_the_stop_lists_nothing() {
+        gst::init().unwrap();
+        let (entered, _entries) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let registry = registry();
+        let build = held_start(entered, released);
+        let config = MonitorConfig::default();
+        let mut monitor =
+            DeviceMonitor::start_with(Arc::clone(&registry), config, HELD, build).unwrap();
+        let worker = monitor.handle.take().unwrap();
+        monitor.stop();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(lock_recover(&registry).list().is_empty());
+        assert!(!monitor.is_started() && !monitor.initial_enumeration_settled());
     }
 
     #[test]
