@@ -89,8 +89,12 @@ the picture; a further degrade restarts the dwell. Wired into the existing
 three-phase tick (snapshot under `inner`, probe unlocked, commit under a
 session-generation check, F6); the `test_clock` seam is
 `Option<Arc<dyn Fn() -> Instant>>`, `None` in production. While the intended
-camera is itself on air nothing is promoted: a second unit of its model without
-a serial number shares its identity, only the input id tells the two apart.
+camera is itself on air nothing is promoted, not even another model that turned
+up on its node after a hub reset. One exception: a second unit of its model
+without a serial number shares its identity, only the input id tells the two
+apart, so the one on the chosen node wins. A different camera promoted on that
+node only stands in: the intent keeps the chosen camera's identity
+(`ActiveIntent.stable_id`), and that camera takes over again where it returns.
 
 ### 3. Internal transitions: the engine replaces its own session, under the operator's lock, on the operator's intent
 

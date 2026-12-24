@@ -833,13 +833,16 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
-        // The intended camera is on the air. A second one of the same model can
-        // share its identity and must not take the picture from it.
+        // The intended camera is on the air, and nothing takes the picture from
+        // it. Away from its own node it still gives way to a second one of the
+        // same model there: the two share an identity, only the node tells them
+        // apart.
         let on_air = self
             .rebind
             .as_ref()
             .and_then(|ctx| ctx.identities.get(&self.active));
-        if self.active == intent.id && on_air == Some(&intent.stable_id) {
+        let twin = intent.stable_id.is_none() || sid == intent.stable_id;
+        if on_air == Some(&intent.stable_id) && (self.active == intent.id || !twin) {
             return false;
         }
         if !self
@@ -856,7 +859,8 @@ impl Session {
         if let Some(ctx) = self.rebind.as_mut() {
             ctx.operator_active = Some(ActiveIntent {
                 id: device.id.clone(),
-                stable_id: sid,
+                // A different camera on its node only stands in for it.
+                stable_id: intent.stable_id.or(sid),
             });
         }
         true
