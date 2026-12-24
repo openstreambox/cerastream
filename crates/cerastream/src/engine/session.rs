@@ -26,7 +26,6 @@ use cerastream_ipc::error::{CaptureCause, CaptureCauseEntry, EngineError};
 use cerastream_ipc::messages::{
     BalancerAlgorithm, CaptureDeviceKind, StartParams, VideoPassthrough,
 };
-use cerastream_transport::reconnect::ReconnectEpisode;
 
 use super::audio::initial_audio_delay_ms;
 use super::bitrate_bounds::{BitrateBounds, LiveBitrateBounds};
@@ -627,9 +626,9 @@ impl Engine {
             legs: Vec::new(),
             passthrough_camera: Some(Box::new(camera.clone())),
             capture_targets: std::collections::BTreeMap::new(),
+            reconnect: transport.reconnect_episode(),
             transport,
             transport_cfg,
-            reconnect: ReconnectEpisode::default(),
             reconnect_watchdog: Default::default(),
             reconnect_request,
             egress,

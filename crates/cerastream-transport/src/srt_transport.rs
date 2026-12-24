@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 
 use crate::ffi;
+use crate::reconnect::ReconnectEpisode;
 use crate::srt;
 use crate::transport::{
     DeliveryStats, ReconnectCancel, Transport, TransportConfig, TransportError, TransportStats,
@@ -107,6 +108,17 @@ impl SrtRole {
         match self {
             Self::Direct => DIRECT_CONNECT_TIMEOUT_MS,
             Self::SrtlaFeed => SRTLA_FEED_CONNECT_TIMEOUT_MS,
+        }
+    }
+
+    /// The retry policy after a lost connection, decided by the role as well. A
+    /// direct peer across the network is dialled ever more rarely. The loopback
+    /// feed waits for links that can be back at any moment, so while nobody answers
+    /// it is dialled again within seconds.
+    pub(crate) fn reconnect_episode(self) -> ReconnectEpisode {
+        match self {
+            Self::Direct => ReconnectEpisode::default(),
+            Self::SrtlaFeed => ReconnectEpisode::local_feed(),
         }
     }
 }
@@ -502,6 +514,10 @@ impl SrtTransport {
 }
 
 impl Transport for SrtTransport {
+    fn reconnect_episode(&self) -> ReconnectEpisode {
+        self.role.reconnect_episode()
+    }
+
     fn start_cancellable(
         &self,
         cfg: &TransportConfig,

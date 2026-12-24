@@ -26,8 +26,9 @@ use std::time::Duration;
 
 use cerastream_transport::{
     backoff_for_attempt, drive_reconnect, reason_is_permanent, Clock, ReconnectController,
-    ReconnectOutcome, ReconnectSchedule, ReconnectState, ReconnectStep, RECONNECT_DEFAULT_BASE_MS,
-    RECONNECT_DEFAULT_MAX_ATTEMPTS, RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
+    ReconnectEpisode, ReconnectOutcome, ReconnectSchedule, ReconnectState, ReconnectStep,
+    SrtTransport, Transport, RECONNECT_DEFAULT_BASE_MS, RECONNECT_DEFAULT_MAX_ATTEMPTS,
+    RECONNECT_DEFAULT_MAX_MS, RECONNECT_UNLIMITED,
 };
 
 // SRT reject-reason wire values (mirror `<srt/srt.h>` enum + `<srt/access_control.h>`
@@ -394,4 +395,91 @@ fn schedule_hold_keeps_the_due_attempt_without_spending_the_budget() {
     assert_eq!(schedule.poll(&mut rc, 1_040), ReconnectStep::Wait);
     assert_eq!(schedule.next_attempt_at_ms(), Some(3_040));
     assert_eq!(rc.attempt_count(), 2);
+}
+
+/// How long a dial takes and why it fails: nobody answers it within the feed's connect
+/// timeout, or the receiver is busy and refuses it at once.
+const UNANSWERED: (u64, i32) = (6_000, SRT_REJ_TIMEOUT);
+const REFUSED: (u64, i32) = (0, 1000);
+
+/// Run one episode in which a dial fails as `failure` says for the moment it starts.
+/// Returns when each dial started and when the episode gave up, in ms after it opened.
+fn dials_of(mut episode: ReconnectEpisode, failure: impl Fn(u64) -> (u64, i32)) -> (Vec<u64>, u64) {
+    let (mut now, mut dials) = (0, Vec::new());
+    episode.begin();
+    loop {
+        match episode.poll(now) {
+            ReconnectStep::Wait => now = episode.next_attempt_at_ms().expect("a due attempt"),
+            ReconnectStep::Attempt => {
+                dials.push(now);
+                let (dial_ms, reason) = failure(now);
+                now += dial_ms;
+                episode.dial_failed(reason);
+            }
+            ReconnectStep::Exhausted { .. } => return (dials, now),
+        }
+    }
+}
+
+fn srtla_feed() -> ReconnectEpisode {
+    SrtTransport::srtla_feed()
+        .expect("feed")
+        .reconnect_episode()
+}
+
+/// The links under `srtla_send` can be back at any moment, so while nobody answers the
+/// next dial is never far away.
+#[test]
+fn an_unanswered_srtla_feed_is_dialled_again_within_seconds() {
+    let (dials, _) = dials_of(srtla_feed(), |_| UNANSWERED);
+    let pauses = dials
+        .windows(2)
+        .map(|pair| pair[1] - pair[0] - UNANSWERED.0);
+    assert_eq!(pauses.max(), Some(4_000), "dials at {dials:?} ms");
+}
+
+/// Five refusals within a minute make `srtla_rec` lock the sender's address out for
+/// another minute, so a refused feed is asked no more often than any other receiver.
+#[test]
+fn a_refused_srtla_feed_keeps_the_default_pauses() {
+    let (dials, _) = dials_of(srtla_feed(), |_| REFUSED);
+    let (default_dials, _) = dials_of(ReconnectEpisode::default(), |_| REFUSED);
+    assert_eq!(dials[..default_dials.len()], default_dials);
+}
+
+/// Whether the receiver refuses first and falls silent, or the other way round, and
+/// whenever it changes: the feed is given up no earlier than under the default schedule.
+#[test]
+fn the_srtla_feed_is_given_up_no_earlier_than_by_default() {
+    for change_ms in (0..=300_000).step_by(500) {
+        for (first, then) in [(REFUSED, UNANSWERED), (UNANSWERED, REFUSED)] {
+            let failure = |now| if now < change_ms { first } else { then };
+            let (_, gave_up) = dials_of(srtla_feed(), failure);
+            let (_, default_gave_up) = dials_of(ReconnectEpisode::default(), failure);
+            assert!(
+                gave_up >= default_gave_up,
+                "{first:?} until {change_ms} ms, then {then:?}: gave up at {gave_up} ms, \
+                 the default at {default_gave_up} ms"
+            );
+        }
+    }
+}
+
+/// A receiver dialled directly keeps the long pauses whether it answers or not.
+#[test]
+fn a_direct_receiver_keeps_the_default_schedule() {
+    for reason in [SRT_REJ_TIMEOUT, REFUSED.1] {
+        let direct = SrtTransport::srt_direct()
+            .expect("direct")
+            .reconnect_episode();
+        assert_eq!(
+            dials_of(direct, |_| (0, reason)),
+            (
+                vec![
+                    1_000, 3_000, 7_000, 15_000, 31_000, 61_000, 91_000, 121_000, 151_000, 181_000
+                ],
+                181_000
+            )
+        );
+    }
 }

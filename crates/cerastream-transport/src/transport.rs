@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::reconnect::ReconnectEpisode;
+
 /// Full SRT payload: 7 MPEG-TS packets (188 × 7). ceracoder's default chunk.
 pub const PAYLOAD_FULL: usize = 1316;
 /// Reduced SRT payload: 6 MPEG-TS packets (188 × 6). ceracoder's `-r` mode.
@@ -334,6 +336,12 @@ pub trait Transport: Send + Sync {
         cancel.check()?;
         self.stop();
         self.start_cancellable(cfg, cancel)
+    }
+
+    /// The retry policy a session follows when this connection drops. The transport
+    /// names it, because only it knows what a dial costs its peer.
+    fn reconnect_episode(&self) -> ReconnectEpisode {
+        ReconnectEpisode::default()
     }
 
     /// Hand one encoded payload to the transport. The impl owns its OWN framing

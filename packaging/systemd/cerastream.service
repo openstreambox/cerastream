@@ -47,8 +47,8 @@ Restart=on-failure
 RestartSec=5
 
 # An active stream must produce media and either send it or show progress
-# through a bounded reconnect. The independent egress worker can use all ten
-# attempts even though the total backoff (~181s) exceeds WatchdogSec. Stalled
+# through a bounded reconnect. The independent egress worker can use every
+# attempt even though the total backoff (181s or more) exceeds WatchdogSec. Stalled
 # production, expired worker progress, and terminal reconnect withhold pings
 # (ADR-0005). The restart deadline runs from the last accepted notification.
 WatchdogSec=90

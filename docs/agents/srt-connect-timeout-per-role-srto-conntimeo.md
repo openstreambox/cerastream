@@ -61,6 +61,10 @@ attempt is within its fixed supervision deadline. Cancellation revokes that
 progress immediately; handshake polls do not renew it. The supervision deadline
 is distinct from the socket timeout; see [ADR-0005](../adr/ADR-0005-supervision.md).
 
+**The pause between two dials is per role as well** (`SrtRole::reconnect_episode`): 30 s
+at most to a direct receiver, 4 s at most into `srtla_send` while nobody answers. See
+[ADR-0005](../adr/ADR-0005-supervision.md).
+
 Regression lock: `connect_timeout_tests` in `srt_transport.rs` asserts both bounds on
 the `SrtlaFeed` budget, that `Direct` still fails fast, and — via a real in-process
 libsrt listener — reads `SRTO_CONNTIMEO` back off the live socket for each role.

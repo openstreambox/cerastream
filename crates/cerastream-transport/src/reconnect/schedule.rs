@@ -136,6 +136,16 @@ impl Default for ReconnectEpisode {
 }
 
 impl ReconnectEpisode {
+    /// The episode of a loopback feed into `srtla_send`; see
+    /// [`ReconnectController::local_feed`]. [`Default`] is any other peer's.
+    #[must_use]
+    pub fn local_feed() -> Self {
+        Self {
+            controller: ReconnectController::local_feed(),
+            schedule: ReconnectSchedule::default(),
+        }
+    }
+
     /// Controller lifecycle state (`Failed` means the window is spent).
     #[must_use]
     pub fn state(&self) -> ReconnectState {
@@ -174,6 +184,12 @@ impl ReconnectEpisode {
     /// [`ReconnectSchedule::hold_due`].
     pub fn hold_due(&mut self, now_ms: u64) {
         self.schedule.hold_due(now_ms);
+    }
+
+    /// Record why the attempt that just ran failed; see
+    /// [`ReconnectController::dial_failed`].
+    pub fn dial_failed(&mut self, reason: i32) {
+        self.controller.dial_failed(reason);
     }
 
     /// Record a successful connect and close the episode.

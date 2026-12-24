@@ -280,6 +280,7 @@ impl ReconnectArm<'_> {
                     self.episode.end();
                     Some(ReconnectOutcome::Permanent { reason })
                 } else {
+                    self.episode.dial_failed(reason);
                     None
                 }
             }
