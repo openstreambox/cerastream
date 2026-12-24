@@ -123,6 +123,46 @@ pub(crate) fn resolve_source_mode(
     }
 }
 
+/// The mode a compressed USB camera is opened at. No such camera lists the
+/// session's 852x480, and the 480-line sizes they do list differ (640, 720, 848
+/// or 864 columns), so a 480p session opens one at its smallest larger rung and
+/// the leg scales the picture down. Everything else keeps the ceiling of
+/// [`resolve_source_mode`].
+pub(crate) fn camera_source_mode(
+    device: &DiscoveredDevice,
+    media_type: &str,
+    session: &Overrides,
+) -> SourceMode {
+    let within = resolve_source_mode(device, media_type, session);
+    if session.resolution != Some(Resolution::P480) || within.class != SourceModeClass::Unusable {
+        return within;
+    }
+    let larger: Vec<_> = RESOLUTIONS_DESCENDING
+        .into_iter()
+        .rev()
+        .skip(1)
+        .filter_map(|resolution| {
+            let lifted = Overrides {
+                resolution: Some(resolution),
+                ..session.clone()
+            };
+            let mode = resolve_source_mode(device, media_type, &lifted);
+            let class = match mode.class {
+                SourceModeClass::Native => SourceModeClass::Rescaled,
+                SourceModeClass::Retimed => SourceModeClass::RetimedRescaled,
+                _ => return None,
+            };
+            Some(SourceMode { class, ..mode })
+        })
+        .collect();
+    larger
+        .iter()
+        .find(|mode| mode.class == SourceModeClass::Rescaled)
+        .or(larger.first())
+        .copied()
+        .unwrap_or(within)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

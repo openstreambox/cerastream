@@ -8,7 +8,7 @@ use gstreamer_app as gst_app;
 
 use cerastream_core::graph::properties::apply_properties;
 use cerastream_core::graph::{
-    self, GraphError, GraphSpec, LegNormalization, Overrides, SourceKind, VideoCodec,
+    self, GraphError, GraphSpec, LegNormalization, Overrides, Resolution, SourceKind, VideoCodec,
 };
 use cerastream_core::sources::{
     CapsEntry, DiscoveredDevice, InputKind, SourceSpec, SRT_INGEST_DEFAULT_PORT,
@@ -38,7 +38,7 @@ pub(crate) mod hdmirx;
 mod probe_caps;
 pub(crate) mod resolve;
 pub(crate) mod source_mode;
-use source_mode::{resolve_source_mode, SourceMode, SourceModeClass};
+use source_mode::{camera_source_mode, resolve_source_mode, SourceMode, SourceModeClass};
 
 #[cfg(test)]
 pub(crate) use resolve::{auto_input_kind, explicit_input_kind, libuvc_matched_kind};
@@ -612,13 +612,13 @@ impl CaptureLegBuild<'_> {
                 Some(resolve_source_mode(device, "video/x-raw", self.overrides))
             }
             InputKind::Mjpeg { .. } => {
-                Some(resolve_source_mode(device, "image/jpeg", self.overrides))
+                Some(camera_source_mode(device, "image/jpeg", self.overrides))
             }
             InputKind::UvcH264 { .. } => {
-                Some(resolve_source_mode(device, "video/x-h264", self.overrides))
+                Some(camera_source_mode(device, "video/x-h264", self.overrides))
             }
             InputKind::UvcH265 { .. } => {
-                Some(resolve_source_mode(device, "video/x-h265", self.overrides))
+                Some(camera_source_mode(device, "video/x-h265", self.overrides))
             }
             InputKind::RtmpLocalhost
             | InputKind::SrtIngest { .. }
@@ -632,6 +632,14 @@ impl CaptureLegBuild<'_> {
             return (overrides, None);
         }
         if self.selected == Some(device.id.as_str()) {
+            // Only a 480p session scales its chosen camera: see `camera_source_mode`.
+            if let Some(larger) = mode.filter(|mode| {
+                mode.class == SourceModeClass::Rescaled
+                    && self.overrides.resolution == Some(Resolution::P480)
+            }) {
+                overrides.resolution = Some(larger.resolution);
+                return (overrides, mode);
+            }
             return (
                 overrides,
                 mode.map(|resolved| SourceMode {

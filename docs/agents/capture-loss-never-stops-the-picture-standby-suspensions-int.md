@@ -186,7 +186,9 @@ geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
 the honest refusal for a camera that cannot do what the operator asked survives.
 That is about the camera, not its node: another one that turns up under the chosen
 id (`CaptureRebindCtx.chosen_identity`) is opened like a backup, at a mode and
-format of its own.
+format of its own. A 480p session is the one exception for the chosen camera: no
+compressed USB camera lists 852x480, so `camera_source_mode` opens it at its
+smallest larger rung that has the session's rate and the leg scales it down.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`
