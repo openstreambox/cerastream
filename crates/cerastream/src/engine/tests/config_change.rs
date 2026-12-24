@@ -35,6 +35,8 @@ use super::{Engine, Session, SessionFactory, CHANGE_CONFIG_WORST_CASE_BOUND_MS, 
 mod capture_defaults;
 #[path = "config_change/live_settings.rs"]
 mod live_settings;
+#[path = "config_change/unreachable_receiver.rs"]
+mod unreachable_receiver;
 
 #[test]
 fn composition_null_clears_only_composition_while_omission_preserves_it() {

@@ -139,6 +139,7 @@ impl Session {
             frames: self.produced.load(Ordering::Relaxed),
             egress_frames: self.liveness.count(),
             links_down: self.spool.as_ref().is_some_and(|s| s.is_engaged())
+                || self.egress.down.load(Ordering::Relaxed)
                 || self.reconnect_request.load(Ordering::Relaxed),
         }
     }

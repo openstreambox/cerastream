@@ -38,7 +38,7 @@ use super::pipeline::{bitrate_config, bitrate_loop, bus_loop, LinkShape};
 use super::preview_leg::CaptureLeaseError;
 use super::start_attempt::AttemptOwner;
 
-use super::{Engine, Inner, Session};
+use super::{reconnect_reject_reason, Engine, Inner, Session};
 
 mod failed_launch;
 mod projection;
@@ -55,6 +55,13 @@ pub(super) fn preview_lease_error(error: CaptureLeaseError) -> EngineError {
                 .to_string(),
         ),
     }
+}
+
+/// The receiver did not answer, or refused in a way the reconnect policy retries.
+/// A local error (negative) is a fault of the attempt itself.
+fn receiver_is_away(err: &cerastream_transport::TransportError) -> bool {
+    let reason = reconnect_reject_reason(err);
+    reason > 0 && !cerastream_transport::reconnect::reason_is_permanent(reason)
 }
 
 fn record_operator_start(inner: &mut Inner, params: &StartParams) {
@@ -687,17 +694,31 @@ impl Engine {
         cancel: Option<Arc<cerastream_transport::ReconnectCancel>>,
     ) -> Result<(), EngineError> {
         let tcfg = self.transport_config(params);
+        let rebuilding = cancel.is_some();
         let progress = self.lifecycle.progress();
         progress();
-        tokio::task::spawn_blocking(move || {
+        let connected = tokio::task::spawn_blocking(move || {
             cerastream_transport::progress::reporting(progress, || match cancel.as_deref() {
                 Some(cancel) => transport.start_cancellable(&tcfg, cancel),
                 None => transport.start(&tcfg),
             })
         })
         .await
-        .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?
-        .map_err(|error| EngineError::Internal(format!("transport connect: {error}")))
+        .map_err(|error| EngineError::Internal(format!("connect task failed: {error}")))?;
+        match connected {
+            // A rebuild keeps the receiver the stream had. That one being away is
+            // an outage and no fault of the change: the graph goes on air, and its
+            // egress worker reconnects as it does after any other outage.
+            Err(error) if rebuilding && receiver_is_away(&error) => {
+                cerastream_core::jlog!(
+                    Warning,
+                    "rebuilt graph goes on air without a connection: {error}"
+                );
+                Ok(())
+            }
+            connected => connected
+                .map_err(|error| EngineError::Internal(format!("transport connect: {error}"))),
+        }
     }
     /// Start the per-session control threads. The BUS watch (error propagation +
     /// EOS handling) always starts; the adaptive-bitrate thread starts ONLY for a

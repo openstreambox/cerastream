@@ -1053,6 +1053,13 @@ after the new (or restored) session is PLAYING **and has recorded advancing
 frames** within the gate deadline, and — when a transport is connected — has
 completed at least one successful egress send.
 
+**A receiver that is away is no fault of the change.** When a rebuild or the
+rollback finds that the receiver does not answer, or that it refuses in a way the
+reconnect policy retries, the graph goes on air without a connection and its egress
+worker reconnects as after any other outage. Its frames still have to advance. A
+first Start without a receiver fails, and so does a change that meets a permanent
+refusal or a local socket error.
+
 **Rollback, exactly once.** The rollback target ("known-good") is the last
 config that satisfied that same gate *this process lifetime*; it is held in
 memory and never persisted, because a config that was good on the last boot
