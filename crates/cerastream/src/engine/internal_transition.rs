@@ -78,6 +78,7 @@ use super::change_policy::ChangeDeadlines;
 use super::intent::{
     copy_live_controls, standby_only_projection, suspension_after_success, Suspension,
 };
+use super::lifecycle::Launch;
 use super::{Engine, Inner, Session};
 
 mod status;
@@ -302,7 +303,7 @@ async fn attempt_and_gate(
 ) -> bool {
     let binding = engine.inner.lock().intent.bound_audio.clone();
     match engine
-        .start_locked(projection, StartOrigin::Internal, binding)
+        .start_locked(projection, StartOrigin::Internal, Launch::Recovery, binding)
         .await
     {
         Ok(_) => {

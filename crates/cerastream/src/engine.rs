@@ -690,6 +690,9 @@ pub(crate) struct Inner {
     /// those the old graph held through libuvc. Discovery lists one of these again
     /// only after the new graph has looked for it. Empty when no change is in flight.
     rebuild_cameras: Vec<DiscoveredDevice>,
+    /// The cameras that stream had already lost and was waiting for. Only a rebuild
+    /// that goes on without them takes these over.
+    lost_cameras: Vec<DiscoveredDevice>,
     stop_ledger: stop_ledger::StopLedger,
     /// The `StartParams` the live session was built from, so a `change-config`
     /// delta has something to merge onto. `None` whenever `session` is `None`.
@@ -890,6 +893,7 @@ impl Engine {
                 proofs: lifecycle::Proofs::default(),
                 rebuild_cancel: None,
                 rebuild_cameras: Vec::new(),
+                lost_cameras: Vec::new(),
                 stop_ledger: stop_ledger::StopLedger::default(),
                 current_params: None,
                 change_counter: 0,

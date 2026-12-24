@@ -186,7 +186,7 @@ impl Engine {
         }
         self.validate_start_config(&params, StartOrigin::Operator, None)?;
         self.lifecycle_jobs
-            .while_open(|| self.claim_start(&params, StartOrigin::Operator, Launch::Fresh))?;
+            .while_open(|| self.claim_start(&params, Launch::Fresh))?;
         self.launch_graph(params, StartOrigin::Operator, None, None, Launch::Fresh)
             .await
     }
@@ -263,15 +263,11 @@ impl Engine {
         &self,
         params: StartParams,
         origin: StartOrigin,
+        launch: Launch,
         binding: Option<Arc<BoundAudio>>,
     ) -> Result<StartResult, EngineError> {
         self.validate_start_config(&params, origin, binding.as_deref())?;
-        let launch = if origin == StartOrigin::Operator {
-            Launch::Apply
-        } else {
-            Launch::Recovery
-        };
-        self.claim_start(&params, origin, launch)?;
+        self.claim_start(&params, launch)?;
         self.launch_graph(params, origin, None, binding, launch)
             .await
     }
@@ -287,12 +283,7 @@ impl Engine {
     /// never does: it re-uses the transaction's own identity and is refused once
     /// that has ended or a Stop cuts into it, so no Stop's stream restarts under
     /// a new identity and no Starting follows a Stop's Stopping.
-    fn claim_start(
-        &self,
-        params: &StartParams,
-        origin: StartOrigin,
-        launch: Launch,
-    ) -> Result<(), EngineError> {
+    fn claim_start(&self, params: &StartParams, launch: Launch) -> Result<(), EngineError> {
         let mut inner = self.inner.lock();
         if launch.owns_identity() {
             self.admit_locked(&mut inner)?;
@@ -325,7 +316,7 @@ impl Engine {
             StreamState::Starting,
             Step::Path(launch.cut_in()),
         );
-        if origin == StartOrigin::Operator {
+        if launch != Launch::Recovery {
             self.publish_lifecycle(
                 &inner,
                 Event::status(StreamState::Starting, false, None).with_attempt(inner.attempt_id()),
@@ -614,7 +605,7 @@ impl Engine {
                 record_operator_start(&mut inner, &params);
                 inner.intent.bound_audio.clone_from(&binding);
             }
-            if origin == StartOrigin::Internal {
+            if launch == Launch::Recovery {
                 super::rate_adapt::preserve_intended_route(&inner, &mut session);
             }
             session.failover_rate_policy = inner.failover_rate_policy;
@@ -656,7 +647,7 @@ impl Engine {
         // The committed params are a CANDIDATE, not yet a rollback target: they
         // become known-good only once the run loop sees this session satisfy the
         // outcome gate (`known_good_tick`).
-        if origin == StartOrigin::Operator {
+        if launch != Launch::Recovery {
             let input_identity = self.capture_input_identity(&params);
             let mut known_good = self.known_good.lock();
             if let Some(binding) = binding {

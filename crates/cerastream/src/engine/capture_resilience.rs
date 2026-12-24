@@ -341,6 +341,10 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
+            cameras: devices
+                .iter()
+                .map(|device| (device.id.clone(), device.clone()))
+                .collect(),
             degraded_selected: None,
             capture_causes,
         }
@@ -363,6 +367,10 @@ impl CaptureRebindCtx {
             .iter()
             .map(|(device, _)| (device.id.clone(), stable_identity(device)))
             .collect();
+        let cameras = routes
+            .iter()
+            .map(|(device, _)| (device.id.clone(), device.clone()))
+            .collect();
         let previous_present = routes
             .iter()
             .map(|(device, _)| stable_identity(device).unwrap_or_else(|| device.id.clone()))
@@ -382,6 +390,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities,
+            cameras,
             degraded_selected: None,
             capture_causes,
         }
@@ -395,17 +404,24 @@ impl CaptureRebindCtx {
     ) {
         self.builds.remove(old_id);
         self.identities.remove(old_id);
+        self.cameras.remove(old_id);
         self.lanes.remove(old_id);
         self.lanes.entry(device.id.clone()).or_default().reset();
         self.committed_at.remove(old_id);
         self.capture_causes.remove(old_id);
         self.builds.insert(device.id.clone(), build);
-        self.identities
-            .insert(device.id.clone(), stable_identity(device));
+        self.remember(device);
         // It is still the source the operator picked.
         if let Some(intent) = self.operator_active.as_mut().filter(|i| i.id == old_id) {
             intent.id.clone_from(&device.id);
         }
+    }
+
+    /// `device` as discovery last listed it.
+    pub(crate) fn remember(&mut self, device: &DiscoveredDevice) {
+        self.identities
+            .insert(device.id.clone(), stable_identity(device));
+        self.cameras.insert(device.id.clone(), device.clone());
     }
 }
 

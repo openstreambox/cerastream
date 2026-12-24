@@ -1068,7 +1068,11 @@ ever satisfied the gate, a failing change goes STRAIGHT to `rollback_failed` —
 restarting against never-proven params would be a second guess dressed up as a
 recovery. Otherwise the known-good config is restarted **once**; if that also
 fails the engine goes Idle and says so. There is no retry loop: one would hold
-the capture device hostage and destroy the bound below.
+the capture device hostage and destroy the bound below. A camera or microphone
+that is out does not fail this restart: the stream was on air, so it comes back
+on the black standby picture or in silence and waits for the device, as after any
+other loss. Only a passthrough stream, which has no standby picture, still needs
+its camera.
 
 Rebuild and rollback retain applied bitrate bounds, failover rate policy, A/V
 delay and mix gain, mute and delay for retained legs. Rollback still restores

@@ -206,8 +206,7 @@ pub(super) fn record_attached(
         if job.route_id == job.device.id {
             ctx.lanes.entry(job.device.id.clone()).or_default().reset();
             ctx.capture_causes.remove(&job.device.id);
-            ctx.identities
-                .insert(job.device.id.clone(), stable_identity(&job.device));
+            ctx.remember(&job.device);
         } else {
             ctx.replace_route(&job.route_id, &job.device, job.build.clone());
             session.capture_targets.remove(&job.route_id);

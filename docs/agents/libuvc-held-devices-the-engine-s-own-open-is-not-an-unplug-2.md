@@ -59,6 +59,10 @@ port with the same product is that camera under a new number, so it is dropped, 
 the build keeps the ID it was asked for. Only opening such a camera again can tell
 whether it is still there. A Start that replaces no live graph asks discovery alone.
 
+The cameras the stream was already waiting for at the claim are kept apart, in
+`Inner::lost_cameras`. Only the rollback takes them, and it opens none of them: its
+graph goes on waiting for them as the old one did.
+
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
 holds nothing once it closes, but its row is still missing then:

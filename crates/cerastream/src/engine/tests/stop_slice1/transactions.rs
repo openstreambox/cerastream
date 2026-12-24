@@ -222,6 +222,7 @@ async fn slice1_a_transaction_rebuild_never_creates_an_identity() {
         .start_locked(
             race_start_params(),
             crate::engine::capture_resilience::StartOrigin::Operator,
+            crate::engine::lifecycle::Launch::Apply,
             None,
         )
         .await;

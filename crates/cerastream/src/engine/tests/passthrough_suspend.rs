@@ -17,7 +17,7 @@ use gstreamer as gst;
 
 use super::capture_rebind::bus_error::{attribute_bus_error, CaptureErrorRouter};
 use super::capture_rebind::CaptureRebindCtx;
-use super::capture_resilience::ActiveIntent;
+use super::capture_resilience::{ActiveIntent, StartOrigin};
 use super::intent::suspension_after_success;
 use super::intent::Suspension;
 use super::passthrough_suspend::{MAX_RESUME_ATTEMPTS, RESUME_STABLE_DWELL_MS};
@@ -449,7 +449,7 @@ fn a_lost_camera_is_known_to_the_rebuilds_of_its_own_stream_only() {
     engine.inner.lock().intent.suspended_camera = Some(Box::new(lost));
     for (rebuilding, expected) in [(true, vec!["camera:one"]), (false, vec![])] {
         engine.inner.lock().change_in_flight = rebuilding;
-        let cameras = engine.start_cameras(None);
+        let cameras = engine.start_cameras(StartOrigin::Internal, None);
         let ids: Vec<_> = cameras.iter().map(|camera| camera.id.as_str()).collect();
         assert_eq!(ids, expected, "rebuilding: {rebuilding}");
     }

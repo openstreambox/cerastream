@@ -14,6 +14,11 @@ use crate::engine::capture_rebind::bus_error::name_capture_leg_elements;
 use crate::engine::devices::capture_video_devices;
 use crate::engine::mic_routes::tests::Fixture;
 
+#[path = "live_apply_camera_return/camera_out.rs"]
+mod camera_out;
+#[path = "live_apply_camera_return/microphone_out.rs"]
+mod microphone_out;
+
 /// The legs built so far, as discovery IDs.
 type Opened = Arc<parking_lot::Mutex<Vec<String>>>;
 
@@ -40,6 +45,23 @@ async fn streaming(
     picked: Option<&str>,
     refused: &'static [usize],
 ) -> (Engine, Opened) {
+    let (engine, opened) = streaming_listed(fixture, cameras, picked, refused, false).await;
+    assert!(
+        capture_video_devices(&engine.device_registry_guard()).is_empty(),
+        "every open camera left discovery"
+    );
+    (engine, opened)
+}
+
+/// The same, but discovery goes on listing an open camera if `stays_listed`, as it does
+/// with an HDMI input.
+async fn streaming_listed(
+    fixture: &Fixture,
+    cameras: &[&str],
+    picked: Option<&str>,
+    refused: &'static [usize],
+    stays_listed: bool,
+) -> (Engine, Opened) {
     gst::init().unwrap();
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
     fixture.set_transport(&mut engine, Arc::new(StubTransport));
@@ -54,7 +76,7 @@ async fn streaming(
                 opened.push(id.to_string());
                 opened.len() - 1
             };
-            {
+            if !stays_listed {
                 let mut registry = registry.lock().unwrap();
                 let now = Instant::now();
                 registry.observe_removed(id, now);
@@ -94,10 +116,6 @@ async fn streaming(
         .start(start.clone())
         .await
         .expect("the stream starts");
-    assert!(
-        capture_video_devices(&engine.device_registry_guard()).is_empty(),
-        "every open camera left discovery"
-    );
     engine.force_known_good(start);
     (engine, opened)
 }
