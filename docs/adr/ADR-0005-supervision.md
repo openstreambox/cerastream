@@ -95,8 +95,8 @@ reconnect outcome is published. If the socket was already usable, the retiring
 worker may use it for the final flush without writing back live state.
 See [session retirement](../notes/session-retirement.md#retiring-during-reconnect).
 
-On `Permanent` (an explicit rejection) or `Exhausted` (after the unchanged
-`with_defaults()` 10-attempt window), the engine publishes one terminal
+On `Permanent` (an explicit rejection) or `Exhausted` (the attempt window of the
+transport's schedule is spent), the engine publishes one terminal
 `Event::Error { SrtConnectionLost }`, stops sending and retrying, and immediately
 becomes ineligible for watchdog notifications. It does not exit directly; systemd
 restarts it idle when the remaining watchdog time elapses.
@@ -104,14 +104,26 @@ restarts it idle when the remaining watchdog time elapses.
 **Concurrency constraint:** `reconnect_step` publishes progress under a short `inner`
 lock, then dials on the egress worker without that lock. The supervision thread never
 performs transport work and expires stale progress independently. The cumulative
-backoff is 181 s (1+2+4+8+16+30×5), plus connect time; the schedule must remain a
-deadline, never a blocking sleep. `drive_reconnect` retains the blocking form for
-pure conformance tests only.
+backoff is 181 s (1+2+4+8+16+30×5) to a direct receiver, plus connect time; the
+schedule must remain a deadline, never a blocking sleep. `drive_reconnect` retains the
+blocking form for pure conformance tests only.
 
 **No infinite loop:** after an episode exhausts, the controller is in `Failed` state.
 `reconnect_step` short-circuits on `state() == Failed`, so a re-raised flag cannot reset
-the bounded window. The 10-attempt cap is the existing `with_defaults()` window; no new
-cap was invented.
+the bounded window. The attempt cap is the window of the transport's own schedule;
+there is no second cap.
+
+**The pause depends on the peer (`Transport::reconnect_episode`).** A direct receiver
+keeps the pauses of up to 30 s: every dial crosses the network to a host that may be
+gone for good. The loopback feed into `srtla_send` pauses 4 s at most after a dial that
+nobody answered. With its links down such a dial gets no further than the box, the links
+can be back at any moment, and until the next dial there is no picture
+([measured](../notes/egress-reconnect-recovery.md#how-far-away-the-next-dial-is)). A
+refused dial keeps the long pauses: it came over links that work, and `srtla_rec` locks
+the sender's address out for a minute after five refusals within one. The feed has 26
+attempts instead of 10, so that no receiver is given up earlier than before: one that
+never answers after 255 s instead of 241 s, one that refuses every dial at once after
+661 s instead of 181 s.
 
 ## Consequences
 
@@ -159,7 +171,8 @@ cap was invented.
   > `transport.send`/`start`/`stop` and a single unpaced `srt_send` was measured
   > blocking ~2.0 s. The supervision loop performs no egress work at all, which makes
   > this constraint easier to hold, not harder.
-- **The 10-attempt cap is the `with_defaults()` window.** Do not add a separate cap or
+- **The attempt cap is the window the transport's schedule names** (10 attempts to a
+  direct receiver, 26 through the local `srtla_send`). Do not add a separate cap or
   reset the controller on a re-raised flag after exhaustion.
 - **Egress liveness re-arms only on accepted media.** A connection without an
   accepted payload cannot repeatedly renew watchdog eligibility (ADR-0009 §7).

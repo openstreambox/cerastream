@@ -172,6 +172,10 @@ between backoffs. [`ReconnectController`] is a faithful port of ceracoder's
 `srt_reconnect.c` — exponential backoff (1s → 2s → … capped at 30s), a bounded
 attempt window that escalates to systemd (`Restart=on-failure`) on exhaustion, and
 permanent-vs-transient SRT reject classification ([`reason_is_permanent`]).
+The transport names the schedule (`Transport::reconnect_episode`): while nobody answers,
+the loopback feed into `srtla_send` pauses 4s at most, so it is dialled again soon after
+its links are back. A refusal keeps the long pauses, and 26 attempts instead of 10 make
+sure that no receiver is given up earlier.
 [`drive_reconnect`] layers an injectable [`Clock`] on top so backoff *timing* is
 assertable without real sleeps.
 
@@ -191,7 +195,7 @@ cargo clippy -p cerastream-transport -- -D warnings
 
 | Suite | What |
 |-------|------|
-| [`tests/reconnect.rs`](tests/reconnect.rs) | The 8 cmocka cases from `ceracoder/tests/test_reconnect.c` transcribed 1:1 (name-map in the file header) + 3 injectable-clock driver cases. |
+| [`tests/reconnect.rs`](tests/reconnect.rs) | The 8 cmocka cases from `ceracoder/tests/test_reconnect.c` transcribed 1:1 (name-map in the file header) + 3 injectable-clock driver cases, the deadline schedule, and the pauses and window of each SRT role. |
 | [`tests/rist_seam.rs`](tests/rist_seam.rs) | Default build: RIST is typed-`Unsupported` at runtime **and** uninhabited at compile time (`tests/ui/rist_construct.rs`, trybuild). With `--features rist`: the seam is inhabited (`make_transport(Rist)` is `Ok`). |
 | [`tests/rist_simple_profile.rs`](tests/rist_simple_profile.rs) (`--features rist`) | Public-seam integration: `relay_protocol=rist` resolves to a real transport; the simple-profile even-data-port invariant is enforced (network-free). |
 | `src/rist.rs` `imp` (unit, `--features rist`) | In-process sender↔receiver loopback against a REAL librist receiver: a TS payload round-trips (proves valid simple-profile egress); odd data port rejected. |

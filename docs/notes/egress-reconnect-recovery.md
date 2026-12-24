@@ -131,6 +131,40 @@ link releases the egress into another detection cycle rather than a replacement.
 Hard send failures and the backoff, attempt limits and terminal/watchdog escalation
 after the first attempt are unchanged.
 
+### How far away the next dial is
+
+A link that comes back during a dial is used at once: the handshake is repeated every
+250 ms for the 6 s a dial may take. A link that comes back between two dials waits for
+the next one, however good it is, so every second of pause can be a second without a
+picture. What a pause saves depends on the peer. The direct SRT path keeps its pauses of
+1, 2, 4, 8, 16 and 30 s. The feed into the local `srtla_send` pauses 4 s at most while
+nobody answers: with its links down a dial never leaves the box
+(`SrtRole::reconnect_episode`, [ADR-0005](../adr/ADR-0005-supervision.md)).
+
+Seconds from "links back" to the first media at the receiver, three runs each:
+
+| Cut | Pauses up to 30 s | Pauses up to 4 s |
+|---|---|---|
+| 25 s | 4.0 to 4.7 | 3.9 to 5.2 |
+| 31 s | 9.2 to 9.3 | 5.2 to 5.3 |
+| 45 s | 17.2 to 17.3 | 3.6 to 4.2 |
+| 67 s | 31.3 to 31.5 | 1.8 to 2.4 |
+| 70 s | 28.3 | 6.4 to 8.8 |
+| 120 s | 14.3 to 14.4 | 0.5 to 7.0 |
+
+Measured on a workstation, not on a board: the engine binary, `srtla_send` over three
+loopback addresses, `srtla_rec` and a libsrt receiver with 2000 ms latency, all links cut
+and restored together. The engine was never restarted. What is left is the sender's own
+registration, one attempt every 5 s, and the latency of the receiver when the dial begins
+after the return.
+
+A refused dial keeps the long pauses. It came over links that work, and `srtla_rec`
+counts it as a failed login: five within a minute lock the sender's address out for
+60 s. With short pauses after refusals as well, a receiver that had refused for 200 s and
+then accepted again got its first media 45 s later (two runs), because the address was
+locked out again and again. With the long pauses it was 15 s (two runs, refused for 185
+and for 200 s).
+
 ### After the hold: production time and a paced release
 
 Holding the socket kept the session, but the cut still showed at the receiver in two

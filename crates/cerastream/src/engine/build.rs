@@ -27,7 +27,6 @@ use cerastream_ipc::events::ActiveEncode;
 #[cfg(test)]
 use cerastream_ipc::messages::AudioConfig;
 use cerastream_ipc::messages::{PreviewEncodeFallback, PreviewEncodeMode, StartParams};
-use cerastream_transport::reconnect::ReconnectEpisode;
 
 use crate::audio::{resolve_audio_plan, AudioPlan, DeviceModeNeedsDevice};
 
@@ -552,9 +551,9 @@ impl Engine {
             legs,
             passthrough_camera: None,
             capture_targets,
+            reconnect: transport.reconnect_episode(),
             transport,
             transport_cfg: self.transport_config(params),
-            reconnect: ReconnectEpisode::default(),
             reconnect_watchdog: Default::default(),
             reconnect_request,
             egress,

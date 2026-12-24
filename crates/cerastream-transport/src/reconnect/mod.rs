@@ -2,11 +2,12 @@
 //! `src/net/srt_reconnect.c` (ADR-0005 supervision model, ADR-0001 §Consequences).
 //!
 //! This is the PURE, testable core of the reconnect policy: exponential backoff
-//! with a 30 s cap, a bounded attempt window that escalates to systemd on
-//! exhaustion, and permanent-vs-transient SRT reject classification. It has NO
-//! dependency on a live socket — the [`ReconnectController`] is exercised exactly
-//! like the cmocka suite, and [`drive_reconnect`] layers an injectable [`Clock`]
-//! on top so backoff *timing* is assertable without real sleeps.
+//! with a 30 s cap (4 s for the loopback feed into `srtla_send` while nobody
+//! answers it), a bounded attempt window that escalates to systemd on exhaustion,
+//! and permanent-vs-transient SRT reject classification. It has NO dependency on a
+//! live socket — the [`ReconnectController`] is exercised exactly like the cmocka
+//! suite, and [`drive_reconnect`] layers an injectable [`Clock`] on top so backoff
+//! *timing* is assertable without real sleeps.
 //!
 //! Retry policy sits above [`Transport`](crate::Transport): the engine drives
 //! one `reconnect` operation between backoffs.
@@ -22,6 +23,15 @@ pub const RECONNECT_DEFAULT_MAX_MS: u32 = 30_000;
 /// Shipped default bounded window: 10 in-process attempts (~181 s) before a clean
 /// exit hands restart authority to systemd (`Restart=on-failure`).
 pub const RECONNECT_DEFAULT_MAX_ATTEMPTS: i32 = 10;
+/// Backoff cap (4 s) of the loopback feed into `srtla_send` after a dial that
+/// nobody answered. Such a dial costs nothing on a link that is down, and every
+/// pause that runs on after the links are back is time without a picture. A refusal
+/// came over links that work and keeps the default cap: five of them within a minute
+/// make `srtla_rec` lock the sender's address out for another minute.
+pub const RECONNECT_LOCAL_FEED_UNANSWERED_MAX_MS: u32 = 4_000;
+/// Bounded window of that feed. 26 attempts last at least as long as the default
+/// window, whichever dials are refused at once and whichever run into their timeout.
+pub const RECONNECT_LOCAL_FEED_MAX_ATTEMPTS: i32 = 26;
 /// `max_attempts <= 0` means unlimited transient retry (never escalates).
 pub const RECONNECT_UNLIMITED: i32 = 0;
 
@@ -69,7 +79,8 @@ pub fn backoff_for_attempt(mut base_ms: u32, mut max_ms: u32, attempt: i32) -> u
     backoff as u32
 }
 
-/// The pure reconnect controller — a 1:1 port of `ReconnectController`.
+/// The pure reconnect controller — a 1:1 port of `ReconnectController`, plus the
+/// shorter cap after an unanswered dial, which only [`Self::local_feed`] sets.
 ///
 /// `next_backoff_ms` advances the state machine one attempt and returns the wait
 /// (ms), or `-1` once the bounded window is exhausted (transitioning to
@@ -82,6 +93,8 @@ pub struct ReconnectController {
     max_attempts: i32,
     base_backoff_ms: u32,
     max_backoff_ms: u32,
+    unanswered_max_ms: u32,
+    unanswered: bool,
     last_backoff_ms: u32,
 }
 
@@ -111,6 +124,8 @@ impl ReconnectController {
             max_attempts,
             base_backoff_ms,
             max_backoff_ms,
+            unanswered_max_ms: max_backoff_ms,
+            unanswered: false,
             last_backoff_ms: 0,
         }
     }
@@ -121,12 +136,29 @@ impl ReconnectController {
         Self::new(0, 0, RECONNECT_DEFAULT_MAX_ATTEMPTS)
     }
 
+    /// Construct for the loopback feed into `srtla_send`: the shipped defaults with a
+    /// 4 s cap after an unanswered dial and a 26-attempt window.
+    #[must_use]
+    pub fn local_feed() -> Self {
+        Self {
+            unanswered_max_ms: RECONNECT_LOCAL_FEED_UNANSWERED_MAX_MS,
+            ..Self::new(0, 0, RECONNECT_LOCAL_FEED_MAX_ATTEMPTS)
+        }
+    }
+
     /// Begin a new reconnect episode (`Connected`/`Failed` → `Reconnecting`).
     /// Resets the per-episode attempt counter; preserves `total_reconnects`.
     pub fn begin(&mut self) {
         self.state = ReconnectState::Reconnecting;
         self.attempt = 0;
+        self.unanswered = false;
         self.last_backoff_ms = 0;
+    }
+
+    /// Record why this episode's dial failed: the pause before the next one depends on
+    /// whether the peer answered at all.
+    pub fn dial_failed(&mut self, reason: i32) {
+        self.unanswered = reason == ffi::SRT_REJECT_REASON_SRT_REJ_TIMEOUT as i32;
     }
 
     /// Advance one attempt; return the wait (ms), or `-1` when the bounded window
@@ -143,8 +175,12 @@ impl ReconnectController {
         }
         self.attempt += 1;
         self.state = ReconnectState::Reconnecting;
-        self.last_backoff_ms =
-            backoff_for_attempt(self.base_backoff_ms, self.max_backoff_ms, self.attempt);
+        let max_ms = if self.unanswered {
+            self.unanswered_max_ms
+        } else {
+            self.max_backoff_ms
+        };
+        self.last_backoff_ms = backoff_for_attempt(self.base_backoff_ms, max_ms, self.attempt);
         i64::from(self.last_backoff_ms)
     }
 
@@ -305,7 +341,8 @@ where
                 Err(reason) if reason_is_permanent(reason) => {
                     return ReconnectOutcome::Permanent { reason };
                 }
-                Err(_transient) => { /* keep retrying within the bounded window */ }
+                // Keep retrying within the bounded window.
+                Err(transient) => controller.dial_failed(transient),
             },
         }
     }
