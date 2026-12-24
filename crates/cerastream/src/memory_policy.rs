@@ -1,4 +1,9 @@
-//! glibc reclamation policy; allocation thresholds and arena counts stay unchanged.
+//! glibc reclamation policy: fixed allocation thresholds plus a periodic trim.
+//!
+//! Left to itself glibc raises both thresholds after the first freed video frame
+//! (about 3 MB at 1080p). Later frames can then come from the arenas of the
+//! streaming threads, and free memory at the top of those stays resident:
+//! `malloc_trim` shortens the top of the main arena only.
 
 use std::sync::OnceLock;
 
@@ -27,6 +32,7 @@ impl std::fmt::Display for PolicyError {
 pub(crate) enum Policy {
     System,
     Periodic,
+    PeriodicThresholds,
     Arena,
     Thresholds,
     Trim,
@@ -36,7 +42,7 @@ pub(crate) enum Policy {
 impl Default for Policy {
     fn default() -> Self {
         if cfg!(all(target_os = "linux", target_env = "gnu")) {
-            Self::Periodic
+            Self::PeriodicThresholds
         } else {
             Self::System
         }
@@ -48,6 +54,7 @@ impl Policy {
         match value {
             "system" => Ok(Self::System),
             "periodic" => Ok(Self::Periodic),
+            "periodic-thresholds" => Ok(Self::PeriodicThresholds),
             "arena" => Ok(Self::Arena),
             "thresholds" => Ok(Self::Thresholds),
             "trim" => Ok(Self::Trim),
@@ -60,6 +67,7 @@ impl Policy {
         match self {
             Self::System => (false, false, false),
             Self::Periodic => (false, false, true),
+            Self::PeriodicThresholds => (false, true, true),
             Self::Arena => (true, false, false),
             Self::Thresholds => (false, true, false),
             Self::Trim => (false, false, true),
@@ -157,16 +165,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_policy_is_portable_and_does_not_tune_malloc() {
-        // Given a build target; when selecting its default; then only glibc trims.
+    fn default_policy_is_portable_and_fixes_the_thresholds() {
+        // Given a build target; when selecting its default; then only glibc is tuned.
         let expected = if cfg!(all(target_os = "linux", target_env = "gnu")) {
-            Policy::Periodic
+            Policy::PeriodicThresholds
         } else {
             Policy::System
         };
         assert_eq!(Policy::default(), expected);
-        assert_eq!(Policy::Periodic.settings(), (false, false, true));
-        assert_eq!(Policy::parse("periodic"), Ok(Policy::Periodic));
+        assert_eq!(Policy::PeriodicThresholds.settings(), (false, true, true));
+        assert_eq!(
+            Policy::parse("periodic-thresholds"),
+            Ok(Policy::PeriodicThresholds)
+        );
+    }
+
+    /// Frames freed on worker threads must not stay resident under the default
+    /// policy. Under `periodic` each worker's arena keeps its frame here.
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn frames_freed_on_worker_threads_go_back_to_the_system() {
+        const CHILD: &str = "CERASTREAM_TEST_ALLOCATOR_CHILD";
+        const NAME: &str =
+            "memory_policy::tests::frames_freed_on_worker_threads_go_back_to_the_system";
+        // `mallopt` is per process: measure in a child, away from the other tests.
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        apply(Policy::default()).unwrap();
+        // Given arenas that have already seen one mapped frame come and go.
+        drop(std::hint::black_box(vec![1_u8; FRAME]));
+        let before = resident();
+        let (freed, hold) = (
+            std::sync::Barrier::new(WORKERS + 1),
+            std::sync::Barrier::new(WORKERS + 1),
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                scope.spawn(|| {
+                    // When each live thread uses and frees a frame of its own.
+                    drop(std::hint::black_box(vec![1_u8; FRAME]));
+                    freed.wait();
+                    hold.wait();
+                });
+            }
+            freed.wait();
+            trim_free_pages();
+            // Then less than one frame stays behind, not one per thread.
+            let kept = resident().saturating_sub(before);
+            hold.wait();
+            assert!(kept < FRAME, "{kept} bytes stayed resident");
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const FRAME: usize = 1920 * 1080 * 3 / 2;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const WORKERS: usize = 8;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn resident() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+        let kib = line.unwrap().split_whitespace().nth(1).unwrap();
+        kib.parse::<usize>().unwrap() * 1024
     }
 
     #[test]
@@ -174,6 +242,7 @@ mod tests {
         // Given the declared matrix; when parsed; then every effect is explicit.
         for (name, policy, settings) in [
             ("system", Policy::System, (false, false, false)),
+            ("periodic", Policy::Periodic, (false, false, true)),
             ("arena", Policy::Arena, (true, false, false)),
             ("thresholds", Policy::Thresholds, (false, true, false)),
             ("trim", Policy::Trim, (false, false, true)),

@@ -16,7 +16,7 @@ pub(crate) struct Maintenance {
 impl Maintenance {
     pub(crate) fn new(policy: Policy) -> Self {
         Self {
-            enabled: policy == Policy::Periodic
+            enabled: matches!(policy, Policy::Periodic | Policy::PeriodicThresholds)
                 && cfg!(all(target_os = "linux", target_env = "gnu")),
             last_started: Duration::ZERO,
             tasks: JoinSet::new(),
@@ -64,7 +64,7 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     async fn trims_only_at_the_interval_boundary_and_never_catches_up() {
         // Given a fresh periodic scheduler and a real blocking executor.
-        let mut maintenance = Maintenance::new(Policy::Periodic);
+        let mut maintenance = Maintenance::new(Policy::default());
         let runtime = tokio::runtime::Handle::current();
         // When driven before, at, and far beyond the deadline.
         maintenance.tick(Duration::from_secs(29), &runtime);
