@@ -198,6 +198,7 @@ impl Drop for InternalClaim<'_> {
         inner.capture_transition = None;
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
+        inner.lost_cameras = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
         #[cfg(test)]
         {
@@ -416,6 +417,11 @@ async fn run_internal_transition(engine: Arc<Engine>) {
             return;
         }
         let held = session.held_devices();
+        // The stream that stands in for a picture in picture waits for the cameras it lost.
+        let lost = match request.kind {
+            TransitionKind::Suspend => session.lost_cameras(),
+            _ => Vec::new(),
+        };
         // Admit teardown under the same lock as reload. Once admitted, the
         // transaction must finish normally rather than discard its replacement.
         let adaptation = inner
@@ -427,6 +433,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         }
         // Every other camera is still in discovery, which must not delay the teardown.
         inner.rebuild_cameras = held;
+        inner.lost_cameras = lost;
     }
     let deadlines = *engine.change_deadlines.lock();
     let since_ms = engine.now_ms();
@@ -493,6 +500,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         if let Some(session) = inner.session.as_mut() {
             session.capture_suspension = capture_suspension;
         }
+        inner.begin_resume_dwell();
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()

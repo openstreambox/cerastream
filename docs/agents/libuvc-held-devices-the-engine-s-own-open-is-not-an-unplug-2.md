@@ -60,8 +60,10 @@ the build keeps the ID it was asked for. Only opening such a camera again can te
 whether it is still there. A Start that replaces no live graph asks discovery alone.
 
 The cameras the stream was already waiting for at the claim are kept apart, in
-`Inner::lost_cameras`. Only the rollback takes them, and it opens none of them: its
-graph goes on waiting for them as the old one did.
+`Inner::lost_cameras`. The change, its rollback and the transition that suspends a
+composition take them. None opens one that discovery does not list: the new graph
+goes on waiting for it as the old one did. Only a picked camera is not waited for
+when the change has no other camera on air to stay with.
 
 A passthrough session has no leg, so it records its camera itself
 (`Session::passthrough_camera`), with the same lifetime rule. A Start's GOP probe
