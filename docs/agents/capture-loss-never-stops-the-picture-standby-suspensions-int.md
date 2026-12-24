@@ -148,7 +148,10 @@ The three producers:
   and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
   and the session stays on the secondary. The primary's identity for resume is
   `IntentState.intended.input_id`, so an AUTO-resolved primary can be suspended
-  but not resumed: recorded, not hidden. Losing only the secondary degrades it
+  but not resumed: recorded, not hidden. While the primary is out, a
+  `change-config` that still picks it is refused with `cerastream.device.not_found`
+  before any teardown: neither its graph nor the composition a rollback puts back
+  could start. Losing only the secondary degrades it
   alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
   `passthrough:<input_id>:<n>` names (mux and appsink do not), so a failure is

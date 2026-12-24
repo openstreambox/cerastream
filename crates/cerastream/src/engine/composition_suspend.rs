@@ -36,6 +36,8 @@
 //! present device), and its `CaptureRebindCtx.committed_at` entry is this
 //! module's only "has it proven itself" signal — the SAME clock the ordinary
 //! re-promotion dwell reads.
+//!
+//! An Apply that still picks the primary is refused while that one is out.
 
 use std::time::{Duration, Instant};
 
@@ -43,7 +45,7 @@ use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
 use cerastream_ipc::events::{Event, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
-use super::{Engine, Inner, SessionMode};
+use super::{DiscoveredDevice, Engine, Inner, SessionMode};
 
 /// The grace period a composition primary may sit down
 /// (`CompositionSession::down_since`) before the session suspends to the
@@ -141,6 +143,24 @@ fn suspend_to_secondary_projection(intended: &StartParams) -> Option<StartParams
     projection.input_id = Some(composition.secondary_input_id.clone());
     projection.composition = None;
     Some(projection)
+}
+
+impl Inner {
+    /// The main camera `params` picks, if it is out and a picture in picture cannot start
+    /// without it: the one asked for, or the running one, which a rollback puts back. An
+    /// HDMI input stays listed without its signal, but the stream has lost it.
+    pub(super) fn missing_composition_primary<'a>(
+        &self,
+        params: &'a StartParams,
+    ) -> Option<&'a str> {
+        let primary = params.input_id.as_deref()?;
+        let running = self.intent.intended.as_ref().is_some_and(|live| {
+            live.composition.is_some() && live.input_id.as_deref() == Some(primary)
+        });
+        let lists = |cameras: &[DiscoveredDevice]| cameras.iter().any(|one| one.id == primary);
+        let out = lists(&self.lost_cameras) || !lists(&self.rebuild_cameras);
+        (out && (running || params.composition.is_some())).then_some(primary)
+    }
 }
 
 fn max_resume_attempts_notice() -> Event {

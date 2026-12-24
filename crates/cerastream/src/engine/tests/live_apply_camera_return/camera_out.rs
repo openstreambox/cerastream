@@ -4,7 +4,9 @@
 //! to come back into it when it returns.
 
 use super::*;
-use crate::engine::STANDBY_LEG_ID;
+use crate::engine::composition::CompositionSession;
+use crate::engine::{SessionMode, STANDBY_LEG_ID};
+use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
 /// What the stream shows, and which cameras it waits for.
 fn waiting(engine: &Engine) -> Option<(String, Vec<String>)> {
@@ -117,5 +119,143 @@ async fn a_camera_that_was_out_comes_back_without_an_apply() {
     let (engine, _) = streaming(&fixture, &["rear"], Some("rear"), &[]).await;
     lose(&engine, "rear", STANDBY_LEG_ID).await;
     comes_back(&engine, "rear", &["rear"]).await;
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The stream of `streaming(["front", "rear"], "rear")` as a picture in picture with `rear`
+/// as its main camera, out for more than 2 s, and `front` in the corner. The compositor
+/// exists on the box only, so the ordinary switch plays its part.
+fn as_picture_in_picture(engine: &Engine) {
+    let mut inner = engine.inner.lock();
+    let config = CompositionConfig {
+        rect: None,
+        secondary_input_id: "front".into(),
+        layout: CompositionLayout::PipTopRight,
+        alpha: None,
+    };
+    let mut params = inner.current_params.clone().unwrap();
+    params.composition = Some(config.clone());
+    let session = inner.session.as_mut().unwrap();
+    let compositor = session.switch.clone().unwrap();
+    let mut composition = CompositionSession::new(compositor, "rear".into(), config);
+    composition.mark_down_since(ago(2_100));
+    session.mode = SessionMode::Composition;
+    session.composition = Some(composition);
+    inner.intent.on_operator_start(params.clone());
+    inner.current_params = Some(params.clone());
+    drop(inner);
+    engine.force_known_good(params);
+}
+
+fn ago(ms: u64) -> Instant {
+    Instant::now()
+        .checked_sub(Duration::from_millis(ms))
+        .unwrap()
+}
+
+/// The engine's own answer to the missing main camera: it rebuilds the stream around the
+/// other one.
+async fn suspend(engine: &Arc<Engine>) {
+    engine.composition_suspend_tick();
+    let (ended, end) = tokio::sync::oneshot::channel();
+    let (resume, held) = std::sync::mpsc::channel();
+    *engine.recovery_clear_barrier.lock() = Some((ended, held));
+    assert!(engine.internal_transition_tick(&tokio::runtime::Handle::current()));
+    tokio::time::timeout(Duration::from_secs(20), end)
+        .await
+        .expect("the rebuild ends")
+        .unwrap();
+    resume.send(()).unwrap();
+}
+
+/// A picture in picture whose main camera `rear` was unplugged: `front` alone is on air.
+async fn main_camera_out(fixture: &Fixture) -> (Arc<Engine>, Opened) {
+    let (engine, opened) = streaming(fixture, &["front", "rear"], Some("rear"), &[]).await;
+    lose(&engine, "rear", "front").await;
+    as_picture_in_picture(&engine);
+    let engine = Arc::new(engine);
+    suspend(&engine).await;
+    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    (engine, opened)
+}
+
+/// An Apply in another size, then one that turns the picture in picture off: both still
+/// pick the missing `rear`, and leave the stream as it is.
+async fn refused_without_the_main_camera(engine: &Engine, opened: &Opened) {
+    let stream = || {
+        let started = engine.inner.lock().counter;
+        (started, opened.lock().len(), on_air(engine))
+    };
+    let before = stream();
+    for delta in [
+        serde_json::json!({"resolution": "1280x720"}),
+        serde_json::json!({"composition": null}),
+    ] {
+        let delta = serde_json::from_value(delta).unwrap();
+        let refused = engine.change_config(delta).await;
+        assert!(
+            matches!(&refused, Err(EngineError::DeviceNotFound(id)) if id == "rear"),
+            "{refused:?}"
+        );
+        assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+        assert_eq!(stream(), before, "nothing was rebuilt");
+    }
+}
+
+/// Nothing that needs the main camera can start while it is out, the old picture in picture
+/// included. So the Apply is refused before the teardown, and runs once the camera is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_without_the_main_camera_leaves_the_other_one_on_air() {
+    let fixture = Fixture::new();
+    let (engine, opened) = main_camera_out(&fixture).await;
+    refused_without_the_main_camera(&engine, &opened).await;
+    list(&engine, "rear");
+    let applied = apply_720p(&engine).await;
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The same in the 2 s before the engine goes over to the other camera, and for an HDMI
+/// input, which stays listed without its signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_right_after_the_main_camera_went_leaves_the_stream_alone() {
+    for listed in [false, true] {
+        let fixture = Fixture::new();
+        let (engine, opened) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
+        lose(&engine, "rear", "front").await;
+        as_picture_in_picture(&engine);
+        if listed {
+            list(&engine, "rear");
+        }
+        refused_without_the_main_camera(&engine, &opened).await;
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Both cameras went, one after the other: the standby picture stays on air, and the other
+/// camera finds its way back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_without_both_cameras_leaves_the_standby_picture_on_air() {
+    let fixture = Fixture::new();
+    let (engine, opened) = main_camera_out(&fixture).await;
+    lose(&engine, "front", STANDBY_LEG_ID).await;
+    refused_without_the_main_camera(&engine, &opened).await;
+    comes_back(&engine, "front", &["front"]).await;
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The way out while the main camera stays away: the other one alone, in the new size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_that_picks_the_other_camera_ends_the_picture_in_picture() {
+    let fixture = Fixture::new();
+    let (engine, _) = main_camera_out(&fixture).await;
+    let delta = serde_json::json!(
+        {"input_id": "front", "composition": null, "resolution": "1280x720"}
+    );
+    let applied = engine.change_config(serde_json::from_value(delta).unwrap());
+    let applied = applied.await.expect("the Apply runs");
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    let (input, size, _) = on_air(&engine).unwrap();
+    assert_eq!((input.as_str(), size.as_str()), ("front", "1280x720"));
     engine.stop(None).await.expect("the stream stops");
 }
