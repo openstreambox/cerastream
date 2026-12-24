@@ -18,6 +18,8 @@ use crate::engine::mic_routes::tests::Fixture;
 mod camera_out;
 #[path = "live_apply_camera_return/microphone_out.rs"]
 mod microphone_out;
+#[path = "live_apply_camera_return/moved.rs"]
+mod moved;
 #[path = "live_apply_camera_return/network_out.rs"]
 mod network_out;
 
@@ -64,11 +66,22 @@ async fn streaming_listed(
     refused: &'static [usize],
     stays_listed: bool,
 ) -> (Engine, Opened) {
+    let cameras = cameras.iter().map(|id| camera(id)).collect();
+    streaming_from(fixture, cameras, picked, refused, stays_listed).await
+}
+
+/// The same, from cameras as discovery lists them.
+async fn streaming_from(
+    fixture: &Fixture,
+    cameras: Vec<DiscoveredDevice>,
+    picked: Option<&str>,
+    refused: &'static [usize],
+    stays_listed: bool,
+) -> (Engine, Opened) {
     gst::init().unwrap();
     let mut engine = fixture.routed_engine(AudioBackend::Alsa);
     fixture.set_transport(&mut engine, Arc::new(StubTransport));
-    *engine.device_registry_guard() =
-        registry_with_devices(cameras.iter().map(|id| camera(id)).collect());
+    *engine.device_registry_guard() = registry_with_devices(cameras);
     let opened = Opened::default();
     engine.set_test_leg_realizer(Arc::new({
         let (opened, registry) = (Arc::clone(&opened), engine.device_registry());

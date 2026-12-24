@@ -69,6 +69,8 @@ use cerastream_core::sources::{
 /// Whether a live capture-MODE switch needs the release → re-enumeration-barrier
 /// transaction, and the bounded barrier that proves the node came back.
 pub(crate) mod mode_switch;
+/// The settings' input when the chosen camera came back on another node.
+mod moved_camera;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
 #[cfg(test)]
@@ -215,6 +217,7 @@ impl Engine {
             if inner.session.is_none() || inner.state != StreamState::Streaming {
                 return Err(EngineError::NotStreaming);
             }
+            self.follow_moved_camera(&mut inner);
             let Some(running) = inner.current_params.as_ref() else {
                 return Err(EngineError::NotStreaming);
             };
