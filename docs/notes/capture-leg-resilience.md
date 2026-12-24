@@ -344,7 +344,12 @@ a same-id return still matches. On a hotplug rejoin (`capture_rebind_tick`):
 - a RENUMBERED return (new engine id, same hardware) is reconciled by stable
   identity alongside the existing same-id path, so the new node is matched to the
   intent and promoted; a genuinely different device (no stable-identity match) is
-  never adopted.
+  never adopted;
+- the settings follow the camera to its new node (`config_change/moved_camera.rs`).
+  An Apply that leaves the input alone, and the way back after a refused one, look
+  the input up by its engine id. Without this they would address the old node, and
+  the stream would end or go to another camera. The id stays as it is while a
+  suspended stream waits for its source, and where nothing tells two cameras apart.
 
 This is additive: it reuses the already-published `stable_id` (no IPC/schema
 change, no npm publish). CeraUI's routing seam performs the symmetric recovery on

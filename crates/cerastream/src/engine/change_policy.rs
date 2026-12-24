@@ -255,6 +255,18 @@ impl KnownGood {
         }
     }
 
+    /// The picked camera is on another node now: its address moves, not the settings.
+    pub(super) fn follow_input(&mut self, from: &str, to: &str) {
+        for target in [&mut self.candidate, &mut self.confirmed]
+            .into_iter()
+            .flatten()
+        {
+            if target.params.input_id.as_deref() == Some(from) {
+                target.params.input_id = Some(to.to_owned());
+            }
+        }
+    }
+
     /// The session is gone; nothing is pending proof any more.
     pub(crate) fn forget_candidate(&mut self) {
         self.candidate = None;

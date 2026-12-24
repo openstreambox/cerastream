@@ -9,13 +9,13 @@ use crate::engine::{SessionMode, STANDBY_LEG_ID};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
 /// What the stream shows, and which cameras it waits for.
-fn waiting(engine: &Engine) -> Option<(String, Vec<String>)> {
+pub(super) fn waiting(engine: &Engine) -> Option<(String, Vec<String>)> {
     let inner = engine.inner.lock();
     let session = inner.session.as_ref()?;
     Some((session.active.clone(), session.degraded_inputs.clone()))
 }
 
-async fn until(what: &str, mut reached: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(20);
     while !reached() {
         assert!(Instant::now() < end, "never reached: {what}");
@@ -25,7 +25,7 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 
 /// The camera's own source reports a read error, as it does when the cable goes, and
 /// `stand_in` takes its place.
-async fn lose(engine: &Engine, id: &str, stand_in: &str) {
+pub(super) async fn lose(engine: &Engine, id: &str, stand_in: &str) {
     {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
@@ -36,7 +36,8 @@ async fn lose(engine: &Engine, id: &str, stand_in: &str) {
         session.pipeline.bus().unwrap().post(error).unwrap();
     }
     until("the picture without the camera", || {
-        waiting(engine) == Some((stand_in.into(), vec![id.into()]))
+        waiting(engine)
+            .is_some_and(|(on_air, out)| on_air == stand_in && out.iter().any(|it| it == id))
     })
     .await;
 }
