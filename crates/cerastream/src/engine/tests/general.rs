@@ -226,6 +226,9 @@ fn race_start_params() -> StartParams {
     }
 }
 
+#[path = "network_srt_retry.rs"]
+mod network_srt_retry;
+
 fn encoder_factory(resolved: &ResolvedEncode) -> String {
     let idx = resolved
         .base
