@@ -1037,8 +1037,10 @@ export const changeConfigResultSchema = z.object({
 reached — including `rollback_failed`, which is an honest terminal outcome, not
 an RPC fault. A Tier-1 error is returned ONLY when the transaction never started
 (`cerastream.state.not_streaming`, `cerastream.state.already_streaming` for a
-concurrent change, `cerastream.params.invalid`), so a caller can distinguish
-"nothing happened" from "something happened and here is what".
+concurrent change, `cerastream.params.invalid`, `cerastream.device.not_found`
+while the main camera of a picture in picture is out or the network camera on air
+sends nothing), so a caller can distinguish "nothing happened" from "something
+happened and here is what".
 
 **Prevention first.** The merged params are validated BEFORE the live session is
 touched. An unrealizable request fails synchronously with the stream still
@@ -1405,7 +1407,7 @@ Numeric JSON-RPC `code` + stable string `data.code`.
 | `cerastream.state.attempt_capacity` | -32009 | no pending Start reservations are free |
 | `cerastream.state.stop_retiring` | -32010 | ordinary Stop is waiting for its committed scoped stream to release |
 | `cerastream.state.change_receipt_capacity` | -32011 | no change receipt slot is free; `data.reason` is `change-receipt-capacity` |
-| `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id` |
+| `cerastream.device.not_found` | -32003 | `switch-input` unknown `input_id`; `change-config` while the main camera of a picture in picture is out or the network camera on air sends nothing |
 | `cerastream.audio.device_not_found` | -32006 | `switch-audio` unknown `audio_input_id` |
 | `cerastream.bitrate.out_of_range` | -32004 | bitrate outside `[min,max]` |
 | `cerastream.preview.unsupported_tier` | -32005 | preview tier not available |

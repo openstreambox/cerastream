@@ -4,6 +4,7 @@
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::encode::property_error;
 use cerastream_core::graph::properties::{apply_properties, CheckedPropertyExt};
@@ -16,15 +17,16 @@ use cerastream_core::sources::{srt_ingest_uri, InputKind};
 use cerastream_core::switching::DEFAULT_AUDIO_CAPS;
 use cerastream_hal::platform::{Provider, Slot};
 use cerastream_ipc::error::EngineError;
-use cerastream_ipc::messages::AudioConfig;
+use cerastream_ipc::messages::{AudioConfig, StartParams};
 
 use crate::audio::{resolve_audio_plan, AudioPlan};
 
 use super::audio::{make_program_level, resolve_audio_codec};
+use super::capture::{capture_intent_from_pipeline, network_leg};
 use super::encode::{link, make, make_from_spec, set_audio_delay_signed};
 use super::platform_plan::PlatformPlan;
 use super::probe::{network_input_codec_token, NetworkCodecCell};
-use super::AUDIO_DELAY_ELEMENT;
+use super::{Inner, AUDIO_DELAY_ELEMENT};
 mod declared;
 mod pads;
 mod srt_retry;
@@ -45,6 +47,21 @@ pub(super) fn decode_path(plan: PlatformPlan) -> (&'static str, Box<PadLinker>) 
         Box::new(link_dynamic_source_pad)
     };
     (demux, link)
+}
+
+/// How long a network camera may send no picture before a change counts it as away.
+const CAMERA_SILENCE: Duration = Duration::from_secs(1);
+
+impl Inner {
+    /// The network camera `params` picks, if it is the one on air and has stopped sending.
+    /// A new graph would wait for its first picture, and so would the rollback's.
+    pub(super) fn absent_network_camera(&self, params: &StartParams) -> Option<&'static str> {
+        let (camera, _) = network_leg(capture_intent_from_pipeline(&params.pipeline).ok()?)?;
+        let session = self.session.as_ref()?;
+        let last_picture = session.metrics.lock().last_buffer;
+        let silent = last_picture.is_some_and(|at| at.elapsed() >= CAMERA_SILENCE);
+        (silent && session.active == camera.as_str()).then_some(camera.as_str())
+    }
 }
 
 /// Whether to route a network source's embedded audio into the program mux — the

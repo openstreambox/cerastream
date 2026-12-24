@@ -18,6 +18,8 @@ use crate::engine::mic_routes::tests::Fixture;
 mod camera_out;
 #[path = "live_apply_camera_return/microphone_out.rs"]
 mod microphone_out;
+#[path = "live_apply_camera_return/network_out.rs"]
+mod network_out;
 
 /// The legs built so far, as discovery IDs.
 type Opened = Arc<parking_lot::Mutex<Vec<String>>>;
