@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::engine::composition::CompositionSession;
-use crate::engine::{SessionMode, STANDBY_LEG_ID};
+use crate::engine::{SessionMode, LEG_A, STANDBY_LEG_ID};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
 /// What the stream shows, and which cameras it waits for.
@@ -46,13 +46,13 @@ fn list(engine: &Engine, id: &str) {
     *engine.device_registry_guard() = registry_with_devices(vec![camera(id)]);
 }
 
-/// Discovery lists the camera again and the ordinary recovery finds it, in a stream
-/// that knows `cameras`.
-async fn comes_back(engine: &Engine, id: &str, cameras: &[&str]) {
+/// Discovery lists the camera again and the ordinary recovery finds it, in a stream of
+/// that size which knows `cameras`.
+async fn comes_back(engine: &Engine, id: &str, size: &str, cameras: &[&str]) {
     list(engine, id);
     until("the camera is back on air", || {
         tokio::task::block_in_place(|| engine.capture_rebind_tick());
-        on_air(engine) == air(id, "1920x1080", cameras)
+        on_air(engine) == air(id, size, cameras)
     })
     .await;
 }
@@ -78,7 +78,7 @@ async fn apply_on_standby(stays_listed: bool, refused: &'static [usize]) {
         1 + refused.len(),
         "the Start's leg first"
     );
-    comes_back(&engine, "rear", &["rear"]).await;
+    comes_back(&engine, "rear", "1920x1080", &["rear"]).await;
     engine.stop(None).await.expect("the stream stops");
 }
 
@@ -94,23 +94,126 @@ async fn an_apply_while_the_only_camera_is_unplugged_keeps_the_stream() {
     apply_on_standby(false, &[]).await;
 }
 
-/// The other camera carries the stream meanwhile, and goes on carrying it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_apply_while_the_picked_camera_is_unplugged_stays_on_the_other_one() {
+/// The other camera carries the stream meanwhile. The Apply leaves it on air, in the new
+/// size, and the stream goes on waiting for the picked one.
+async fn apply_on_the_other_camera(stays_listed: bool, refused: &'static [usize]) {
     let fixture = Fixture::new();
-    let (engine, _) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
+    let cameras = ["front", "rear"];
+    let (engine, _) =
+        streaming_listed(&fixture, &cameras, Some("rear"), refused, stays_listed).await;
     lose(&engine, "rear", "front").await;
 
     let applied = apply_720p(&engine).await;
 
-    assert_eq!(applied.phase, ConfigChangePhase::Reverted, "{applied:?}");
-    assert_eq!(engine.inner.lock().state, StreamState::Streaming);
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    assert_eq!(on_air(&engine), air("front", "1280x720", &["front"]));
     assert_eq!(
         waiting(&engine),
         Some(("front".into(), vec!["rear".into()]))
     );
-    comes_back(&engine, "rear", &["front", "rear"]).await;
+    comes_back(&engine, "rear", "1280x720", &cameras).await;
     engine.stop(None).await.expect("the stream stops");
+}
+
+/// An HDMI input without a signal: the Start opens two legs, and the second one of the
+/// Apply is opened in vain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_while_the_picked_camera_sends_nothing_stays_on_the_other_one() {
+    apply_on_the_other_camera(true, &[3]).await;
+}
+
+/// A USB camera whose cable is out: only the other one is opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_while_the_picked_camera_is_unplugged_stays_on_the_other_one() {
+    apply_on_the_other_camera(false, &[]).await;
+}
+
+/// The Apply picks another camera, `rear`, and that one sends nothing. The camera on air
+/// stays: neither the test picture nor `front`, which nobody picked, takes its place. If it
+/// does not play in the new size, the change is taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_that_picks_a_silent_camera_stays_on_the_one_on_air() {
+    let cases: [(&'static [usize], _, _); 2] = [
+        (&[4], ConfigChangePhase::Applied, ("1280x720", true)),
+        (&[4, 5], ConfigChangePhase::Reverted, ("1920x1080", false)),
+    ];
+    for (refused, phase, (size, waits)) in cases {
+        let fixture = Fixture::new();
+        let cameras = ["front", "rear", "side"];
+        let (engine, _) = streaming_listed(&fixture, &cameras, Some("side"), refused, true).await;
+        let delta = serde_json::json!({"input_id": "rear", "resolution": "1280x720"});
+        let applied = engine.change_config(serde_json::from_value(delta).unwrap());
+        let applied = applied.await.expect("the Apply runs");
+        assert_eq!(applied.phase, phase, "{applied:?}");
+        if waits {
+            assert_eq!(on_air(&engine), air("side", size, &["front", "side"]));
+            comes_back(&engine, "rear", size, &["front", "side", "rear"]).await;
+        } else {
+            assert_eq!(on_air(&engine), air("side", size, &cameras));
+        }
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// The picked camera is on air and does not play in the new size. That the other one does
+/// is no reason to take it off air: the change is taken back, as with a single camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_the_picked_camera_cannot_follow_is_taken_back() {
+    let fixture = Fixture::new();
+    let (engine, _) = streaming(&fixture, &["front", "rear"], Some("rear"), &[3]).await;
+    let applied = apply_720p(&engine).await;
+    assert_eq!(applied.phase, ConfigChangePhase::Reverted, "{applied:?}");
+    assert_eq!(
+        on_air(&engine),
+        air("rear", "1920x1080", &["front", "rear"])
+    );
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The picked camera has sent nothing since the Start, so the test picture is on air. The
+/// Apply does not put the other camera there either: nobody picked it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_on_the_test_picture_picks_no_camera_by_itself() {
+    let fixture = Fixture::new();
+    let (engine, _) =
+        streaming_listed(&fixture, &["front", "rear"], Some("rear"), &[1, 3], true).await;
+    assert_eq!(on_air(&engine), air(LEG_A.0, "1920x1080", &["front"]));
+    let applied = apply_720p(&engine).await;
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    assert_eq!(on_air(&engine), air(LEG_A.0, "1280x720", &["front"]));
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The picked camera is on air and the other one is unplugged. The stream the Apply starts
+/// waits for that one as the old stream did: plugged in again, it is there when the picked
+/// camera goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apply_while_the_backup_camera_is_unplugged_still_waits_for_it() {
+    for picked in [Some("rear"), None] {
+        let fixture = Fixture::new();
+        let (engine, _) = streaming(&fixture, &["front", "rear"], picked, &[]).await;
+        lose(&engine, "front", "rear").await;
+
+        // Twice: the second one knows the camera from the first alone.
+        for size in ["1280x720", "1920x1080"] {
+            let delta = serde_json::from_value(serde_json::json!({"resolution": size})).unwrap();
+            let applied = engine.change_config(delta).await.expect("the Apply runs");
+            assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+            assert_eq!(
+                waiting(&engine),
+                Some(("rear".into(), vec!["front".into()])),
+                "picked {picked:?}, {size}"
+            );
+        }
+        list(&engine, "front");
+        until("the backup camera is back in the stream", || {
+            tokio::task::block_in_place(|| engine.capture_rebind_tick());
+            on_air(&engine) == air("rear", "1920x1080", &["rear", "front"])
+        })
+        .await;
+        lose(&engine, "rear", "front").await;
+        engine.stop(None).await.expect("the stream stops");
+    }
 }
 
 /// Without the Apply the same loss is harmless: the control for those above.
@@ -119,7 +222,7 @@ async fn a_camera_that_was_out_comes_back_without_an_apply() {
     let fixture = Fixture::new();
     let (engine, _) = streaming(&fixture, &["rear"], Some("rear"), &[]).await;
     lose(&engine, "rear", STANDBY_LEG_ID).await;
-    comes_back(&engine, "rear", &["rear"]).await;
+    comes_back(&engine, "rear", "1920x1080", &["rear"]).await;
     engine.stop(None).await.expect("the stream stops");
 }
 
@@ -241,7 +344,7 @@ async fn an_apply_without_both_cameras_leaves_the_standby_picture_on_air() {
     let (engine, opened) = main_camera_out(&fixture).await;
     lose(&engine, "front", STANDBY_LEG_ID).await;
     refused_without_the_main_camera(&engine, &opened).await;
-    comes_back(&engine, "front", &["front"]).await;
+    comes_back(&engine, "front", "1920x1080", &["front"]).await;
     engine.stop(None).await.expect("the stream stops");
 }
 

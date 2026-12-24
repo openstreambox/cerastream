@@ -169,6 +169,7 @@ impl Drop for ChangeClaim {
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
         inner.lost_cameras = Vec::new();
+        inner.on_air_camera = None;
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -276,6 +277,11 @@ impl Engine {
                 .as_ref()
                 .map(Session::lost_cameras)
                 .unwrap_or_default();
+            inner.on_air_camera = inner
+                .session
+                .as_ref()
+                .and_then(Session::camera_on_air)
+                .filter(|_| inner.absent_network_camera(&base).is_none());
             inner.rebuild_cameras = cameras;
         }
 

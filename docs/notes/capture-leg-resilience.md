@@ -351,6 +351,12 @@ a same-id return still matches. On a hotplug rejoin (`capture_rebind_tick`):
   the stream would end or go to another camera. The id stays as it is while a
   suspended stream waits for its source, and where nothing tells two cameras apart.
 
+A `change-config` on a live stream leads to the same wait. When the picked camera
+cannot play in the new graph, the camera on air stays the active leg and the intent
+stays with the picked one, so its return promotes it as above. Every other camera the
+old graph was waiting for is carried over as degraded too, or its return would find no
+leg to rejoin.
+
 This is additive: it reuses the already-published `stable_id` (no IPC/schema
 change, no npm publish). CeraUI's routing seam performs the symmetric recovery on
 the persisted `config.source` id (self-heal across a renumber — CeraUI PR #197),
