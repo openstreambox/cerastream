@@ -806,6 +806,15 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
+        // The intended camera is on the air. A second one of the same model can
+        // share its identity and must not take the picture from it.
+        let on_air = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.identities.get(&self.active));
+        if self.active == intent.id && on_air == Some(&intent.stable_id) {
+            return false;
+        }
         if !self
             .rebind
             .as_ref()
