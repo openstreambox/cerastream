@@ -277,9 +277,14 @@ impl Engine {
         }
 
         let merged = merge_delta(&base, &delta);
-        let missing = self.inner.lock().missing_composition_primary(&merged);
-        if let Some(camera) = missing.filter(|_| !live_composition) {
-            return Err(EngineError::DeviceNotFound(camera.to_string()));
+        if !live_composition {
+            let inner = self.inner.lock();
+            let missing = inner
+                .missing_composition_primary(&merged)
+                .or_else(|| inner.absent_network_camera(&merged));
+            if let Some(camera) = missing {
+                return Err(EngineError::DeviceNotFound(camera.to_string()));
+            }
         }
         let projection = super::intent::project(
             &merged,

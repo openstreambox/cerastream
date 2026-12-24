@@ -214,7 +214,10 @@ one waiting for teardown admission. An `Adapt` already admitted to teardown runs
 normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
 one-shot backup recovery already queued after a failed `Restore`. Keep Output
 does not schedule that recovery if it was already effective when the tick ran.
-`change-config` merges onto intent. Composition reports the
+`change-config` merges onto intent. One that keeps a network camera which has sent
+no picture for a second is refused with `cerastream.device.not_found` before any
+teardown: the new graph and the rollback's would both wait for its first picture
+until their deadline. Composition reports the
 policy and never adapts. Both `capture-standby` and `failover-rate-policy` are
 now emitted by `advertised_features`.
 
