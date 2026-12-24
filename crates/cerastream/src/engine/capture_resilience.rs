@@ -313,6 +313,10 @@ impl CaptureRebindCtx {
             .map(|d| (d.id.clone(), stable_identity(d)))
             .collect();
         let operator_active = resolve_operator_active(requested, &ordered, degraded);
+        let chosen_identity = selected.as_deref().and_then(|selected| {
+            let (_, identity) = ordered.iter().find(|(id, _)| id == selected)?;
+            identity.clone()
+        });
         let build = OwnedCaptureLegBuild {
             out_caps,
             intent,
@@ -341,6 +345,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active,
             identities: ordered.into_iter().collect(),
+            chosen_identity,
             degraded_selected: None,
             capture_causes,
         }
@@ -382,6 +387,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities,
+            chosen_identity: None,
             degraded_selected: None,
             capture_causes,
         }

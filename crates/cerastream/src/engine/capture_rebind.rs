@@ -20,8 +20,8 @@ use cerastream_ipc::events::Event;
 
 use super::authority::CutIn;
 use super::capture::{
-    probe_capture_leg_spec, realize_capture_leg_into, CaptureLegBuild, CaptureLegTarget,
-    RealizedCaptureLeg,
+    probe_capture_leg_spec, realize_capture_leg_into, CaptureIntent, CaptureLegBuild,
+    CaptureLegTarget, RealizedCaptureLeg,
 };
 use super::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
@@ -123,6 +123,9 @@ pub(crate) struct CaptureRebindCtx {
     /// Reboot-stable identity per capture leg id, so a degraded id's remembered
     /// identity resolves a renumbered return.
     pub identities: BTreeMap<String, Option<String>>,
+    /// The identity of the camera the session mode and input format were chosen
+    /// for. Another camera that takes over its id opens at a mode of its own.
+    pub chosen_identity: Option<String>,
     /// The operator's OWN selection when it degraded at start, so the start
     /// notice can say the stream is holding rather than silently switching.
     pub degraded_selected: Option<String>,
@@ -180,6 +183,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities: BTreeMap::new(),
+            chosen_identity: None,
             degraded_selected: Some(id.to_string()),
             capture_causes,
         }
@@ -690,12 +694,21 @@ impl Engine {
                     continue;
                 };
                 let original = build.leg_build();
-                let selected = (original.selected == Some(route_id))
-                    .then_some(device.id.as_str())
-                    .or(original.selected);
-                let source_build = CaptureLegBuild {
-                    selected,
-                    ..original
+                let source_build = if original.selected != Some(route_id) {
+                    original
+                } else if session.is_another_camera(device) {
+                    // The chosen camera's mode and format say nothing about this
+                    // one: like every camera that was not chosen, it uses its own.
+                    CaptureLegBuild {
+                        selected: None,
+                        intent: CaptureIntent::Auto,
+                        ..original
+                    }
+                } else {
+                    CaptureLegBuild {
+                        selected: Some(device.id.as_str()),
+                        ..original
+                    }
                 };
                 let (overrides, source_mode) = source_build.per_device(device);
                 let adjusted_build = CaptureLegBuild {
@@ -733,6 +746,16 @@ impl Engine {
 }
 
 impl Session {
+    /// Whether `device` is known to be a different camera than the one the
+    /// operator chose. An identity neither side can name proves nothing.
+    fn is_another_camera(&self, device: &DiscoveredDevice) -> bool {
+        let chosen = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.chosen_identity.as_ref());
+        chosen.is_some() && stable_identity(device).is_some_and(|id| Some(&id) != chosen)
+    }
+
     /// Prefer a ranked capture input; fall over to the passive standby leg when
     /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
     /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
