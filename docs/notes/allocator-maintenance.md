@@ -18,12 +18,15 @@ limits and the decision record are in
 ## Policy
 
 `CERASTREAM_ALLOCATOR_POLICY` is still parsed once before GStreamer/Tokio start.
-The default is now `periodic` on `target_os=linux,target_env=gnu`, and `system`
-everywhere else. Explicit `system` restores the previous no-tuning/no-trimming
-behavior. The existing `arena`, `thresholds`, `trim`, and `combined` experiments
-retain their allocator effects and do not acquire a periodic timer.
+The default on `target_os=linux,target_env=gnu` is `periodic-thresholds` (since
+December 2026, before that `periodic`), and `system` everywhere else. Explicit
+`system` restores the no-tuning/no-trimming behavior and `periodic` the former
+default. The `arena`, `thresholds`, `trim`, and `combined` experiments retain
+their allocator effects and do not acquire a periodic timer.
 
-`periodic` leaves `mallopt` settings alone. It calls `malloc_trim(0)`:
+`periodic-thresholds` fixes `M_TRIM_THRESHOLD` and `M_MMAP_THRESHOLD` at 128 KiB
+at startup ([why](#why-the-thresholds-are-fixed-too)). Both periodic policies call
+`malloc_trim(0)`:
 
 - Every **30 seconds**, driven by the existing 200 ms supervision loop, while
   idle or streaming. There is no frame callback and no additional polling thread.
@@ -46,7 +49,7 @@ released=true|false elapsed_us=N`. `released` is the native boolean return,
 Journal timestamps and `elapsed_us` allow subsequent board measurements to
 locate trim windows. Worker failure is warned, not silently dropped.
 
-## Why explicit trimming, not new startup thresholds
+## Why explicit trimming
 
 The existing [OPi census](host-memory-cycles.md#real-board-follow-up-2026-09-19-the-growth-is-allocator-high-water-mark)
 found reclaimable free pages in 33 arenas. glibc's `malloc_trim(0)` visits all
@@ -59,11 +62,44 @@ large lifecycle release without making periodic work more frequent.
 `M_ARENA_MAX` reduces the number of independent free pools, but can increase
 allocation contention and does not dismantle arenas already created.
 `M_TRIM_THRESHOLD` controls automatic top-chunk trimming; it is not equivalent
-to explicitly discarding interior free pages. `M_MMAP_THRESHOLD` changes which
-future allocations use mappings, with mapping/zeroing overhead. Setting either
-threshold also disables glibc's adaptive threshold policy on the deployed
-glibc 2.41. Those larger workload-wide changes remain explicit experiments,
-not defaults silently combined with the maintenance fix.
+to explicitly discarding interior free pages, so the trim stays.
+
+## Why the thresholds are fixed too
+
+`malloc_trim(0)` discards free pages inside the chunks of every arena, but it
+shortens the *top* of the main arena only. Another arena shrinks when a free pushes
+its top over the trim threshold, and glibc raises that threshold by itself: freeing
+one mapped block of up to 32 MiB sets the mmap threshold to its size and the trim
+threshold to twice that. A freed 1080p NV12 frame (3.1 MB) is enough. From then on
+such buffers can come from the arenas of the streaming threads, and what is free at
+the top of those arenas stays resident. Every session starts new threads, which
+share up to 8 arenas per core (64 on an RK3588).
+
+Setting either threshold switches that adaptation off. A buffer above 128 KiB that
+does not fit into free arena space then gets a mapping of its own, which goes back
+to the system when it is freed, on whichever thread that happens. A lower trim
+threshold also shortens the other arenas more often. The price is mapping and
+zeroing pages for such a buffer.
+
+Measured on a ROCK 5B+ (RK3588, glibc 2.41) with a 1080p30 H.264 camera over SRT
+that left and came back 200 times, same schedule in each run. RSS is taken with the
+picture on, in the first camera session and over the last five:
+
+| Policy | Dials of an absent camera | RSS first session | RSS after 200 returns | Arena memory | Memory in use |
+| --- | --- | --- | --- | --- | --- |
+| `periodic` | unpaced | 85 MB | 207 MB | 17 to 239 MB | 22.7 to 23.4 MB |
+| `thresholds` (no trim at all) | unpaced | 84 MB | 135 MB | 16 to 60 MB | 22.0 to 24.3 MB |
+| `periodic` | every 200 ms | 84 MB | 175 MB | 20 to 153 MB | 24.1 to 23.1 MB |
+| `periodic-thresholds` | every 200 ms | 85 MB | 91 MB | 16 to 31 MB | 22.8 to 23.0 MB |
+
+The last two rows differ in the policy only. Their engine also paused between dials
+of an absent SRT publisher, which is a separate change; fewer dials alone do not
+stop the growth.
+
+"Memory in use" is `uordblks + hblkhd`. It stays level, so the growth is free memory
+that the process keeps. These runs cannot exclude a leak of a few kilobytes per
+session, and they say nothing about 4K input. After an absence of up to 3 s the
+picture was back within a median of 3.0 s in all of them.
 
 Sources: [malloc_trim(3)](https://man7.org/linux/man-pages/man3/malloc_trim.3.html),
 [mallopt(3)](https://man7.org/linux/man-pages/man3/mallopt.3.html),

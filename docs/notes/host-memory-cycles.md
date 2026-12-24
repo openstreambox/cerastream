@@ -48,8 +48,9 @@ not an all-heap leak detector and does not claim plugin behavior unavailable her
 ## Product-side opt-in allocator experiment
 
 This section records the original experiment. The newer production default is
-[`periodic`](allocator-maintenance.md): Linux/glibc trims on a 30-second cadence
-and after ordinary session destruction. The five explicit profiles below retain
+[`periodic-thresholds`](allocator-maintenance.md): Linux/glibc runs with the fixed
+128 KiB thresholds below and trims on a 30-second cadence and after ordinary
+session destruction. The five explicit profiles below retain
 their allocator effects, so the historical comparison remains reproducible.
 
 `CERASTREAM_ALLOCATOR_POLICY` is parsed once in `main`, before engine/GStreamer/

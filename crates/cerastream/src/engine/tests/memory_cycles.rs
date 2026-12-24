@@ -150,6 +150,7 @@ fn host_memory_cycles() {
     let trim_calls = crate::memory_policy::TRIM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
     let expected_trim_calls = match policy {
         crate::memory_policy::Policy::Periodic
+        | crate::memory_policy::Policy::PeriodicThresholds
         | crate::memory_policy::Policy::Trim
         | crate::memory_policy::Policy::Combined => u64::from(cycles),
         crate::memory_policy::Policy::System

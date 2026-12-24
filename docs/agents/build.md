@@ -141,8 +141,9 @@ The [host memory-cycle gate](../notes/host-memory-cycles.md) checks creation/fre
 balance after every synthetic stream stop and must reject planted retention.
 `python3 scripts/check_memory_cycles.py check <fresh-output-dir>` runs the CI
 contract; `measure` runs the historical fixed 20/320-cycle allocator comparison.
-Linux/glibc now defaults to periodic free-page reclamation, without changing arena
-counts or allocation thresholds; `CERASTREAM_ALLOCATOR_POLICY=system` opts out.
+Linux/glibc defaults to fixed allocation thresholds plus periodic free-page
+reclamation, without changing arena counts; `CERASTREAM_ALLOCATOR_POLICY=system`
+opts out.
 See [allocator maintenance](../notes/allocator-maintenance.md) for the cadence,
 cost instrumentation, and outstanding OPi hardware gate. RSS is not ownership
 proof, and no board row or resident-byte budget is approved by the host check.
