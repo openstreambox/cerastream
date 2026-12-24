@@ -131,28 +131,6 @@ fn initial_switch_engine(legs: &[Leg], initial: &str) -> Result<SwitchEngine, En
     Ok(engine)
 }
 
-/// An operator's Start holds the placeholder when the camera it picked cannot play.
-/// An automatic rebuild is already live, so it goes on as after any camera loss: on
-/// the ranked backup, else on standby.
-fn initial_leg_for_origin(
-    origin: StartOrigin,
-    has_capture_context: bool,
-    legs: &[Leg],
-    planned: &InitialActive,
-) -> String {
-    if origin == StartOrigin::Internal
-        && has_capture_context
-        && (planned.degraded_selected.is_some() || !legs.iter().any(|leg| leg.is_capture))
-    {
-        failover_leg(legs, None).unwrap_or_else(|| STANDBY_LEG_ID.to_string())
-    } else {
-        planned
-            .active
-            .clone()
-            .unwrap_or_else(|| LEG_A.0.to_string())
-    }
-}
-
 fn finish_standby_start(mut session: Session) -> Session {
     if session.active == STANDBY_LEG_ID {
         session.standby_since = Some(std::time::SystemTime::now());
@@ -177,6 +155,42 @@ fn select_initial_pad(
 }
 
 impl Engine {
+    /// An operator's Start holds the placeholder when the camera it picked cannot play.
+    /// An automatic rebuild is already live, so it goes on as after any camera loss: on
+    /// the ranked backup, else on standby. A change with a camera on air keeps that one
+    /// there, and fails, to be taken back, when it does not play either.
+    fn initial_leg(
+        &self,
+        origin: StartOrigin,
+        has_capture_context: bool,
+        legs: &[Leg],
+        planned: &InitialActive,
+    ) -> Result<String, EngineError> {
+        let on_air = self.inner.lock().on_air_camera.clone();
+        if let (Some(_), Some(on_air)) = (&planned.degraded_selected, on_air) {
+            if legs.iter().any(|leg| leg.is_capture && leg.id == on_air) {
+                return Ok(on_air);
+            }
+            if origin == StartOrigin::Operator {
+                return Err(EngineError::CaptureUnavailable {
+                    message: "capture-source-unavailable: neither the picked camera nor the one \
+                              on air reached PLAYING"
+                        .to_string(),
+                    capture_causes: Vec::new(),
+                });
+            }
+        }
+        if origin == StartOrigin::Internal
+            && has_capture_context
+            && (planned.degraded_selected.is_some() || !legs.iter().any(|leg| leg.is_capture))
+        {
+            Ok(failover_leg(legs, None).unwrap_or_else(|| STANDBY_LEG_ID.to_string()))
+        } else {
+            let active = planned.active.clone();
+            Ok(active.unwrap_or_else(|| LEG_A.0.to_string()))
+        }
+    }
+
     fn realize_transcode_tail(
         &self,
         tail: &cerastream_core::graph::GraphSpec,
@@ -408,16 +422,15 @@ impl Engine {
                     ),
                 }
             } else if !matches!(intent, CaptureIntent::TestPattern) {
-                let cameras = self.start_cameras(origin, resolved.probed.get());
-                let selected = params
-                    .input_id
-                    .as_deref()
-                    .or_else(|| cameras.first().map(|device| device.id.as_str()));
-                let (lost, devices) = self.split_lost(origin, &cameras);
+                let mut cameras = self.start_cameras(origin, resolved.probed.get());
+                let first = cameras.first().map(|device| device.id.clone());
+                let selected = params.input_id.clone().or(first);
+                let (mut lost, devices) = self.split_lost(origin, &cameras);
+                self.keep_waiting(&mut cameras, &mut lost, selected.as_deref());
                 let build = CaptureLegBuild {
                     out_caps: &out_caps,
                     intent,
-                    selected,
+                    selected: selected.as_deref(),
                     overrides: requested,
                     plan: self.plan,
                     video,
@@ -447,7 +460,7 @@ impl Engine {
                 rebind = Some(CaptureRebindCtx::for_start(
                     out_caps.clone(),
                     intent,
-                    selected.map(str::to_string),
+                    selected.clone(),
                     requested.clone(),
                     self.plan,
                     video,
@@ -479,7 +492,7 @@ impl Engine {
             let metrics = Arc::new(Mutex::new(SwitchMetrics::default()));
             attach_switch_metrics(&switch, &metrics)?;
             let initial_active = plan_initial_active(&legs, params.input_id.as_deref(), &degraded);
-            let initial = initial_leg_for_origin(origin, rebind.is_some(), &legs, &initial_active);
+            let initial = self.initial_leg(origin, rebind.is_some(), &legs, &initial_active)?;
             if let Some(ctx) = rebind.as_mut() {
                 ctx.degraded_selected = initial_active
                     .degraded_selected

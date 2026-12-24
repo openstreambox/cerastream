@@ -1069,6 +1069,16 @@ on the black standby picture or in silence and waits for the device, as after an
 other loss. Only a passthrough stream, which has no standby picture, still needs
 its camera.
 
+**The camera on air stays on air.** The camera `input_id` names can be without a
+signal, unplugged or unable to deliver the new mode while another camera is on air.
+The change then keeps the one on air: `applied` means that the new settings run with
+it. The picked camera is in `degraded_inputs`, an `error` event `capture_video_error`
+with `selected: true` names it, and it goes on air by itself once it plays. When the
+one on air does not play in the new graph either, or is itself the picked one, the
+change is taken back (`reverted`). Any other camera that was out stays in
+`degraded_inputs` and can rejoin. A change with no camera on air is as a `start`: the
+test pattern takes the place of a picked camera without a signal.
+
 Rebuild and rollback retain applied bitrate bounds, failover rate policy, A/V
 delay and mix gain, mute and delay for retained legs. Rollback still restores
 the proven picture and its audio bindings. Refused or source-fixed bitrate

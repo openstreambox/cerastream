@@ -18,7 +18,10 @@ the SRT stream alive on a black frame, keeps every lost camera rejoinable, and
 ends the moment any real camera returns.** Everything below is mechanism in
 service of that sentence. A live change that fails keeps to it as well: its rollback
 restores the stream like an automatic rebuild, on black and waiting for the cameras
-that are out. Policy record:
+that are out. Nor does a live change replace the camera on air with a picture of the
+engine's own: while the picked camera cannot play in the new graph, the one on air
+stays there and the picked one comes back by itself; if that one cannot play in it
+either, the change is taken back. Policy record:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 

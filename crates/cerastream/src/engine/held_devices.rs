@@ -35,7 +35,7 @@ use cerastream_ipc::messages::ListDevicesResult;
 use super::capture::{capture_intent_for_device, resolve_input_kind_in_mode, CaptureLegBuild};
 use super::capture_resilience::StartOrigin;
 use super::devices::{capture_video_devices, map_devices_except};
-use super::{Engine, Leg, Session};
+use super::{Engine, Leg, Session, LEG_A, LEG_B, STANDBY_LEG_ID};
 
 /// Whether a capture leg of this kind drives its device through libuvc, and so
 /// releases the v4l2 node for the leg's whole lifetime.
@@ -106,6 +106,13 @@ impl Session {
             .filter_map(|id| ctx.cameras.get(id))
             .cloned()
             .collect()
+    }
+
+    /// The camera on air, one of this box or the one over the network. `None` while a
+    /// picture of the engine's own is.
+    pub(super) fn camera_on_air(&self) -> Option<String> {
+        let own = [LEG_A.0, LEG_B.0, STANDBY_LEG_ID].contains(&self.active.as_str());
+        (!own).then(|| self.active.clone())
     }
 }
 
@@ -258,6 +265,28 @@ impl Engine {
         (lost.into_iter().map(|camera| camera.id).collect(), open)
     }
 
+    /// A change goes on waiting for the cameras its stream was waiting for: those that
+    /// `cameras` does not have join it and `lost`. The `picked` one does not when there is
+    /// no camera on air to stay with: then the new graph needs it at once.
+    pub(super) fn keep_waiting(
+        &self,
+        cameras: &mut Vec<DiscoveredDevice>,
+        lost: &mut Vec<String>,
+        picked: Option<&str>,
+    ) {
+        let inner = self.inner.lock();
+        let needed = picked.filter(|_| inner.on_air_camera.is_none());
+        for camera in &inner.lost_cameras {
+            let known = cameras
+                .iter()
+                .any(|row| row.id == camera.id || renumbered(row, camera));
+            if !known && needed != Some(camera.id.as_str()) {
+                lost.push(camera.id.clone());
+                cameras.push(camera.clone());
+            }
+        }
+    }
+
     /// Shared presence snapshot, before current-signal/capability projection.
     pub(super) fn present_devices(&self) -> Vec<DiscoveredDevice> {
         let present: Vec<DiscoveredDevice> = {
@@ -309,6 +338,16 @@ pub(crate) fn merge_held(
     present
 }
 
+/// Whether `row` is `camera` under a new number.
+fn renumbered(row: &DiscoveredDevice, camera: &DiscoveredDevice) -> bool {
+    row.id != camera.id
+        && same_physical_group(
+            row.physical_group_id.as_deref(),
+            camera.physical_group_id.as_deref(),
+        )
+        && uvc_device_selector(row) == uvc_device_selector(camera)
+}
+
 /// `present` with the cameras in `known` put back. This engine had them open a moment
 /// ago, and discovery lists a camera again only about half a second after its close.
 /// A row that is one of them under a new number is that same camera: it goes, so the
@@ -317,16 +356,7 @@ fn put_back(
     mut present: Vec<DiscoveredDevice>,
     known: &[DiscoveredDevice],
 ) -> Vec<DiscoveredDevice> {
-    present.retain(|row| {
-        !known.iter().any(|camera| {
-            row.id != camera.id
-                && same_physical_group(
-                    row.physical_group_id.as_deref(),
-                    camera.physical_group_id.as_deref(),
-                )
-                && uvc_device_selector(row) == uvc_device_selector(camera)
-        })
-    });
+    present.retain(|row| !known.iter().any(|camera| renumbered(row, camera)));
     let mut cameras = merge_held(present, known);
     cameras.sort_by(|left, right| left.id.cmp(&right.id));
     cameras
