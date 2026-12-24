@@ -76,6 +76,7 @@ impl Engine {
                 source_mode: None,
                 route_id,
                 index: SECONDARY_PAD_INDEX as usize,
+                probe_timeout: REBIND_PROBE_TIMEOUT,
             };
             (job, custody)
         };
@@ -113,13 +114,13 @@ impl Engine {
         #[cfg(test)]
         self.pause_swap_preparation();
         let _probe = custody.next::<op::Probe>("swap-probe")?;
-        let leg =
-            match probe_capture_leg_spec(&spec, REBIND_PROBE_TIMEOUT, Some(&self.kept_capture))? {
-                LegReadiness::Playable => prepare_capture_leg(&spec)?,
-                LegReadiness::Unavailable(cause) => {
-                    return Err(secondary_capture_unavailable(&job.device.id, cause));
-                }
-            };
+        let leg = match probe_capture_leg_spec(&spec, job.probe_timeout, Some(&self.kept_capture))?
+        {
+            LegReadiness::Playable => prepare_capture_leg(&spec)?,
+            LegReadiness::Unavailable(cause) => {
+                return Err(secondary_capture_unavailable(&job.device.id, cause));
+            }
+        };
         Ok(Some(PreparedSecondary { job, leg }))
     }
 

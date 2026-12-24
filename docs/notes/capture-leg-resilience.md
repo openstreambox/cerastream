@@ -1053,7 +1053,9 @@ applies BOTH axes to every NON-selected capture leg at start and at rejoin
 carries it through the unlocked probe into the generation-fenced commit). The
 SELECTED leg's overrides are never touched, so the honest refusal for a camera
 that cannot do what the operator asked survives; its `source_mode` reports the
-session mode as `Native` only if its ladder can reach it, else `Unusable`.
+session mode as `Native` only if its ladder can reach it, else `Unusable`. A 480p
+session is the exception: a compressed USB camera is opened at its smallest
+larger rung with the session's rate (`camera_source_mode`), then `Rescaled`.
 `Leg.source_mode` is `None` for synthetic, network and composition legs. RK3588
 HDMI-RX is judged from queried DV timings, not `SourceSpec` caps.
 

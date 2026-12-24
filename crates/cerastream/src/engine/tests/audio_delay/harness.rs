@@ -340,26 +340,7 @@ pub(super) fn capture(delay: i32, live_delay: Option<u32>) -> Capture {
     sink.set_property("sync", false);
     pipeline.add_many([&mux, &sink]).unwrap();
     mux.link(&sink).unwrap();
-    let video = make("videotestsrc");
-    video.set_property("is-live", true);
-    video.set_property("num-buffers", 120i32);
-    let caps = make("capsfilter");
-    caps.set_property(
-        "caps",
-        "video/x-raw,format=I420,width=320,height=180,framerate=30/1"
-            .parse::<gst::Caps>()
-            .unwrap(),
-    );
-    let encoder = make("x264enc");
-    encoder.set_property("name", "venc_kbps");
-    encoder.set_property_from_str("tune", "zerolatency");
-    encoder.set_property_from_str("speed-preset", "ultrafast");
-    let parser = make("h264parse");
-    let queue = make("queue");
-    pipeline
-        .add_many([&video, &caps, &encoder, &parser, &queue])
-        .unwrap();
-    gst::Element::link_many([&video, &caps, &encoder, &parser, &queue, &mux]).unwrap();
+    add_picture(&pipeline, &mux).set_property("num-buffers", 120i32);
 
     let source = live_source();
     let (change_tx, change_rx) = mpsc::channel();
@@ -435,6 +416,79 @@ pub(super) fn capture(delay: i32, live_delay: Option<u32>) -> Capture {
     );
     pipeline.set_state(gst::State::Null).unwrap();
     probe_capture(&path)
+}
+
+fn add_picture(pipeline: &gst::Pipeline, mux: &gst::Element) -> gst::Element {
+    let video = make("videotestsrc");
+    video.set_property("is-live", true);
+    let caps = make("capsfilter");
+    caps.set_property(
+        "caps",
+        "video/x-raw,format=I420,width=320,height=180,framerate=30/1"
+            .parse::<gst::Caps>()
+            .unwrap(),
+    );
+    let encoder = make("x264enc");
+    encoder.set_property("name", "venc_kbps");
+    encoder.set_property_from_str("tune", "zerolatency");
+    encoder.set_property_from_str("speed-preset", "ultrafast");
+    let parser = make("h264parse");
+    let queue = make("queue");
+    pipeline
+        .add_many([&video, &caps, &encoder, &parser, &queue])
+        .unwrap();
+    gst::Element::link_many([&video, &caps, &encoder, &parser, &queue, mux]).unwrap();
+    video
+}
+
+/// Sound missing between the packets of a microphone behind the real PipeWire hand-over,
+/// which drops what comes too late instead of waiting.
+pub(super) fn missing_microphone_sound(delay: i32, run: Duration) -> Duration {
+    gst::init().unwrap();
+    let pipeline = gst::Pipeline::new();
+    let _stop = PipelineStop(pipeline.clone());
+    let mux = make("mpegtsmux");
+    let sink = make("fakesink");
+    sink.set_property("sync", false);
+    pipeline.add_many([&mux, &sink]).unwrap();
+    mux.link(&sink).unwrap();
+    add_picture(&pipeline, &mux);
+    let _audio = attach_device_audio_with_factory(
+        &pipeline,
+        &mux,
+        DeviceAudioAttach {
+            device_id: "synthetic",
+            device: &ResolvedAudioDevice::new(AudioBackend::Pipewire, "synthetic", "synthetic"),
+            branch: &NetworkAudioBranch {
+                encoder: "opusenc",
+                parser: "opusparse",
+            },
+            delay_ms: delay,
+        },
+        Arc::new(|_| Ok(live_source())),
+    )
+    .unwrap();
+    let (tx, packets) = mpsc::channel();
+    audio_mux_pad(&pipeline).add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let packet = info.buffer().unwrap();
+        if let Some(packet) = packet.pts().zip(packet.duration()) {
+            let _ = tx.send(packet);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    pipeline.set_state(gst::State::Playing).unwrap();
+    std::thread::sleep(run);
+    let packets: Vec<_> = packets.try_iter().collect();
+    let missing = packets
+        .windows(2)
+        .map(|pair| pair[1].0.saturating_sub(pair[0].0 + pair[0].1))
+        .sum::<gst::ClockTime>();
+    let last = packets.last().expect("microphone sound at the mux").0;
+    eprintln!(
+        "audio_delay microphone delay={delay}ms packets={} last={last} missing={missing}",
+        packets.len()
+    );
+    missing.into()
 }
 
 fn probe_capture(path: &Path) -> Capture {
