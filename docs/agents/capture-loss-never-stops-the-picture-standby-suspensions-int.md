@@ -59,7 +59,11 @@ apply.
 `RecoveryLane` (`capture_resilience/recovery_lanes.rs`, keyed on stable identity
 in `CaptureRebindCtx.lanes`). The fifth failure schedules a slow probe 2 s out;
 later failures walk `SLOW_LANE_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000]`
-and repeat at 30 s. Nothing is abandoned for the session any more.
+and repeat at 30 s. Nothing is abandoned for the session any more. A fast probe
+gives the camera 500 ms for its first picture (`REBIND_PROBE_TIMEOUT`), so that
+it cannot hold up the tick. A slow one waits as long as a Start
+(`START_PROBE_TIMEOUT`, 2 s): a camera that needs longer than the short bound
+would otherwise start but never come back.
 
 Three rules keep the slow lane from becoming a livelock, and each is a test:
 
@@ -84,7 +88,13 @@ The operator's intended camera is re-promoted only after `REPROMOTE_DWELL_MS`
 the picture; a further degrade restarts the dwell. Wired into the existing
 three-phase tick (snapshot under `inner`, probe unlocked, commit under a
 session-generation check, F6); the `test_clock` seam is
-`Option<Arc<dyn Fn() -> Instant>>`, `None` in production.
+`Option<Arc<dyn Fn() -> Instant>>`, `None` in production. While the intended
+camera is itself on air nothing is promoted, not even another model that turned
+up on its node after a hub reset. One exception: a second unit of its model
+without a serial number shares its identity, only the input id tells the two
+apart, so the one on the chosen node wins. A different camera promoted on that
+node only stands in: the intent keeps the chosen camera's identity
+(`ActiveIntent.stable_id`), and that camera takes over again where it returns.
 
 ### 3. Internal transitions: the engine replaces its own session, under the operator's lock, on the operator's intent
 
@@ -183,6 +193,11 @@ leg at start and at rejoin: highest advertised rate at a chosen geometry, highes
 geometry no larger than the session's; `Native`/`Retimed`/`Rescaled`/
 `RetimedRescaled`/`Unusable`. The SELECTED leg's overrides are never touched, so
 the honest refusal for a camera that cannot do what the operator asked survives.
+That is about the camera, not its node: another one that turns up under the chosen
+id (`CaptureRebindCtx.chosen_identity`) is opened like a backup, at a mode and
+format of its own. A 480p session is the one exception for the chosen camera: no
+compressed USB camera lists 852x480, so `camera_source_mode` opens it at its
+smallest larger rung that has the session's rate and the leg scales it down.
 `Leg.source_mode` is `None` for synthetic, network and composition legs.
 
 `Session::select_failover_leg` replaces `legs.first()`: `rank_failover_candidates`

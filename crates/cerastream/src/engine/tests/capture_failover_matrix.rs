@@ -34,6 +34,8 @@ use super::composition::CompositionSession;
 use super::intent::standby_only_projection;
 use super::{Engine, Session, SessionMode, STANDBY_LEG_ID};
 
+#[path = "identical_cameras.rs"]
+mod identical_cameras;
 #[path = "capture_failover_progress.rs"]
 mod progress;
 

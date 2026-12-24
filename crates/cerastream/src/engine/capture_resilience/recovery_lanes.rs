@@ -29,6 +29,11 @@ impl RecoveryLane {
         self.next_due.is_none_or(|due| now >= due)
     }
 
+    /// The fast tries are used up: the lane now waits between its tries.
+    pub(crate) fn is_slow(&self) -> bool {
+        self.next_due.is_some()
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }

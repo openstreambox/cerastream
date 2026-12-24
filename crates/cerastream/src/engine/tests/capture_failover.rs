@@ -217,6 +217,112 @@ fn the_selected_leg_keeps_the_exact_session_mode() {
     );
 }
 
+/// The size and rate `device`'s source is asked for in a 480p session.
+fn asked_at_480p(
+    selected: &str,
+    rate: Framerate,
+    device: &DiscoveredDevice,
+) -> (Resolution, Framerate) {
+    let overrides = Overrides {
+        resolution: Some(Resolution::P480),
+        framerate: Some(rate),
+        ..Overrides::default()
+    };
+    let build = leg_build(selected, &overrides);
+    let (resolved, _) = build.per_device(device);
+    let kind = leg_input_kind(
+        &CaptureLegBuild {
+            overrides: &resolved,
+            ..build
+        },
+        device,
+    )
+    .expect("source kind");
+    match kind {
+        InputKind::Mjpeg {
+            resolution: Some(resolution),
+            framerate: Some(framerate),
+            ..
+        }
+        | InputKind::UvcH264 {
+            resolution: Some(resolution),
+            framerate: Some(framerate),
+            ..
+        } => (resolution, framerate),
+        other => panic!("not a compressed camera: {other:?}"),
+    }
+}
+
+/// The 480-line sizes real cameras list are 640, 720, 848 or 864 columns wide,
+/// never the session's 852: asked for that size none of them delivers a picture.
+#[test]
+fn a_480p_session_asks_every_usb_camera_for_a_size_it_has() {
+    let webcam = |media: &str| {
+        DiscoveredDevice::video("webcam", "webcam").with_caps_entries(vec![
+            CapsEntry::new(media).dims(640, 480).framerate("30/1"),
+            CapsEntry::new(media).dims(864, 480).framerate("30/1"),
+            CapsEntry::new(media)
+                .dims(1280, 720)
+                .framerate("60/1")
+                .framerate("30/1"),
+            CapsEntry::new(media).dims(1920, 1080).framerate("30/1"),
+        ])
+    };
+    let stick = DiscoveredDevice::video("stick", "stick").with_caps_entries(vec![
+        CapsEntry::new("image/jpeg")
+            .dims(720, 480)
+            .framerate("60/1"),
+        CapsEntry::new("image/jpeg")
+            .dims(1920, 1080)
+            .framerate("30/1"),
+    ]);
+    for selected in ["webcam", "stick"] {
+        for media in ["image/jpeg", "video/x-h264"] {
+            for rate in [Framerate::F30, Framerate::F60] {
+                assert_eq!(
+                    asked_at_480p(selected, rate, &webcam(media)),
+                    (Resolution::P720, rate),
+                    "{media} webcam at {rate:?}, chosen: {selected}"
+                );
+            }
+        }
+        assert_eq!(
+            asked_at_480p(selected, Framerate::F30, &stick),
+            (Resolution::P1080, Framerate::F30),
+            "stick, chosen: {selected}"
+        );
+    }
+}
+
+/// A chosen camera is never slowed down: without the session's rate at any size
+/// the Start stays refused, and only as a backup it runs at what it has.
+#[test]
+fn a_480p_session_never_slows_its_chosen_camera_down() {
+    let slow = camera("slow", "image/jpeg", Resolution::P1080, "30/1");
+    assert_eq!(
+        asked_at_480p("slow", Framerate::F60, &slow),
+        (Resolution::P480, Framerate::F60)
+    );
+    assert_eq!(
+        asked_at_480p("other", Framerate::F60, &slow),
+        (Resolution::P1080, Framerate::F30)
+    );
+}
+
+/// A camera that does list 852x480 is still opened at exactly that size.
+#[test]
+fn a_480p_session_keeps_an_exact_480p_camera() {
+    let mut entries = camera("exact", "image/jpeg", Resolution::P480, "30/1").caps_entries;
+    entries.extend(camera("exact", "image/jpeg", Resolution::P720, "30/1").caps_entries);
+    let exact = DiscoveredDevice::video("exact", "exact").with_caps_entries(entries);
+    for selected in ["exact", "other"] {
+        assert_eq!(
+            asked_at_480p(selected, Framerate::F30, &exact),
+            (Resolution::P480, Framerate::F30)
+        );
+    }
+}
+
 #[test]
 fn failover_prefers_a_native_backup_over_a_retimed_one() {
     let devices = vec![

@@ -20,8 +20,8 @@ use cerastream_ipc::events::Event;
 
 use super::authority::CutIn;
 use super::capture::{
-    probe_capture_leg_spec, realize_capture_leg_into, CaptureLegBuild, CaptureLegTarget,
-    RealizedCaptureLeg,
+    probe_capture_leg_spec, realize_capture_leg_into, CaptureIntent, CaptureLegBuild,
+    CaptureLegTarget, RealizedCaptureLeg,
 };
 use super::capture_resilience::loss_policy::{
     plan_capture_loss, LossDisposition, LossTrigger, SessionShape,
@@ -69,15 +69,17 @@ pub(super) mod bus_error;
 mod source_change;
 
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
-/// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
-/// supervision-loop tick that probes a returned device stays responsive.
+/// audio `probe_alsa_open`). A returned device's fast tries use a shorter bound so
+/// the supervision-loop tick that probes it stays responsive; its slow-lane tries
+/// are seconds apart and wait this long too, or a camera whose first picture takes
+/// longer than the short bound would start but never come back.
 pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph.
-    Rebind(&'a JobCustody),
+    Rebind(&'a JobCustody, Duration),
 }
 
 /// Test seam: the capture spec a rejoin on this pipeline realizes instead of
@@ -124,6 +126,9 @@ pub(crate) struct CaptureRebindCtx {
     /// The discovery row of each of them. One that is out keeps it here, so a rebuild
     /// can go on waiting for it.
     pub cameras: BTreeMap<String, DiscoveredDevice>,
+    /// The identity of the camera the session mode and input format were chosen
+    /// for. Another camera that takes over its id opens at a mode of its own.
+    pub chosen_identity: Option<String>,
     /// The operator's OWN selection when it degraded at start, so the start
     /// notice can say the stream is holding rather than silently switching.
     pub degraded_selected: Option<String>,
@@ -182,6 +187,7 @@ impl CaptureRebindCtx {
             operator_active: None,
             identities: BTreeMap::new(),
             cameras: BTreeMap::new(),
+            chosen_identity: None,
             degraded_selected: Some(id.to_string()),
             capture_causes,
         }
@@ -336,7 +342,7 @@ impl Engine {
             });
         }
         let rejoin = match probe {
-            CaptureProbe::Rebind(job) => Some(job),
+            CaptureProbe::Rebind(job, _) => Some(job),
             CaptureProbe::Start(_) => None,
         };
         let prepare = rejoin
@@ -365,7 +371,7 @@ impl Engine {
         drop(prepare);
         let (timeout, owner) = match probe {
             CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
-            CaptureProbe::Rebind(_) => (REBIND_PROBE_TIMEOUT, Some(self.kept_capture.as_ref())),
+            CaptureProbe::Rebind(_, timeout) => (timeout, Some(self.kept_capture.as_ref())),
         };
         if let Some(owner) = owner {
             owner.admit()?;
@@ -519,8 +525,8 @@ impl Engine {
     /// probes playable, paced by the per-device recovery lane. Idle/passthrough/
     /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
     ///
-    /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to
-    /// [`REBIND_PROBE_TIMEOUT`] on real GStreamer negotiation, and the facade is
+    /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to its
+    /// job's `probe_timeout` on real GStreamer negotiation, and the facade is
     /// built on short `inner` critical sections — `list-devices`, the watchdog
     /// health read and every IPC control take the same mutex — so probing under it
     /// let one returning device stall all of them, serially, once per rejoin. The
@@ -692,12 +698,21 @@ impl Engine {
                     continue;
                 };
                 let original = build.leg_build();
-                let selected = (original.selected == Some(route_id))
-                    .then_some(device.id.as_str())
-                    .or(original.selected);
-                let source_build = CaptureLegBuild {
-                    selected,
-                    ..original
+                let source_build = if original.selected != Some(route_id) {
+                    original
+                } else if session.is_another_camera(device) {
+                    // The chosen camera's mode and format say nothing about this
+                    // one: like every camera that was not chosen, it uses its own.
+                    CaptureLegBuild {
+                        selected: None,
+                        intent: CaptureIntent::Auto,
+                        ..original
+                    }
+                } else {
+                    CaptureLegBuild {
+                        selected: Some(device.id.as_str()),
+                        ..original
+                    }
                 };
                 let (overrides, source_mode) = source_build.per_device(device);
                 let adjusted_build = CaptureLegBuild {
@@ -708,6 +723,11 @@ impl Engine {
                 let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
+                let slow_lane = session
+                    .rebind
+                    .as_ref()
+                    .and_then(|ctx| ctx.lanes.get(route_id))
+                    .is_some_and(|lane| lane.is_slow());
                 work.push(RebindJob {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
@@ -717,6 +737,11 @@ impl Engine {
                     source_mode,
                     route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),
+                    probe_timeout: if slow_lane {
+                        START_PROBE_TIMEOUT
+                    } else {
+                        REBIND_PROBE_TIMEOUT
+                    },
                 });
             }
         }
@@ -725,6 +750,16 @@ impl Engine {
 }
 
 impl Session {
+    /// Whether `device` is known to be a different camera than the one the
+    /// operator chose. An identity neither side can name proves nothing.
+    fn is_another_camera(&self, device: &DiscoveredDevice) -> bool {
+        let chosen = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.chosen_identity.as_ref());
+        chosen.is_some() && stable_identity(device).is_some_and(|id| Some(&id) != chosen)
+    }
+
     /// Prefer a ranked capture input; fall over to the passive standby leg when
     /// none remains (Todo 7 closes the gap todo 6 deliberately left open — before
     /// standby existed this second tier was `legs.first()`, i.e. synthetic `a`).
@@ -798,6 +833,18 @@ impl Session {
         if self.active == device.id || !intent.matches(&device.id, sid.as_deref()) {
             return false;
         }
+        // The intended camera is on the air, and nothing takes the picture from
+        // it. Away from its own node it still gives way to a second one of the
+        // same model there: the two share an identity, only the node tells them
+        // apart.
+        let on_air = self
+            .rebind
+            .as_ref()
+            .and_then(|ctx| ctx.identities.get(&self.active));
+        let twin = intent.stable_id.is_none() || sid == intent.stable_id;
+        if on_air == Some(&intent.stable_id) && (self.active == intent.id || !twin) {
+            return false;
+        }
         if !self
             .rebind
             .as_ref()
@@ -812,7 +859,8 @@ impl Session {
         if let Some(ctx) = self.rebind.as_mut() {
             ctx.operator_active = Some(ActiveIntent {
                 id: device.id.clone(),
-                stable_id: sid,
+                // A different camera on its node only stands in for it.
+                stable_id: intent.stable_id.or(sid),
             });
         }
         true

@@ -268,7 +268,10 @@ Live audio source switching is implemented and wired end-to-end (Tasks 17–21):
   `ms × 1_000_000` ns. Clamped to
   `AUDIO_DELAY_MAX_MS` (2000 ms). No-op on a graph without an `a_delay`
   element. A live raise leaves an audio gap equal to the difference; lowering
-  drops the difference. Device, silence and embedded network audio use this
+  drops the difference. The queue at the head of the branch holds the maximum
+  plus one second: delayed sound waits there for its picture, and behind a full
+  queue a microphone's bridge drops it. Device, silence and embedded network
+  audio use this
   delay; a late network audio pad and a session rebuild retain the last live
   value. Previously the unsynchronized identity's `ts-offset` moved no audio,
   so an existing nonzero saved delay starts shifting audio with this fix.

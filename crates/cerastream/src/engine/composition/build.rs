@@ -16,7 +16,7 @@ use super::{
     SECONDARY_PIXEL_FORMAT,
 };
 use crate::engine::capture::resolve::active_capture_kind;
-use crate::engine::capture::source_mode::{resolve_source_mode, SourceModeClass};
+use crate::engine::capture::source_mode::{camera_source_mode, SourceModeClass};
 use crate::engine::capture::{
     capture_input_codec_token, resolve_input_kind, CaptureIntent, CaptureLegBuild, CaptureLegTarget,
 };
@@ -197,7 +197,7 @@ fn secondary_source_overrides(
     let Some(media_type) = media_type else {
         return requested.clone();
     };
-    let mode = resolve_source_mode(device, media_type, requested);
+    let mode = camera_source_mode(device, media_type, requested);
     match mode.class {
         SourceModeClass::Unusable => requested.clone(),
         SourceModeClass::Native
