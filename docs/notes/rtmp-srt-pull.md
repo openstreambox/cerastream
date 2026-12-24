@@ -43,3 +43,24 @@ ingest is explicitly out of scope: `InputKind::RtmpLocalhost` stays on `rtmpsrc`
 This note exists only so a future maintainer weighing "why are there two ingest
 legs?" finds the unification idea, its trade-off, and the deliberate decision to
 keep RTMP on `rtmpsrc` for now.
+
+## While the SRT publisher is away
+
+The gateway refuses a read of a path nobody publishes at once, and `srtsrc` with
+`auto-reconnect` dials again at once: 60 to 90 refused dials a second on an RK3588,
+each a full handshake, a socket and two journal lines. The element has no property
+for a pause. `engine/network/srt_retry.rs` therefore holds its streaming thread in
+the bus sync handler, on the warning it posts before every dial, until 200 ms have
+passed since the previous one. The first dial after a connection that lasted longer
+than that goes out at once. A publisher that returns during a pause is found at its
+end, and a stop waits for it too, so each can take up to 200 ms longer than without
+the pause. `engine/tests/network_srt_retry.rs` checks the dial rate, the return and
+the stop against a listener that refuses.
+
+This bounds the wait for the next dial only. How soon the picture is back also
+depends on what supervises the stream. A supervisor that stops a session because its
+input is gone takes the retry away with it, and a new session takes seconds where
+the retry needs a fraction of one. It has to leave the engine more time than a
+camera usually needs to come back. Without the pause this could stay hidden: the
+flood of refusals can make the gateway's log useless as evidence of an absent
+publisher.

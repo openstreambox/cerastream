@@ -27,6 +27,7 @@ use super::probe::{network_input_codec_token, NetworkCodecCell};
 use super::AUDIO_DELAY_ELEMENT;
 mod declared;
 mod pads;
+mod srt_retry;
 
 type PadLinker =
     dyn Fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError> + Send + Sync;
@@ -479,6 +480,9 @@ pub(super) fn splice_network_leg_with(
             .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
     }
     link(&source, &demux)?;
+    if matches!(kind, InputKind::SrtIngest { .. }) {
+        srt_retry::pace(pipeline);
+    }
 
     // SRT ingest demuxes through `decodebin`, whose pad-added exposes DECODED (raw)
     // pads — the encoded media type is invisible there. Capture it PRE-DECODE via

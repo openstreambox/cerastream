@@ -233,6 +233,8 @@ mod capture_default_geometry;
 mod live_apply_camera_return;
 #[path = "network_default_geometry.rs"]
 mod network_default_geometry;
+#[path = "network_srt_retry.rs"]
+mod network_srt_retry;
 #[path = "passthrough_probe.rs"]
 mod passthrough_probe;
 #[path = "passthrough_start.rs"]
