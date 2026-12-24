@@ -27,6 +27,7 @@ use cerastream_ipc::messages::{clamp_audio_delay_ms_signed, AudioConfig};
 
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
+mod delay_queue;
 #[cfg(test)]
 #[path = "audio/drift_tests.rs"]
 mod drift_tests;
@@ -626,7 +627,7 @@ pub(super) fn build_program_audio_tail_named(
     level_name: &str,
     delay_name: &str,
 ) -> Result<gst::Pad, EngineError> {
-    let queue = make("queue")?;
+    let queue = delay_queue::make_delay_queue()?;
     let level = make_program_level()?;
     level
         .set_property_checked("name", level_name)

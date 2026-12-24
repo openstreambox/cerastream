@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use cerastream_core::config::{AudioBackend, Config};
 use cerastream_hal::HardwareKind;
+use cerastream_ipc::constants::AUDIO_DELAY_MAX_MS;
 use cerastream_ipc::engine::EngineControl;
 use cerastream_ipc::messages::{
     ChangeConfigParams, ConfigChangePhase, ReloadAudioConfig, ReloadConfigParams, ReloadLive,
@@ -233,6 +234,14 @@ fn audio_delay_muxed_packets_and_decoded_ticks_follow_signed_start() {
         assert!((shift - expected).abs() <= 40.0, "{shift}ms");
         assert_eq!(changed.video_packets, zero.video_packets);
     }
+}
+
+#[test]
+fn audio_delay_at_its_limit_keeps_the_microphone_whole() {
+    let limit = i32::try_from(AUDIO_DELAY_MAX_MS).unwrap();
+    let missing = missing_microphone_sound(limit, Duration::from_secs(8));
+    // A busy test machine alone can cost some tenths of a second.
+    assert!(missing < Duration::from_millis(1500), "{missing:?} missing");
 }
 
 #[test]
