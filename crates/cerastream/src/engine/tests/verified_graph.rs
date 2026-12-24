@@ -343,29 +343,73 @@ async fn change_config_rolls_back_with_confirmed_as_binding_not_unconfirmed_bs()
         engine.known_good.lock().confirm(confirmed);
         miss.store(true, Ordering::Release);
         let reply = peer.call("change-config", json!({"framerate": 30})).await;
+        assert_eq!(reply["result"]["phase"], "reverted", "{reply}");
         if recycled {
-            assert_eq!(reply["result"]["phase"], "rollback_failed", "{reply}");
-            assert!(
-                reply["result"]["reason"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("rollback: invalid params: mic-route-proof-unavailable"),
-                "{reply}"
-            );
             assert_eq!(
                 &*targets.lock(),
                 &["hw:4,0"; 5],
                 "B's still-valid binding must not reopen recycled A"
             );
+            let sound = engine.inner.lock().session.as_ref().unwrap().audio.clone();
+            assert_eq!(sound.unwrap().lock().active_id(), "silence");
         } else {
-            assert_eq!(reply["result"]["phase"], "reverted", "{reply}");
             assert_eq!(
                 &*targets.lock(),
                 &["hw:4,0", "hw:4,0", target, target, target, "hw:4,0", "hw:4,0"]
             );
-            stop(&mut peer).await;
         }
+        stop(&mut peer).await;
     }
+}
+
+/// The microphone is out while a change runs: the rollback keeps the stream, in silence,
+/// and the sound is back by itself once the microphone is.
+#[tokio::test]
+async fn a_microphone_that_was_out_during_a_change_is_heard_again() {
+    let fixture = Fixture::new();
+    let (engine, output) = test_engine(&fixture, AudioBackend::Alsa);
+    let out = Arc::new(AtomicBool::new(false));
+    let unplugged = Arc::clone(&out);
+    fixture.open_with(&engine, move |_| {
+        if unplugged.load(Ordering::Acquire) {
+            return Err(EngineError::Internal("fixture-microphone-out".into()));
+        }
+        Ok(tone())
+    });
+    let engine = Arc::new(engine);
+    let server = Server::new(engine.clone());
+    let mut peer = Peer::connect(&server).await;
+    let audio = json!({"device":"hw:CARD=Mic4","codec":"opus"});
+    started(&launch(&mut peer, audio, FIRST).await);
+    timeout(Duration::from_secs(3), async {
+        while engine.known_good_confirmed().is_none() {
+            output.0.notified().await;
+            engine.known_good_tick();
+        }
+    })
+    .await
+    .expect("the stream proves itself");
+    let heard = || {
+        let sound = engine.inner.lock().session.as_ref().unwrap().audio.clone();
+        let id = sound.unwrap().lock().active_id();
+        id
+    };
+    assert_eq!(heard(), "hw:CARD=Mic4");
+
+    out.store(true, Ordering::Release);
+    let reply = peer.call("change-config", json!({"framerate": 30})).await;
+    assert_eq!(reply["result"]["phase"], "reverted", "{reply}");
+    assert_eq!(heard(), "silence");
+
+    out.store(false, Ordering::Release);
+    timeout(Duration::from_secs(20), async {
+        while heard() != "hw:CARD=Mic4" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the sound comes back");
+    stop(&mut peer).await;
 }
 
 #[tokio::test]

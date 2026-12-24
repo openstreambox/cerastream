@@ -45,7 +45,9 @@ Each guarded source rechecks the bound attachment, including the USB address
 generation, and does not perform ordinary reprobe. A reused roster key
 cannot replace the verified serial. Rebind can reopen only a local route
 in the launch binding, and rollback carries the binding from the same
-known-good record as the configuration. Quiet and embedded audio require
+known-good record as the configuration. A bound microphone that is out, or
+whose card was replaced, is silence after a rollback; no other one is opened
+in its place. Quiet and embedded audio require
 no local proof. The graph owner retains every guarded READY transition;
 an unfinished release fences retry and meter reacquisition, including
 when graph assembly fails before there is a session. An internal transition

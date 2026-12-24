@@ -66,6 +66,7 @@ async fn slice1_a_rebuild_claim_refuses_a_stop_that_cuts_in_without_starting() {
         .start_locked(
             race_start_params(),
             crate::engine::capture_resilience::StartOrigin::Operator,
+            crate::engine::lifecycle::Launch::Apply,
             None,
         )
         .await;

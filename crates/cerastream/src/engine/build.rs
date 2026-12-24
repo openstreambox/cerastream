@@ -408,7 +408,7 @@ impl Engine {
                     ),
                 }
             } else if !matches!(intent, CaptureIntent::TestPattern) {
-                let cameras = self.start_cameras(resolved.probed.get());
+                let cameras = self.start_cameras(origin, resolved.probed.get());
                 let selected = params
                     .input_id
                     .as_deref()
@@ -440,7 +440,7 @@ impl Engine {
                 if let Some(kind) = active_capture_kind(&build, &devices, &degraded) {
                     *input_codec.lock() = capture_input_codec_token(&kind);
                 }
-                if let Some(id) = lost {
+                for id in lost {
                     capture_targets.insert(id.clone(), CaptureLegTarget::Switch(switch.clone()));
                     degraded.push(id);
                 }

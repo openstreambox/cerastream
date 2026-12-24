@@ -16,7 +16,9 @@ The operator-visible contract is now one sentence: **an operator start with zero
 playable cameras still fails typed; a mid-stream loss of every real camera keeps
 the SRT stream alive on a black frame, keeps every lost camera rejoinable, and
 ends the moment any real camera returns.** Everything below is mechanism in
-service of that sentence. Policy record:
+service of that sentence. A live change that fails keeps to it as well: its rollback
+restores the stream like an automatic rebuild, on black and waiting for the cameras
+that are out. Policy record:
 [`capture-leg-resilience.md` §9 to §12](../notes/capture-leg-resilience.md#9-standby--the-last-camera-never-stops-the-picture).
 Wire contract: schema `0.21.0`, carried by bindings `2026.9.11` (published 2026-09-23).
 

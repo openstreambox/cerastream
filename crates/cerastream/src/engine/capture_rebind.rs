@@ -121,6 +121,9 @@ pub(crate) struct CaptureRebindCtx {
     /// Reboot-stable identity per capture leg id, so a degraded id's remembered
     /// identity resolves a renumbered return.
     pub identities: BTreeMap<String, Option<String>>,
+    /// The discovery row of each of them. One that is out keeps it here, so a rebuild
+    /// can go on waiting for it.
+    pub cameras: BTreeMap<String, DiscoveredDevice>,
     /// The operator's OWN selection when it degraded at start, so the start
     /// notice can say the stream is holding rather than silently switching.
     pub degraded_selected: Option<String>,
@@ -178,6 +181,7 @@ impl CaptureRebindCtx {
             test_clock: None,
             operator_active: None,
             identities: BTreeMap::new(),
+            cameras: BTreeMap::new(),
             degraded_selected: Some(id.to_string()),
             capture_causes,
         }

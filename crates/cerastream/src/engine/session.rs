@@ -308,7 +308,7 @@ impl Engine {
         bound_audio: Option<Arc<BoundAudio>>,
         safety: super::audio::AudioSafety,
     ) -> Result<Session, EngineError> {
-        let capture = self.selected_capture_device(params);
+        let capture = self.selected_capture_device(params, origin);
         let mut resolved = resolve_session_encode_with_audio_backend(
             self.platform,
             params,
@@ -486,7 +486,7 @@ impl Engine {
             return None;
         }
         let device = self
-            .selected_capture_device(params)
+            .selected_capture_device(params, StartOrigin::Operator)
             .filter(|device| params.input_id.as_ref().is_none_or(|id| *id == device.id))?;
         let kind = resolve_input_kind_in_mode(
             resolved.intent,
@@ -501,8 +501,12 @@ impl Engine {
 
     /// The capture device a Start selects: its `input_id`, else the first
     /// discovered one.
-    fn selected_capture_device(&self, params: &StartParams) -> Option<DiscoveredDevice> {
-        let devices = self.start_cameras(None);
+    fn selected_capture_device(
+        &self,
+        params: &StartParams,
+        origin: StartOrigin,
+    ) -> Option<DiscoveredDevice> {
+        let devices = self.start_cameras(origin, None);
         params
             .input_id
             .as_deref()
@@ -517,7 +521,7 @@ impl Engine {
         &self,
         params: &StartParams,
     ) -> Result<Option<Resolution>, EngineError> {
-        let capture = self.selected_capture_device(params);
+        let capture = self.selected_capture_device(params, StartOrigin::Operator);
         default_resolution(
             self.platform,
             capture_intent_from_pipeline(&params.pipeline)?,

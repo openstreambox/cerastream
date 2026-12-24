@@ -95,6 +95,18 @@ impl Session {
             .cloned()
             .collect()
     }
+
+    /// The cameras this session lost and waits for.
+    pub(super) fn lost_cameras(&self) -> Vec<DiscoveredDevice> {
+        let Some(ctx) = self.rebind.as_ref() else {
+            return Vec::new();
+        };
+        self.degraded_inputs
+            .iter()
+            .filter_map(|id| ctx.cameras.get(id))
+            .cloned()
+            .collect()
+    }
 }
 
 impl Engine {
@@ -201,40 +213,49 @@ impl Engine {
     /// The cameras a Start builds its legs from, in discovery's order: [`Self::build_cameras`],
     /// plus the camera this Start's own GOP probe just opened and closed, or, when a
     /// suspended passthrough stream is rebuilt, the one it lost. Only opening that
-    /// one again can tell whether it is still there.
-    pub(super) fn start_cameras(&self, probed: Option<&DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    /// one again can tell whether it is still there. A rebuild that goes on without
+    /// the cameras its stream was waiting for keeps those too.
+    pub(super) fn start_cameras(
+        &self,
+        origin: StartOrigin,
+        probed: Option<&DiscoveredDevice>,
+    ) -> Vec<DiscoveredDevice> {
         let present = self.build_cameras();
-        let suspended = {
+        let known: Vec<DiscoveredDevice> = {
             let inner = self.inner.lock();
-            let camera = inner.intent.suspended_camera.as_deref().cloned();
+            let suspended = inner.intent.suspended_camera.as_deref();
             // A new Start knows nothing of a camera that an ended stream had lost.
-            camera.filter(|_| inner.change_in_flight)
+            let one = probed.or(suspended.filter(|_| inner.change_in_flight));
+            let waiting = (origin == StartOrigin::Internal).then_some(&inner.lost_cameras);
+            one.into_iter()
+                .chain(waiting.into_iter().flatten())
+                .cloned()
+                .collect()
         };
-        let known = probed.cloned().or(suspended);
-        put_back(present, known.as_slice())
+        put_back(present, &known)
     }
 
-    /// `cameras` as the ID of the lost one and the ones to open. The camera whose loss
-    /// suspended passthrough is not opened before discovery lists it: the stream that
-    /// stands in starts with it degraded, and the ordinary rejoin brings it back.
+    /// `cameras` as the IDs of the lost ones and the ones to open. A camera whose loss
+    /// suspended passthrough, or that the stream was waiting for, is not opened before
+    /// discovery lists it: the stream that stands in starts with it degraded, and the
+    /// ordinary rejoin brings it back.
     pub(super) fn split_lost(
         &self,
         origin: StartOrigin,
         cameras: &[DiscoveredDevice],
-    ) -> (Option<String>, Vec<DiscoveredDevice>) {
-        let suspended = {
+    ) -> (Vec<String>, Vec<DiscoveredDevice>) {
+        let mut waiting: Vec<String> = Vec::new();
+        if origin == StartOrigin::Internal {
             let inner = self.inner.lock();
-            let camera = inner.intent.suspended_camera.as_ref();
-            camera.map(|camera| camera.id.clone())
-        };
-        let lost = cameras
+            let suspended = inner.intent.suspended_camera.as_deref();
+            let lost = suspended.into_iter().chain(&inner.lost_cameras);
+            waiting.extend(lost.map(|camera| camera.id.clone()));
+        }
+        let (lost, open): (Vec<_>, Vec<_>) = cameras
             .iter()
-            .filter(|_| origin == StartOrigin::Internal)
-            .find(|camera| Some(&camera.id) == suspended.as_ref() && !self.still_committed(camera))
-            .map(|camera| camera.id.clone());
-        let mut open = cameras.to_vec();
-        open.retain(|camera| Some(&camera.id) != lost.as_ref());
-        (lost, open)
+            .cloned()
+            .partition(|camera| waiting.contains(&camera.id) && !self.still_committed(camera));
+        (lost.into_iter().map(|camera| camera.id).collect(), open)
     }
 
     /// Shared presence snapshot, before current-signal/capability projection.

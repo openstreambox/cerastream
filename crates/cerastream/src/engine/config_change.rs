@@ -78,11 +78,13 @@ use super::audio_mix::rebind::copy_bindings;
 use super::capture::{
     network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
 };
+use super::capture_resilience::StartOrigin;
 use super::change_policy::{
     merge_delta, ChangeDeadlines, REASON_GATE_TIMEOUT, REASON_NO_KNOWN_GOOD,
     REASON_SESSION_VANISHED,
 };
 use super::devices::CaptureFamily;
+use super::lifecycle::Launch;
 use super::session::resolve_session_encode;
 use super::stop_ledger::verdict::Terminal;
 use super::teardown::TeardownTimeout;
@@ -164,6 +166,7 @@ impl Drop for ChangeClaim {
         terminal::release_change(&self.bus, &mut inner, attempt);
         inner.change_in_flight = false;
         inner.rebuild_cameras = Vec::new();
+        inner.lost_cameras = Vec::new();
         super::authority::publish_authority(&self.bus, &inner);
     }
 }
@@ -263,7 +266,15 @@ impl Engine {
         terminal::reach_claimed(self).await;
         let mut cameras = self.present_devices();
         cameras.retain(|device| device.kind == DeviceKind::Video);
-        self.inner.lock().rebuild_cameras = cameras;
+        {
+            let mut inner = self.inner.lock();
+            inner.lost_cameras = inner
+                .session
+                .as_ref()
+                .map(Session::lost_cameras)
+                .unwrap_or_default();
+            inner.rebuild_cameras = cameras;
+        }
 
         let merged = merge_delta(&base, &delta);
         let projection = super::intent::project(
@@ -451,7 +462,13 @@ impl Engine {
         }
         let binding = self.inner.lock().intent.bound_audio.clone();
         match self
-            .start_and_gate(attempt_id, &projection, binding.clone(), deadlines)
+            .start_and_gate(
+                attempt_id,
+                &projection,
+                StartOrigin::Operator,
+                binding.clone(),
+                deadlines,
+            )
             .await
         {
             Ok(()) => {
@@ -508,7 +525,9 @@ impl Engine {
 
     /// The single rollback attempt. Never a loop: if the restore also fails the
     /// engine goes Idle and reports it, because a stopped stream the operator can
-    /// see is better than an unbounded fight for the capture device.
+    /// see is better than an unbounded fight for the capture device. A camera or
+    /// microphone that is out does not fail it: the stream was on air, so the old
+    /// graph waits for it on air, as after any other loss (`StartOrigin::Internal`).
     async fn rollback(
         &self,
         attempt_id: &str,
@@ -578,6 +597,7 @@ impl Engine {
             .start_and_gate(
                 attempt_id,
                 &good.params,
+                StartOrigin::Internal,
                 good.bound_audio.clone(),
                 deadlines,
             )
@@ -836,6 +856,7 @@ impl Engine {
         &self,
         attempt: &str,
         params: &StartParams,
+        origin: StartOrigin,
         binding: Option<Arc<super::mic_routes::BoundAudio>>,
         deadlines: ChangeDeadlines,
     ) -> Result<(), String> {
@@ -846,13 +867,9 @@ impl Engine {
                 return (io.start)(self, params);
             }
         }
-        self.start_locked(
-            params.clone(),
-            super::capture_resilience::StartOrigin::Operator,
-            binding,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        self.start_locked(params.clone(), origin, Launch::Apply, binding)
+            .await
+            .map_err(|e| e.to_string())?;
         self.await_gate(attempt, deadlines).await
     }
 
