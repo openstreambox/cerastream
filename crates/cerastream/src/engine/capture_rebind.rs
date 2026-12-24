@@ -69,15 +69,17 @@ pub(super) mod bus_error;
 mod source_change;
 
 /// The pre-flight probe bound at start (the full negotiation budget, matching the
-/// audio `probe_alsa_open`); the mid-stream rebind uses a shorter bound so the
-/// supervision-loop tick that probes a returned device stays responsive.
+/// audio `probe_alsa_open`). A returned device's fast tries use a shorter bound so
+/// the supervision-loop tick that probes it stays responsive; its slow-lane tries
+/// are seconds apart and wait this long too, or a camera whose first picture takes
+/// longer than the short bound would start but never come back.
 pub(super) const START_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub(super) enum CaptureProbe<'a> {
     Start(Option<&'a CaptureRelease>),
     /// A rejoin: every native step is admitted afresh on the job's graph.
-    Rebind(&'a JobCustody),
+    Rebind(&'a JobCustody, Duration),
 }
 
 /// Test seam: the capture spec a rejoin on this pipeline realizes instead of
@@ -332,7 +334,7 @@ impl Engine {
             });
         }
         let rejoin = match probe {
-            CaptureProbe::Rebind(job) => Some(job),
+            CaptureProbe::Rebind(job, _) => Some(job),
             CaptureProbe::Start(_) => None,
         };
         let prepare = rejoin
@@ -361,7 +363,7 @@ impl Engine {
         drop(prepare);
         let (timeout, owner) = match probe {
             CaptureProbe::Start(owner) => (START_PROBE_TIMEOUT, owner),
-            CaptureProbe::Rebind(_) => (REBIND_PROBE_TIMEOUT, Some(self.kept_capture.as_ref())),
+            CaptureProbe::Rebind(_, timeout) => (timeout, Some(self.kept_capture.as_ref())),
         };
         if let Some(owner) = owner {
             owner.admit()?;
@@ -515,8 +517,8 @@ impl Engine {
     /// probes playable, paced by the per-device recovery lane. Idle/passthrough/
     /// test-pattern sessions (no rebind context) are a no-op. Driven from `run.rs`.
     ///
-    /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to
-    /// [`REBIND_PROBE_TIMEOUT`] on real GStreamer negotiation, and the facade is
+    /// The lock is held for the DECISIONS only. Each rejoin's probe waits up to its
+    /// job's `probe_timeout` on real GStreamer negotiation, and the facade is
     /// built on short `inner` critical sections — `list-devices`, the watchdog
     /// health read and every IPC control take the same mutex — so probing under it
     /// let one returning device stall all of them, serially, once per rejoin. The
@@ -704,6 +706,11 @@ impl Engine {
                 let Some(target) = session.capture_targets.get(route_id).cloned() else {
                     continue;
                 };
+                let slow_lane = session
+                    .rebind
+                    .as_ref()
+                    .and_then(|ctx| ctx.lanes.get(route_id))
+                    .is_some_and(|lane| lane.is_slow());
                 work.push(RebindJob {
                     session_id: session.session_id.clone(),
                     device: device.clone(),
@@ -713,6 +720,11 @@ impl Engine {
                     source_mode,
                     route_id: route_id.to_string(),
                     index: session.legs.len() + work.len(),
+                    probe_timeout: if slow_lane {
+                        START_PROBE_TIMEOUT
+                    } else {
+                        REBIND_PROBE_TIMEOUT
+                    },
                 });
             }
         }

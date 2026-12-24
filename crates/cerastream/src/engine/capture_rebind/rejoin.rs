@@ -51,7 +51,7 @@ impl Engine {
             &job.build.leg_build(),
             &job.device,
             job.index,
-            CaptureProbe::Rebind(custody),
+            CaptureProbe::Rebind(custody, job.probe_timeout),
         );
         {
             let mut inner = self.inner.lock();
@@ -268,6 +268,7 @@ pub(super) struct RebindJob {
     pub(super) source_mode: Option<crate::engine::capture::source_mode::SourceMode>,
     pub(super) route_id: String,
     pub(super) index: usize,
+    pub(super) probe_timeout: Duration,
 }
 
 /// Undo a leg realized for a session that is no longer live: back to NULL, its

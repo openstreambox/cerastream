@@ -57,7 +57,11 @@ apply.
 `RecoveryLane` (`capture_resilience/recovery_lanes.rs`, keyed on stable identity
 in `CaptureRebindCtx.lanes`). The fifth failure schedules a slow probe 2 s out;
 later failures walk `SLOW_LANE_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000]`
-and repeat at 30 s. Nothing is abandoned for the session any more.
+and repeat at 30 s. Nothing is abandoned for the session any more. A fast probe
+gives the camera 500 ms for its first picture (`REBIND_PROBE_TIMEOUT`), so that
+it cannot hold up the tick. A slow one waits as long as a Start
+(`START_PROBE_TIMEOUT`, 2 s): a camera that needs longer than the short bound
+would otherwise start but never come back.
 
 Three rules keep the slow lane from becoming a livelock, and each is a test:
 
