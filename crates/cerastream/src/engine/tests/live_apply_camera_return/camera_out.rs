@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::engine::composition::CompositionSession;
+use crate::engine::composition_suspend::RESUME_STABLE_DWELL_MS;
 use crate::engine::{SessionMode, LEG_A, STANDBY_LEG_ID};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
@@ -24,9 +25,10 @@ pub(super) async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 }
 
 /// The camera's own source reports a read error, as it does when the cable goes, and
-/// `stand_in` takes its place.
+/// `stand_in` takes its place. This ends once the camera is closed: discovery does not
+/// list it again before that.
 pub(super) async fn lose(engine: &Engine, id: &str, stand_in: &str) {
-    {
+    let old_leg = {
         let inner = engine.inner.lock();
         let session = inner.session.as_ref().unwrap();
         let leg = session.legs.iter().find(|leg| leg.id == id).unwrap();
@@ -34,10 +36,12 @@ pub(super) async fn lose(engine: &Engine, id: &str, stand_in: &str) {
             .src(&leg.elements[0])
             .build();
         session.pipeline.bus().unwrap().post(error).unwrap();
-    }
+        leg.elements.clone()
+    };
     until("the picture without the camera", || {
         waiting(engine)
             .is_some_and(|(on_air, out)| on_air == stand_in && out.iter().any(|it| it == id))
+            && old_leg.iter().all(|element| element.parent().is_none())
     })
     .await;
 }
@@ -307,13 +311,15 @@ async fn refused_without_the_main_camera(engine: &Engine, opened: &Opened) {
 }
 
 /// Nothing that needs the main camera can start while it is out, the old picture in picture
-/// included. So the Apply is refused before the teardown, and runs once the camera is back.
+/// included. So the Apply is refused before the teardown, and runs once the camera is back in
+/// the stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_without_the_main_camera_leaves_the_other_one_on_air() {
     let fixture = Fixture::new();
     let (engine, opened) = main_camera_out(&fixture).await;
     refused_without_the_main_camera(&engine, &opened).await;
     list(&engine, "rear");
+    both_run(&engine, "front").await;
     let applied = apply_720p(&engine).await;
     assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
     engine.stop(None).await.expect("the stream stops");
@@ -345,6 +351,102 @@ async fn an_apply_without_both_cameras_leaves_the_standby_picture_on_air() {
     lose(&engine, "front", STANDBY_LEG_ID).await;
     refused_without_the_main_camera(&engine, &opened).await;
     comes_back(&engine, "front", "1920x1080", &["front"]).await;
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// The change the engine makes to the stream by itself.
+fn asked_for(engine: &Engine) -> Option<(TransitionKind, StartParams)> {
+    engine.composition_suspend_tick();
+    let inner = engine.inner.lock();
+    let pending = inner.intent.pending.as_ref()?;
+    Some((pending.kind, pending.projection.clone()))
+}
+
+/// Every camera that is back has run for 3 s.
+fn proved_itself(engine: &Engine) {
+    let mut inner = engine.inner.lock();
+    let ctx = inner.session.as_mut().unwrap().rebind.as_mut().unwrap();
+    for since in ctx.committed_at.values_mut() {
+        *since = ago(RESUME_STABLE_DWELL_MS);
+    }
+}
+
+/// Both cameras run in the stream, `shown` on air.
+async fn both_run(engine: &Engine, shown: &str) {
+    until("both cameras run in the stream", || {
+        tokio::task::block_in_place(|| engine.capture_rebind_tick());
+        on_air(engine).is_some_and(|(active, _, mut cameras)| {
+            cameras.sort();
+            active == shown && cameras == ["front", "rear"]
+        })
+    })
+    .await;
+}
+
+/// The engine goes back to the picture in picture once both cameras have run for 3 s.
+fn resumes(engine: &Engine) {
+    assert_eq!(
+        asked_for(engine),
+        None,
+        "not before they have proved themselves"
+    );
+    proved_itself(engine);
+    let (kind, picture) = asked_for(engine).expect("the picture in picture is asked for");
+    assert_eq!(kind, TransitionKind::Resume);
+    assert_eq!(picture.input_id.as_deref(), Some("rear"));
+    assert!(picture.composition.is_some());
+}
+
+/// The unplugged main camera is plugged in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picture_in_picture_comes_back_with_its_main_camera() {
+    let fixture = Fixture::new();
+    let (engine, _) = main_camera_out(&fixture).await;
+    list(&engine, "rear");
+    both_run(&engine, "front").await;
+    resumes(&engine);
+    engine.stop(None).await.expect("the stream stops");
+}
+
+/// A loose cable or an HDMI camera that changes its mode: the picture is gone for a little
+/// more than 2 s, and back by the time the engine has gone over to the other camera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picture_in_picture_comes_back_after_a_short_gap() {
+    for stays_listed in [false, true] {
+        let fixture = Fixture::new();
+        let cameras = ["front", "rear"];
+        let (engine, _) =
+            streaming_listed(&fixture, &cameras, Some("rear"), &[], stays_listed).await;
+        lose(&engine, "rear", "front").await;
+        as_picture_in_picture(&engine);
+        if !stays_listed {
+            list(&engine, "rear");
+        }
+        let engine = Arc::new(engine);
+        suspend(&engine).await;
+        both_run(&engine, "front").await;
+        resumes(&engine);
+        engine.stop(None).await.expect("the stream stops");
+    }
+}
+
+/// Both cameras went, as on one hub, for longer than the engine waits. The main one is back
+/// first: the picture in picture needs the other one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picture_in_picture_comes_back_after_both_cameras_went() {
+    let fixture = Fixture::new();
+    let (engine, _) = streaming(&fixture, &["front", "rear"], Some("rear"), &[]).await;
+    lose(&engine, "rear", "front").await;
+    lose(&engine, "front", STANDBY_LEG_ID).await;
+    as_picture_in_picture(&engine);
+    let engine = Arc::new(engine);
+    suspend(&engine).await;
+    comes_back(&engine, "rear", "1920x1080", &["rear"]).await;
+    proved_itself(&engine);
+    assert_eq!(asked_for(&engine), None, "one camera is still out");
+    list(&engine, "front");
+    both_run(&engine, "rear").await;
+    resumes(&engine);
     engine.stop(None).await.expect("the stream stops");
 }
 

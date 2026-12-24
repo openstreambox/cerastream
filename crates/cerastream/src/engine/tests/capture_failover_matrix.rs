@@ -399,7 +399,8 @@ impl Matrix {
         self.engine
             .internal_transition_tick(&tokio::runtime::Handle::current());
         self.await_transition().await;
-        self.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &[]);
+        // Both cameras are out, and the stream that stands in waits for both.
+        self.checkpoint(CaptureState::Standby, STANDBY_LEG_ID, &["a-cam", "b-cam"]);
     }
 }
 

@@ -967,12 +967,16 @@ within `COMPOSITION_SUSPEND_GRACE_MS` (2000 ms, read from
 `mark_down`'s one net-new piece of state), `composition_suspend.rs` requests
 an internal `Suspend`: a switching transcode session on the secondary alone,
 full-frame. Capture status reports `suspension.kind = composition_primary_absent`
-with `since_ms` and `resume_attempts`.
+with `since_ms` and `resume_attempts`. That session goes on waiting for the cameras
+the composition had lost: a USB primary, which discovery stops listing, is a degraded
+input of it and comes back by the ordinary rejoin.
 
 The primary's identity for resume purposes is `IntentState.intended.input_id`, the
 operator's explicit primary at composition start. When that device is committed
-and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell), `Resume` requests
-the original composition. A resume that fails takes the safe harbor and is
+and stable for `RESUME_STABLE_DWELL_MS` (§10's 3000 ms dwell) and the secondary runs
+under its own ID, `Resume` requests the original composition. A primary that was back
+before the suspended session was built is an ordinary leg of it, and its dwell counts
+from that session's commit. A resume that fails takes the safe harbor and is
 followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice is
 published and the session stays suspended on the secondary. A primary the operator
 never named (auto-resolved) can be suspended but not resumed; that is recorded as

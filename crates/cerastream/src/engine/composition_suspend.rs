@@ -30,14 +30,19 @@
 //! `IntentState.intended.input_id` — the operator's explicit primary
 //! selection at composition start. `intended` is untouched by internal
 //! transitions, so it survives the session swap the Suspend/Resume
-//! transitions perform; once the projection has rebuilt into an ordinary
-//! switching session, the primary device is just one more discovered leg
-//! among the session's backups (`splice_capture_legs` already splices every
-//! present device), and its `CaptureRebindCtx.committed_at` entry is this
-//! module's only "has it proven itself" signal — the SAME clock the ordinary
-//! re-promotion dwell reads.
+//! transitions perform. In the suspended session the primary is an ordinary
+//! leg if discovery lists it by then. If not, it is a camera that session
+//! waits for: the transition hands over those the composition had lost
+//! (`Inner::lost_cameras`), and the ordinary rejoin takes them back. Its
+//! `CaptureRebindCtx.committed_at` entry is this module's only "has it proven
+//! itself" signal — the SAME clock the ordinary re-promotion dwell reads. A
+//! rejoin starts that clock; `Inner::begin_resume_dwell` does for a primary
+//! that was back before the suspended session was built. A resume waits for a
+//! secondary that is out, or back under another ID: the composition cannot
+//! start without it.
 //!
-//! An Apply that still picks the primary is refused while that one is out.
+//! An Apply that still picks the primary is refused while that one is out,
+//! that is, until it is back in the stream and not only listed.
 
 use std::time::{Duration, Instant};
 
@@ -68,7 +73,7 @@ pub(super) const MAX_RESUME_ATTEMPTS: u32 = 3;
 enum SuspendDecision {
     /// Grace expired: request `Suspend` toward the secondary.
     SuspendToSecondary,
-    /// The primary is committed and stable in the suspended session: request
+    /// Both cameras are committed and stable in the suspended session: request
     /// `Resume` back to the full composition.
     Resume,
 }
@@ -84,14 +89,15 @@ struct SuspendSnapshot {
     down_since: Option<Instant>,
     suspension_kind: Option<TransitionKind>,
     resume_attempts: u32,
-    primary_committed_at: Option<Instant>,
+    /// Since when both cameras have been in the suspended session. `None` while one is not.
+    cameras_committed_at: Option<Instant>,
     session_present: bool,
     pending_present: bool,
     change_in_flight: bool,
 }
 
-/// The steady-state decision: suspend on an expired grace, or resume on a
-/// proven-stable primary. Never mutates anything — [`composition_suspend_tick_locked`]
+/// The steady-state decision: suspend on an expired grace, or resume on two
+/// proven-stable cameras. Never mutates anything — [`composition_suspend_tick_locked`]
 /// is the sole writer.
 fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<SuspendDecision> {
     if !snapshot.composition_intended
@@ -113,7 +119,7 @@ fn plan_composition_suspend(snapshot: &SuspendSnapshot, now: Instant) -> Option<
     if snapshot.resume_attempts >= MAX_RESUME_ATTEMPTS {
         return None;
     }
-    let committed = snapshot.primary_committed_at?;
+    let committed = snapshot.cameras_committed_at?;
     let elapsed = now.saturating_duration_since(committed);
     (elapsed >= Duration::from_millis(RESUME_STABLE_DWELL_MS)).then_some(SuspendDecision::Resume)
 }
@@ -160,6 +166,25 @@ impl Inner {
         let lists = |cameras: &[DiscoveredDevice]| cameras.iter().any(|one| one.id == primary);
         let out = lists(&self.lost_cameras) || !lists(&self.rebuild_cameras);
         (out && (running || params.composition.is_some())).then_some(primary)
+    }
+
+    /// A main camera that was back before the stream that stands in was built is a leg of
+    /// it from the start, not a returning one: the wait for it to be stable begins here.
+    pub(super) fn begin_resume_dwell(&mut self) {
+        if self.intent.suspension.map(|s| s.kind) != Some(TransitionKind::Suspend) {
+            return;
+        }
+        let intended = self.intent.intended.as_ref();
+        let primary = intended
+            .filter(|params| params.composition.is_some())
+            .and_then(|params| params.input_id.clone());
+        let (Some(primary), Some(session)) = (primary, self.session.as_mut()) else {
+            return;
+        };
+        let live = session.legs.iter().any(|leg| leg.id == primary);
+        if let Some(ctx) = session.rebind.as_mut().filter(|_| live) {
+            ctx.committed_at.entry(primary).or_insert_with(Instant::now);
+        }
     }
 }
 
@@ -243,7 +268,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
             down_since: None,
             suspension_kind,
             resume_attempts,
-            primary_committed_at: None,
+            cameras_committed_at: None,
             session_present: false,
             pending_present,
             change_in_flight,
@@ -254,16 +279,19 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         .composition
         .as_ref()
         .and_then(super::composition::CompositionSession::down_since);
-    let primary_id = inner
-        .intent
-        .intended
-        .as_ref()
-        .and_then(|params| params.input_id.as_deref());
-    let primary_committed_at = primary_id.and_then(|id| {
-        session
-            .rebind
-            .as_ref()
-            .and_then(|ctx| ctx.committed_at.get(id).copied())
+    let cameras_committed_at = inner.intent.intended.as_ref().and_then(|params| {
+        let secondary = &params.composition.as_ref()?.secondary_input_id;
+        let ctx = session.rebind.as_ref()?;
+        // Out, or back under another number, where the composition would not find it.
+        if session.degraded_inputs.contains(secondary) || !ctx.cameras.contains_key(secondary) {
+            return None;
+        }
+        let primary = *ctx.committed_at.get(params.input_id.as_deref()?)?;
+        Some(
+            ctx.committed_at
+                .get(secondary)
+                .map_or(primary, |since| primary.max(*since)),
+        )
     });
     SuspendSnapshot {
         composition_intended,
@@ -271,7 +299,7 @@ fn build_snapshot(inner: &Inner) -> SuspendSnapshot {
         down_since,
         suspension_kind,
         resume_attempts,
-        primary_committed_at,
+        cameras_committed_at,
         session_present: true,
         pending_present,
         change_in_flight,

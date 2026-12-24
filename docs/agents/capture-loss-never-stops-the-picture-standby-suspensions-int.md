@@ -156,12 +156,17 @@ The three producers:
   OWED-or-failed floor.) After `COMPOSITION_SUSPEND_GRACE_MS` (2000)
   without a rejoin the tick requests `Suspend`: a switching transcode session on
   the secondary alone, full-frame, `suspension.kind = composition_primary_absent`.
-  A primary committed and stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms
-  re-promotion dwell) requests `Resume`; a failed resume takes the safe harbor
-  and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
-  and the session stays on the secondary. The primary's identity for resume is
-  `IntentState.intended.input_id`, so an AUTO-resolved primary can be suspended
-  but not resumed: recorded, not hidden. While the primary is out, a
+  The transition hands it the cameras the composition had lost
+  (`Inner::lost_cameras`): those that discovery does not list start out degraded
+  and unopened, and the ordinary rejoin takes them back. A primary committed and
+  stable for `RESUME_STABLE_DWELL_MS` (the 3000 ms re-promotion dwell) requests
+  `Resume`. So does one that was back before that session was built, counted from
+  its commit. A secondary that is out, or back under another ID, holds the resume
+  back, because the composition cannot start without it. A failed resume takes the
+  safe harbor and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3)
+  one notice and the session stays on the secondary. The primary's identity for
+  resume is `IntentState.intended.input_id`, so an AUTO-resolved primary can be
+  suspended but not resumed: recorded, not hidden. While the primary is out, a
   `change-config` that still picks it is refused with `cerastream.device.not_found`
   before any teardown: neither its graph nor the composition a rollback puts back
   could start. Losing only the secondary degrades it

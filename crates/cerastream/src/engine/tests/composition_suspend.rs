@@ -91,14 +91,15 @@ fn composition_session(primary: &str, secondary: &str, down_since: Instant) -> S
     session
 }
 
-/// An ordinary (post-suspend) session: `mode = Transcode`, with the primary's
-/// rebind `committed_at` entry set to `committed`, if any — the sole signal
-/// `composition_suspend`'s resume check reads.
+/// An ordinary (post-suspend) session on the secondary: `mode = Transcode`, with
+/// the primary's rebind `committed_at` entry set to `committed`, if any — the
+/// signal `composition_suspend`'s resume check waits for.
 fn suspended_session(primary: &str, committed: Option<Instant>) -> Session {
     gstreamer::init().expect("GStreamer initializes");
     let mut session = Session::fake(Arc::new(StubTransport));
     session.mode = SessionMode::Transcode;
     let mut ctx = CaptureRebindCtx::fake_degraded_selected("unused");
+    ctx.remember(&DiscoveredDevice::video("BRIO", "secondary-cam"));
     if let Some(committed) = committed {
         ctx.committed_at.insert(primary.to_string(), committed);
     }
@@ -207,6 +208,32 @@ fn a_primary_flapping_inside_the_dwell_does_not_resume() {
         None,
         "an unstable primary must not queue a resume"
     );
+}
+
+/// The composition starts with both cameras or not at all. The other one may be out, or
+/// back under another number, where the composition does not find it.
+#[test]
+fn a_resume_waits_for_the_other_camera_too() {
+    let (primary, secondary) = ("primary-cam", "secondary-cam");
+    for renumbered in [false, true] {
+        let mut session = suspended_session(primary, Some(ago(RESUME_STABLE_DWELL_MS + 500)));
+        if renumbered {
+            session.rebind.as_mut().unwrap().cameras.clear();
+        } else {
+            session.degraded_inputs.push(secondary.to_string());
+        }
+        let params = composition_params(primary, secondary);
+        let engine = engine_with(StreamState::Streaming, params, session);
+        engine.inner.lock().intent.suspension = Some(Suspension {
+            kind: TransitionKind::Suspend,
+            suspension_kind: SuspensionKind::CompositionPrimaryAbsent,
+            since_ms: 1,
+        });
+
+        engine.composition_suspend_tick();
+
+        assert_eq!(pending_kind(&engine), None, "renumbered: {renumbered}");
+    }
 }
 
 #[test]
