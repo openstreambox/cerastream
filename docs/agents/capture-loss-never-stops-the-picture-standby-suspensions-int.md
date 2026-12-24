@@ -148,7 +148,10 @@ The three producers:
   and is followed by another suspend; after `MAX_RESUME_ATTEMPTS` (3) one notice
   and the session stays on the secondary. The primary's identity for resume is
   `IntentState.intended.input_id`, so an AUTO-resolved primary can be suspended
-  but not resumed: recorded, not hidden. Losing only the secondary degrades it
+  but not resumed: recorded, not hidden. While the primary is out, a
+  `change-config` that still picks it is refused with `cerastream.device.not_found`
+  before any teardown: neither its graph nor the composition a rollback puts back
+  could start. Losing only the secondary degrades it
   alone and reports `degraded` (a matrix finding; it reported `normal`).
 - **Passthrough** (`passthrough_suspend.rs`). Source elements carry
   `passthrough:<input_id>:<n>` names (mux and appsink do not), so a failure is
@@ -211,7 +214,10 @@ one waiting for teardown admission. An `Adapt` already admitted to teardown runs
 normally. This withdrawal does not remove `Restore`, `SafeHarbor`, or the
 one-shot backup recovery already queued after a failed `Restore`. Keep Output
 does not schedule that recovery if it was already effective when the tick ran.
-`change-config` merges onto intent. Composition reports the
+`change-config` merges onto intent. One that keeps a network camera which has sent
+no picture for a second is refused with `cerastream.device.not_found` before any
+teardown: the new graph and the rollback's would both wait for its first picture
+until their deadline. Composition reports the
 policy and never adapts. Both `capture-standby` and `failover-rate-policy` are
 now emitted by `advertised_features`.
 
