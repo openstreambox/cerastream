@@ -71,12 +71,13 @@ use cerastream_core::sources::{
 pub(crate) mod mode_switch;
 /// The settings' input when the chosen camera came back on another node.
 mod moved_camera;
+/// What a rollback starts, and the intent it leaves behind.
+mod put_back;
 /// The Apply's terminal exits: the rollback that ends Idle, and a Stop's cut-in.
 mod terminal;
 #[cfg(test)]
 pub(in crate::engine) use terminal::{change_panic, CHANGE_PANIC, CLAIM_HELD};
 
-use super::audio_mix::rebind::copy_bindings;
 use super::capture::{
     network_leg, requested_capture_mode, resolve_input_kind_in_mode, CaptureIntent,
 };
@@ -527,7 +528,7 @@ impl Engine {
                     if let Some(running) = inner.current_params.as_mut() {
                         running.failover_rate_policy = intended.failover_rate_policy;
                     }
-                    inner.intent.set_intended(intended, &projection);
+                    inner.keep_applied(intended, &projection);
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
                 }
@@ -546,6 +547,7 @@ impl Engine {
     /// see is better than an unbounded fight for the capture device. A camera or
     /// microphone that is out does not fail it: the stream was on air, so the old
     /// graph waits for it on air, as after any other loss (`StartOrigin::Internal`).
+    /// Only a picture in picture needs both its cameras: see `Engine::put_back`.
     async fn rollback(
         &self,
         attempt_id: &str,
@@ -558,8 +560,9 @@ impl Engine {
         // The refused graph can hold, through libuvc, the node the old one opens.
         let proven = self.known_good.lock().confirmed_target();
         let barrier = proven.and_then(|good| {
-            let identity = self.pending_mode_barrier(&good.params)?;
-            Some((identity, good.params.input_id))
+            let back = self.put_back(&good.params, None);
+            let identity = self.pending_mode_barrier(&back)?;
+            Some((identity, back.input_id))
         });
         let Ok(teardown_end) = self.teardown_for_change(deadlines).await else {
             return self
@@ -569,6 +572,7 @@ impl Engine {
         if let Some(stopped) = self.change_stopped(attempt_id) {
             return stopped;
         }
+        let mut moved_to = None;
         if let Some((identity, input_id)) = barrier {
             let outcome = self
                 .await_change_barrier(attempt_id, &identity, input_id.as_deref())
@@ -578,7 +582,7 @@ impl Engine {
             }
             // Without the node the old graph's own open fails, and says why.
             if let BarrierOutcome::Resolved { node } = outcome {
-                self.follow_camera(&identity, input_id.as_deref(), node);
+                moved_to = Some(self.follow_camera(&identity, input_id.as_deref(), node));
             }
         }
         let confirmed = self.known_good.lock().confirmed_target();
@@ -611,10 +615,11 @@ impl Engine {
             }
             (inner.intent.intended.clone(), same)
         };
+        let back = self.put_back(&good.params, moved_to);
         match self
             .start_and_gate(
                 attempt_id,
-                &good.params,
+                &back,
                 StartOrigin::Internal,
                 good.bound_audio.clone(),
                 deadlines,
@@ -626,6 +631,7 @@ impl Engine {
                     phase: ConfigChangePhase::Reverted,
                     reason: Some(cause.to_string()),
                 };
+                let now_ms = self.now_ms();
                 {
                     let mut inner = self.inner.lock();
                     // The irrevocable point: only infallible swaps follow it.
@@ -644,28 +650,7 @@ impl Engine {
                     }
                     self.known_good.lock().confirm(good.clone());
                     let inner = &mut *inner;
-                    inner.intent.bound_audio.clone_from(&good.bound_audio);
-                    if let Some(intended) = inner.intent.intended.as_mut() {
-                        // Unless the operator switched it while the restore proved itself.
-                        let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
-                        if intended.input_id.is_some() && as_retired {
-                            intended.input_id = good.params.input_id.clone();
-                        }
-                        // The picture put back goes with the sound the restored session
-                        // runs, not with what was bound for the other picture.
-                        if let Some(running) = inner.current_params.as_ref() {
-                            if same_binding {
-                                copy_bindings(running, intended);
-                            } else {
-                                intended.audio.clone_from(&running.audio);
-                            }
-                        }
-                    }
-                    inner.intent.projection_diverged = inner
-                        .intent
-                        .intended
-                        .as_ref()
-                        .is_some_and(|intended| intended != &good.params);
+                    inner.keep_put_back(&good, &back, retired.as_ref(), same_binding, now_ms);
                     inner.settle_claimed();
                     self.finish_change(inner, attempt_id, reverted)
                 }

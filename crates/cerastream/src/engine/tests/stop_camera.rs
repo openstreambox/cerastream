@@ -1015,7 +1015,9 @@ async fn camera_swap_does_not_hold_the_engine_mutex_during_the_layout_write() {
     let old_src = old.static_pad("src").unwrap();
     let eos_in = play_live(&cameras, &old_src).await;
     let (mut apply, mut observer, resume) = swap_held_at_layout_write(&cameras, &old).await;
-    let lock_available = cameras.engine.inner.try_lock().is_some();
+    // Other tasks take the mutex for a few microseconds at a time. A swap that held it
+    // would do so until `resume`.
+    let lock_available = cameras.engine.inner.try_lock_for(BOUND).is_some();
     resume.send(()).unwrap();
     let applied = apply.next_with_timeout(BOUND).await;
     assert_eq!(applied["result"]["phase"], "applied", "{applied}");

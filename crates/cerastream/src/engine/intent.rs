@@ -14,7 +14,8 @@
 //!   driven from `lifecycle.rs` and `config_change.rs`) write [`Self::intended`]
 //!   and always clear [`Self::pending`]/[`Self::suspension`] — an operator action
 //!   is a fresh instruction that supersedes whatever an internal transition was
-//!   mid-flight on.
+//!   mid-flight on. Only a change applied to a suspended picture in picture
+//!   records that suspension again.
 //! - **The internal transition executor** (`internal_transition.rs`) writes
 //!   [`Self::pending`] (via [`Engine::request_internal_transition`]) and, on a
 //!   terminal outcome, [`Self::suspension`] — it NEVER touches [`Self::intended`].

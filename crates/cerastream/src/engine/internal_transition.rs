@@ -115,6 +115,20 @@ impl Inner {
         suspension.on_wire(attempts)
     }
 
+    /// The stream now on air is the outcome of `kind`: what it is suspended from, for the
+    /// ticks that end the suspension and for the page. The page names a missing main
+    /// camera, so it hears nothing while that one is on air.
+    pub(super) fn record_suspension(&mut self, kind: TransitionKind, since_ms: u64) {
+        self.intent.suspension =
+            suspension_after_success(kind, since_ms, self.intent.intended.as_ref());
+        let told = self.intent.suspension.filter(|_| !self.main_camera_alone());
+        let capture_suspension = told.map(|s| self.suspension_on_wire(s));
+        if let Some(session) = self.session.as_mut() {
+            session.capture_suspension = capture_suspension;
+        }
+        self.begin_resume_dwell();
+    }
+
     /// What a committed transition of `kind` ends: a resume its suspended input, a
     /// restore the spent rate-adapt budget. The operator's mode is back, so the
     /// next failover gets a full restore budget; only a committed restore earns it.
@@ -494,13 +508,7 @@ async fn run_internal_transition(engine: Arc<Engine>) {
         };
         inner.settle_claimed();
         inner.clear_after_commit(request.kind);
-        inner.intent.suspension =
-            suspension_after_success(request.kind, since_ms, inner.intent.intended.as_ref());
-        let capture_suspension = inner.intent.suspension.map(|s| inner.suspension_on_wire(s));
-        if let Some(session) = inner.session.as_mut() {
-            session.capture_suspension = capture_suspension;
-        }
-        inner.begin_resume_dwell();
+        inner.record_suspension(request.kind, since_ms);
         inner.intent.projection_diverged = inner
             .current_params
             .as_ref()

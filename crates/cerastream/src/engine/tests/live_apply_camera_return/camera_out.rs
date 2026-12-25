@@ -9,6 +9,8 @@ use crate::engine::composition_suspend::RESUME_STABLE_DWELL_MS;
 use crate::engine::{SessionMode, LEG_A, STANDBY_LEG_ID};
 use cerastream_ipc::messages::{CompositionConfig, CompositionLayout};
 
+mod taken_back;
+
 /// What the stream shows, and which cameras it waits for.
 pub(super) fn waiting(engine: &Engine) -> Option<(String, Vec<String>)> {
     let inner = engine.inner.lock();
@@ -277,8 +279,9 @@ async fn suspend(engine: &Arc<Engine>) {
 }
 
 /// A picture in picture whose main camera `rear` was unplugged: `front` alone is on air.
-async fn main_camera_out(fixture: &Fixture) -> (Arc<Engine>, Opened) {
-    let (engine, opened) = streaming(fixture, &["front", "rear"], Some("rear"), &[]).await;
+/// `refused` names the legs opened in vain.
+async fn main_camera_out(fixture: &Fixture, refused: &'static [usize]) -> (Arc<Engine>, Opened) {
+    let (engine, opened) = streaming(fixture, &["front", "rear"], Some("rear"), refused).await;
     lose(&engine, "rear", "front").await;
     as_picture_in_picture(&engine);
     let engine = Arc::new(engine);
@@ -316,12 +319,15 @@ async fn refused_without_the_main_camera(engine: &Engine, opened: &Opened) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_without_the_main_camera_leaves_the_other_one_on_air() {
     let fixture = Fixture::new();
-    let (engine, opened) = main_camera_out(&fixture).await;
+    let (engine, opened) = main_camera_out(&fixture, &[]).await;
     refused_without_the_main_camera(&engine, &opened).await;
     list(&engine, "rear");
     both_run(&engine, "front").await;
     let applied = apply_720p(&engine).await;
     assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    // The main camera alone for now: the picture in picture follows by itself.
+    both_run(&engine, "rear").await;
+    resumes(&engine);
     engine.stop(None).await.expect("the stream stops");
 }
 
@@ -347,7 +353,7 @@ async fn an_apply_right_after_the_main_camera_went_leaves_the_stream_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_without_both_cameras_leaves_the_standby_picture_on_air() {
     let fixture = Fixture::new();
-    let (engine, opened) = main_camera_out(&fixture).await;
+    let (engine, opened) = main_camera_out(&fixture, &[]).await;
     lose(&engine, "front", STANDBY_LEG_ID).await;
     refused_without_the_main_camera(&engine, &opened).await;
     comes_back(&engine, "front", "1920x1080", &["front"]).await;
@@ -401,7 +407,7 @@ fn resumes(engine: &Engine) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_picture_in_picture_comes_back_with_its_main_camera() {
     let fixture = Fixture::new();
-    let (engine, _) = main_camera_out(&fixture).await;
+    let (engine, _) = main_camera_out(&fixture, &[]).await;
     list(&engine, "rear");
     both_run(&engine, "front").await;
     resumes(&engine);
@@ -454,7 +460,7 @@ async fn the_picture_in_picture_comes_back_after_both_cameras_went() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_apply_that_picks_the_other_camera_ends_the_picture_in_picture() {
     let fixture = Fixture::new();
-    let (engine, _) = main_camera_out(&fixture).await;
+    let (engine, _) = main_camera_out(&fixture, &[]).await;
     let delta = serde_json::json!(
         {"input_id": "front", "composition": null, "resolution": "1280x720"}
     );
