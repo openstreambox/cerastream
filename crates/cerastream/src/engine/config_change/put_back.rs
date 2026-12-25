@@ -47,15 +47,17 @@ impl Inner {
         now_ms: u64,
     ) {
         self.intent.bound_audio.clone_from(&good.bound_audio);
-        let stands_in = good.params.composition.is_some() && back.composition.is_none();
         if let Some(intended) = self.intent.intended.as_mut() {
             // Unless the operator switched it while the restore proved itself.
             let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
             if intended.input_id.is_some() && as_retired {
-                // Switched to one camera by hand, the operator wants no picture in picture.
-                let whole = intended.composition.is_some();
-                let shown = if whole { &good.params } else { back };
-                intended.input_id.clone_from(&shown.input_id);
+                // An Apply during suspension confirms only the single-camera graph.
+                // That graph cannot tell us which camera the full layout picked.
+                if intended.composition.is_none() {
+                    intended.input_id.clone_from(&back.input_id);
+                } else if good.params.composition.is_some() {
+                    intended.input_id.clone_from(&good.params.input_id);
+                }
             }
             // The picture put back goes with the sound the restored session
             // runs, not with what was bound for the other picture.
@@ -68,11 +70,14 @@ impl Inner {
             }
         }
         let intended = self.intent.intended.as_ref();
-        self.intent.projection_diverged =
-            intended.is_some_and(|intended| stands_in || intended != &good.params);
-        if stands_in && intended.is_some_and(|intended| intended.composition.is_some()) {
-            let since = self.intent.suspension.map_or(now_ms, |s| s.since_ms);
-            self.record_suspension(TransitionKind::Suspend, since);
+        self.intent.projection_diverged = intended.is_some_and(|params| params != back);
+        if back.composition.is_none() && intended.is_some_and(|i| i.composition.is_some()) {
+            // The new session needs its own dwell even if both legs are already live.
+            let (kind, since) = self
+                .intent
+                .suspension
+                .map_or((TransitionKind::Suspend, now_ms), |s| (s.kind, s.since_ms));
+            self.record_suspension(kind, since);
         }
     }
 }
