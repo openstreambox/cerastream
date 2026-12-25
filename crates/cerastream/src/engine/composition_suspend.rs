@@ -43,11 +43,16 @@
 //!
 //! An Apply that still picks the primary is refused while that one is out,
 //! that is, until it is back in the stream and not only listed.
+//!
+//! An Apply that fails puts back what was on air, and the picture in picture
+//! cannot start while one of its cameras is out. So the rollback starts a
+//! stand-in (`Inner::composition_stand_in`) and records it as a suspension: the
+//! resume above brings the picture in picture back.
 
 use std::time::{Duration, Instant};
 
 use cerastream_ipc::error::{ProcessErrorCode, ProcessErrorSource};
-use cerastream_ipc::events::{Event, TransitionKind};
+use cerastream_ipc::events::{Event, SuspensionKind, TransitionKind};
 use cerastream_ipc::messages::StartParams;
 
 use super::{DiscoveredDevice, Engine, Inner, SessionMode};
@@ -166,6 +171,40 @@ impl Inner {
         let lists = |cameras: &[DiscoveredDevice]| cameras.iter().any(|one| one.id == primary);
         let out = lists(&self.lost_cameras) || !lists(&self.rebuild_cameras);
         (out && (running || params.composition.is_some())).then_some(primary)
+    }
+
+    /// What a rollback to the picture in picture `good` starts instead of it: one camera
+    /// alone, while the other one is out or the engine shows that one by itself. An HDMI
+    /// input in the corner that has no signal is still listed, and `good` starts without it.
+    pub(super) fn composition_stand_in(&self, good: &StartParams) -> Option<StartParams> {
+        let secondary = &good.composition.as_ref()?.secondary_input_id;
+        let mut main_alone = good.clone();
+        main_alone.composition = None;
+        if self.missing_composition_primary(good).is_some() {
+            return suspend_to_secondary_projection(good);
+        }
+        if !self.rebuild_cameras.iter().any(|one| one.id == *secondary) {
+            return Some(main_alone);
+        }
+        self.composition_suspended().then_some(())?;
+        if self.on_air_camera.is_some() && self.on_air_camera == good.input_id {
+            return Some(main_alone);
+        }
+        suspend_to_secondary_projection(good)
+    }
+
+    fn composition_suspended(&self) -> bool {
+        self.intent.suspension.map(|s| s.suspension_kind)
+            == Some(SuspensionKind::CompositionPrimaryAbsent)
+    }
+
+    /// The main camera carries the stream alone, because the one in the corner is out.
+    pub(super) fn main_camera_alone(&self) -> bool {
+        let running = self.current_params.as_ref();
+        self.composition_suspended()
+            && running
+                .zip(self.intent.intended.as_ref())
+                .is_some_and(|(running, intended)| running.input_id == intended.input_id)
     }
 
     /// A main camera that was back before the stream that stands in was built is a leg of

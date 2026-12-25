@@ -1,0 +1,66 @@
+//! What a rollback starts, and the intent it leaves behind. Both are the confirmed
+//! settings, unless those are a picture in picture that cannot start now.
+
+use cerastream_ipc::events::TransitionKind;
+use cerastream_ipc::messages::StartParams;
+
+use crate::engine::audio_mix::rebind::copy_bindings;
+use crate::engine::change_policy::KnownGoodTarget;
+use crate::engine::{Engine, Inner};
+
+impl Engine {
+    /// The settings that put the picture from before the change back on air: `good`, or
+    /// one camera alone where `good` is a picture in picture with a camera out. `moved_to`
+    /// is the ID the camera it opens came back under; `good` has that one already.
+    pub(super) fn put_back(&self, good: &StartParams, moved_to: Option<String>) -> StartParams {
+        let Some(mut alone) = self.inner.lock().composition_stand_in(good) else {
+            return good.clone();
+        };
+        if moved_to.is_some() {
+            alone.input_id = moved_to;
+        }
+        alone
+    }
+}
+
+impl Inner {
+    /// `back` is on air again for `good`. `retired` is the intent from before the restore
+    /// proved itself, and `same_binding` says whether the sound is bound as it was then.
+    pub(super) fn keep_put_back(
+        &mut self,
+        good: &KnownGoodTarget,
+        back: &StartParams,
+        retired: Option<&StartParams>,
+        same_binding: bool,
+        now_ms: u64,
+    ) {
+        self.intent.bound_audio.clone_from(&good.bound_audio);
+        let stands_in = good.params.composition.is_some() && back.composition.is_none();
+        if let Some(intended) = self.intent.intended.as_mut() {
+            // Unless the operator switched it while the restore proved itself.
+            let as_retired = retired.is_some_and(|r| r.input_id == intended.input_id);
+            if intended.input_id.is_some() && as_retired {
+                // Switched to one camera by hand, the operator wants no picture in picture.
+                let whole = intended.composition.is_some();
+                let shown = if whole { &good.params } else { back };
+                intended.input_id.clone_from(&shown.input_id);
+            }
+            // The picture put back goes with the sound the restored session
+            // runs, not with what was bound for the other picture.
+            if let Some(running) = self.current_params.as_ref() {
+                if same_binding {
+                    copy_bindings(running, intended);
+                } else {
+                    intended.audio.clone_from(&running.audio);
+                }
+            }
+        }
+        let intended = self.intent.intended.as_ref();
+        self.intent.projection_diverged =
+            intended.is_some_and(|intended| stands_in || intended != &good.params);
+        if stands_in && intended.is_some_and(|intended| intended.composition.is_some()) {
+            let since = self.intent.suspension.map_or(now_ms, |s| s.since_ms);
+            self.record_suspension(TransitionKind::Suspend, since);
+        }
+    }
+}
