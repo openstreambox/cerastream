@@ -186,7 +186,13 @@ async fn a_twin_that_stands_in_does_not_become_the_choice() {
 
     let applied = apply_720p(&engine).await;
 
-    assert_eq!(applied.phase, ConfigChangePhase::Reverted, "{applied:?}");
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    // The change can use the live backup, but must keep waiting for the pick.
+    assert_eq!(on_air(&engine), air("front", "1280x720", &["front"]));
+    assert_eq!(
+        waiting(&engine),
+        Some(("front".into(), vec!["rear".into()]))
+    );
     assert_eq!(
         settings(&engine),
         [Some("rear".into()), Some("rear".into())]
@@ -207,8 +213,13 @@ async fn an_apply_between_two_swapped_cameras_keeps_the_stream() {
 
     let applied = apply_720p(&engine).await;
 
-    assert_eq!(applied.phase, ConfigChangePhase::Reverted, "{applied:?}");
-    assert_eq!(on_air(&engine), air("front", "1920x1080", &["front"]));
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    // The change can use the live backup, but must keep waiting for the pick.
+    assert_eq!(on_air(&engine), air("front", "1280x720", &["front"]));
+    assert_eq!(
+        waiting(&engine),
+        Some(("front".into(), vec!["rear".into()]))
+    );
     assert_eq!(
         settings(&engine),
         [Some("rear".into()), Some("rear".into())]
