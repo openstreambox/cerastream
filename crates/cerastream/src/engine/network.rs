@@ -22,6 +22,7 @@ use super::audio::{make_program_level, resolve_audio_codec};
 use super::encode::{link, make};
 use super::probe::{network_input_codec_token, NetworkCodecCell};
 mod declared;
+mod srt_retry;
 
 type PadLinker = fn(&gst::Pipeline, &gst::Pad, &gst::Pad) -> Result<(), EngineError>;
 
@@ -342,6 +343,9 @@ pub(crate) fn splice_network_leg(
             .map_err(|err| EngineError::Internal(format!("add network source element: {err}")))?;
     }
     link(&source, &demux)?;
+    if matches!(kind, InputKind::SrtIngest { .. }) {
+        srt_retry::pace(pipeline);
+    }
 
     // SRT ingest demuxes through `decodebin`, whose pad-added exposes DECODED (raw)
     // pads — the encoded media type is invisible there. Capture it PRE-DECODE via

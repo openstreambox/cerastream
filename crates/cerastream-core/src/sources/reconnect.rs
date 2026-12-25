@@ -2,8 +2,9 @@
 //!
 //! The `srtsrc` caller built by [`super::spec::InputKind::SrtIngest`] sets
 //! `auto-reconnect=true` + `wait-for-connection=false`, so at the GStreamer level
-//! it already "just waits" and keeps dialing MediaMTX — matching the old `udpsrc`
-//! passive semantics but as an ACTIVE caller. This module is the supervision layer
+//! it already keeps dialing MediaMTX, about five times a second (the engine paces
+//! it in `engine/network/srt_retry.rs`), matching the old `udpsrc` passive
+//! semantics but as an ACTIVE caller. This module is the supervision layer
 //! ABOVE that element-level behaviour: when the pull LEG itself fails to come up
 //! (MediaMTX down at start, the `publish/live` path absent, a hard error posted on
 //! the bus), the supervisor re-tries bringing it up with exponential backoff and a
