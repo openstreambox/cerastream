@@ -481,7 +481,8 @@ impl CaptureRelease {
     }
 
     /// Wait until `until` at most for the closes this owner still runs, then
-    /// whether a camera may be opened again.
+    /// whether a camera may be opened again. A recovery pass takes what it closes
+    /// off the list, so only the list it leaves behind counts.
     pub(in crate::engine) fn settle(&self, until: Instant) -> bool {
         #[cfg(test)]
         {
@@ -496,7 +497,11 @@ impl CaptureRelease {
             .iter()
             .filter_map(|job| job.worker.as_ref().map(|worker| Arc::clone(&worker.done)))
             .collect();
-        running.iter().all(|done| done.wait_until(until)) && self.can_open()
+        running.iter().all(|done| done.wait_until(until))
+            && self
+                .closing
+                .try_lock_until(until)
+                .is_some_and(|_pass| self.can_open())
     }
 
     /// Test seam: signalled when [`Self::settle`] starts waiting.

@@ -29,6 +29,9 @@ use super::GopProbe;
 /// from caps — it must be MEASURED, fail-closed (`gop-unknown` on any doubt).
 pub(crate) const GOP_PROBE_MAX: Duration = Duration::from_secs(4);
 pub(crate) const GOP_ELIGIBLE_MAX_INTERVAL_MS: u128 = 2000;
+/// How much longer than `RELEASE_WAIT` a video probe waits for its camera to close.
+/// libuvc hands the node back to the kernel first: an Anker C200 was back after 0.7 s.
+const PROBE_CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 /// Run the bounded, parse-only GOP preflight probe for a compressed UVC capture:
 /// build `source → h26xparse(config-interval=-1) → appsink`, pull access units for
@@ -161,7 +164,12 @@ pub(super) fn run_video_probe<T: Send + 'static>(
 ) -> Result<T, EngineError> {
     match observe_then_close(pipeline, owner, observe)? {
         (result, true) => Ok(result),
-        (_, false) => Err(release_unconfirmed(owner)),
+        (result, false) => match owner {
+            Some(owner) if owner.settle(owner.deadline(PROBE_CLOSE_WAIT)) => {
+                owner.admit().map(|()| result)
+            }
+            _ => Err(release_unconfirmed(owner)),
+        },
     }
 }
 

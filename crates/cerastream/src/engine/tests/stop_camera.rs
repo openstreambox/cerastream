@@ -39,6 +39,8 @@ const BOUND: Duration = Duration::from_secs(10);
 
 #[path = "stop_camera/inventory_close.rs"]
 mod inventory_close;
+#[path = "stop_camera/late_close.rs"]
+mod late_close;
 #[path = "stop_camera/retirement_handoff.rs"]
 mod retirement_handoff;
 #[path = "stop_camera/slow_camera.rs"]
@@ -437,14 +439,18 @@ fn hold_close(camera: &HeldNull) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
 /// The stand-in's element factory, so a capture spec can name it.
 const HELD_FACTORY: &str = "cerastreamheldnull";
 
-/// Hold the open (NULL to READY) of the stand-in a spec creates as `name`,
-/// inside its native transition, until released.
-fn hold_open(name: String) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+fn register_held() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
         gst::Element::register(None, HELD_FACTORY, gst::Rank::NONE, HeldNull::static_type())
             .unwrap();
     });
+}
+
+/// Hold the open (NULL to READY) of the stand-in a spec creates as `name`,
+/// inside its native transition, until released.
+fn hold_open(name: String) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+    register_held();
     let (entered, at) = oneshot::channel();
     let (release, wait) = mpsc::channel();
     held_null::OPEN_HELD.lock().push((name, (entered, wait)));
@@ -1397,6 +1403,16 @@ mod held_null {
     pub(super) static OPEN_HELD: parking_lot::Mutex<Vec<(String, Hold)>> =
         parking_lot::Mutex::new(Vec::new());
 
+    /// Closes to hold, by element name, one each.
+    pub(super) static CLOSE_HELD: parking_lot::Mutex<Vec<(String, Hold)>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    fn take_held(held: &parking_lot::Mutex<Vec<(String, Hold)>>, name: &str) -> Option<Hold> {
+        let mut held = held.lock();
+        let index = held.iter().position(|(at, _)| at == name)?;
+        Some(held.remove(index).1)
+    }
+
     #[derive(Default)]
     pub struct HeldNull {
         pub(super) hold: parking_lot::Mutex<Option<Hold>>,
@@ -1434,14 +1450,7 @@ mod held_null {
             step: gst::StateChange,
         ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
             if step == gst::StateChange::NullToReady {
-                let name = self.obj().name();
-                let opening = {
-                    let mut held = OPEN_HELD.lock();
-                    held.iter()
-                        .position(|(at, _)| at.as_str() == name.as_str())
-                        .map(|index| held.remove(index).1)
-                };
-                if let Some((entered, resume)) = opening {
+                if let Some((entered, resume)) = take_held(&OPEN_HELD, &self.obj().name()) {
                     let _ = entered.send(());
                     let _ = resume.recv_timeout(BOUND);
                 }
@@ -1453,7 +1462,10 @@ mod held_null {
                 closing();
             }
             let hold = (step == gst::StateChange::ReadyToNull)
-                .then(|| self.hold.lock().take())
+                .then(|| {
+                    let own = self.hold.lock().take();
+                    own.or_else(|| take_held(&CLOSE_HELD, &self.obj().name()))
+                })
                 .flatten();
             if let Some((entered, resume)) = hold {
                 let _ = entered.send(());

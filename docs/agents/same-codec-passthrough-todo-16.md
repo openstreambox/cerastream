@@ -62,7 +62,8 @@ Two coordinated layers plus a schema contract:
   (`CaptureRelease::settle`, at most `GOP_PROBE_MAX` more and never past the build
   budget) and transcodes
   (`camera-close-slow`), as a Start did before the probe; a camera still open after
-  that is the Start's real failure. Probe duration + outcome are reported in `active_encode`;
+  that is the Start's real failure. Each video probe of a camera
+  waits the same way, up to `PROBE_CLOSE_WAIT` more and never past the build budget. Probe duration + outcome are reported in `active_encode`;
   a passthrough session's `active_encode.resolution`/`framerate` are the mode the
   probe read from the capture's fixed caps (`probe::caps_mode`, the camera's own
   when no size was requested), never the request's `640x480` fallback.
