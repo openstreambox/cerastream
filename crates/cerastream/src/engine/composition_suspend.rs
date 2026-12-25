@@ -47,7 +47,8 @@
 //! An Apply that fails puts back what was on air, and the picture in picture
 //! cannot start while one of its cameras is out. So the rollback starts a
 //! stand-in (`Inner::composition_stand_in`) and records it as a suspension: the
-//! resume above brings the picture in picture back.
+//! resume above brings the picture in picture back. An Apply that succeeds while the
+//! picture in picture is suspended keeps the suspension for the same reason.
 
 use std::time::{Duration, Instant};
 

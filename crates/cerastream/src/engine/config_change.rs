@@ -528,7 +528,7 @@ impl Engine {
                     if let Some(running) = inner.current_params.as_mut() {
                         running.failover_rate_policy = intended.failover_rate_policy;
                     }
-                    inner.intent.set_intended(intended, &projection);
+                    inner.keep_applied(intended, &projection);
                     inner.settle_claimed();
                     self.announce_owed_locked(&mut inner);
                 }

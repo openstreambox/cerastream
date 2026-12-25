@@ -89,6 +89,10 @@ async fn a_change_taken_back_without_the_corner_camera_leaves_the_main_one_on_ai
         Some(("rear".into(), vec!["front".into()]))
     );
     assert_eq!(reported(&engine), None);
+
+    let applied = apply_720p(&engine).await;
+    assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    assert_eq!(on_air(&engine), air("rear", "1280x720", &["rear"]));
     list(&engine, "front");
     both_run(&engine, "rear").await;
     resumes(&engine);

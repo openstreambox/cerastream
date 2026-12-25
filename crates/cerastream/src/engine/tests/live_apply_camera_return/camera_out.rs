@@ -325,6 +325,9 @@ async fn an_apply_without_the_main_camera_leaves_the_other_one_on_air() {
     both_run(&engine, "front").await;
     let applied = apply_720p(&engine).await;
     assert_eq!(applied.phase, ConfigChangePhase::Applied, "{applied:?}");
+    // The main camera alone for now: the picture in picture follows by itself.
+    both_run(&engine, "rear").await;
+    resumes(&engine);
     engine.stop(None).await.expect("the stream stops");
 }
 

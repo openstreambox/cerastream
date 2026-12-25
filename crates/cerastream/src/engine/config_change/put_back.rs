@@ -1,5 +1,6 @@
 //! What a rollback starts, and the intent it leaves behind. Both are the confirmed
-//! settings, unless those are a picture in picture that cannot start now.
+//! settings, unless those are a picture in picture that cannot start now. A change that
+//! is applied while the picture in picture is suspended leaves the same kind of intent.
 
 use cerastream_ipc::events::TransitionKind;
 use cerastream_ipc::messages::StartParams;
@@ -24,6 +25,17 @@ impl Engine {
 }
 
 impl Inner {
+    /// `applied` is on air for the change to `intended`. A change to a suspended picture in
+    /// picture starts one camera alone, so the suspension stays: it brings the rest back.
+    pub(super) fn keep_applied(&mut self, intended: StartParams, applied: &StartParams) {
+        let waits = intended.composition.is_some() && applied.composition.is_none();
+        let suspended = self.intent.suspension.filter(|_| waits);
+        self.intent.set_intended(intended, applied);
+        if let Some(suspended) = suspended {
+            self.record_suspension(suspended.kind, suspended.since_ms);
+        }
+    }
+
     /// `back` is on air again for `good`. `retired` is the intent from before the restore
     /// proved itself, and `same_binding` says whether the sound is bound as it was then.
     pub(super) fn keep_put_back(
