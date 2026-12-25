@@ -11,7 +11,20 @@ impl Engine {
         job: &RebindJob,
         custody: &JobCustody,
     ) -> Option<RealizedCaptureLeg> {
-        match self.realize_rebind_job_result(job, custody).ok()? {
+        let outcome = match self.realize_rebind_job_result(job, custody) {
+            Ok(outcome) => outcome,
+            // Stopped, or another stream has begun since: nothing went wrong.
+            Err(EngineError::StartCancelled | EngineError::NotStreaming) => return None,
+            Err(error) => {
+                cerastream_core::jlog!(
+                    Error,
+                    "capture rebind of '{}' failed: {error}",
+                    job.device.id
+                );
+                return None;
+            }
+        };
+        match outcome {
             ProbedCaptureLeg::Playable(leg) => Some(leg),
             ProbedCaptureLeg::Unavailable(cause) => {
                 let notice = {
