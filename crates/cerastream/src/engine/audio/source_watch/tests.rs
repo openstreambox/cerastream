@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicBool;
 
 use cerastream_core::config::AudioBackend;
 use cerastream_core::sources::{DeviceRegistry, DiscoveredDevice, NullSink, PipeWireNodeIdentity};
+use cerastream_ipc::error::EngineError;
 use gst::prelude::*;
 
 use super::super::super::audio_meter::node_state::Observation;
@@ -13,8 +14,12 @@ use super::super::{
 use super::*;
 use crate::audio::{AudioAction, AudioActuator, AudioLeg};
 
+mod card;
+
 const HDMI: &str = "alsa_input.hdmi";
 const TICK: Duration = Duration::from_millis(250);
+/// More than a step of the actuator needs, also on a busy machine.
+const LIMIT: Duration = Duration::from_secs(15);
 
 /// A node whose state the test sets; every query is answered on the next tick.
 #[derive(Clone, Default)]
@@ -248,18 +253,28 @@ struct Program {
 
 impl Program {
     fn new(node: &FakeNode, sound: &Arc<AtomicBool>) -> Self {
+        let sound = Arc::clone(sound);
+        Self::with_source(node, move || {
+            let source = make("audiotestsrc")?;
+            source.set_property("is-live", true);
+            if !sound.load(Ordering::Relaxed) {
+                source.set_property_from_str("wave", "silence");
+            }
+            Ok(source)
+        })
+    }
+
+    fn with_source(
+        node: &FakeNode,
+        open: impl Fn() -> Result<gst::Element, EngineError> + Send + Sync + 'static,
+    ) -> Self {
         gst::init().expect("GStreamer");
         let opens = Arc::new(AtomicU64::new(0));
         let factory: Arc<AudioSourceFactory> = {
-            let (opens, sound) = (Arc::clone(&opens), Arc::clone(sound));
+            let opens = Arc::clone(&opens);
             Arc::new(move |_| {
                 opens.fetch_add(1, Ordering::Relaxed);
-                let source = make("audiotestsrc")?;
-                source.set_property("is-live", true);
-                if !sound.load(Ordering::Relaxed) {
-                    source.set_property_from_str("wave", "silence");
-                }
-                Ok(source)
+                open()
             })
         };
         let pipeline = gst::Pipeline::new();
@@ -334,9 +349,20 @@ impl Program {
         t0: Instant,
         span: Duration,
     ) -> Vec<AudioAction> {
+        self.actuate_until(actuator, t0, span, |_| false)
+    }
+
+    /// The same, but no further than the first action `last` names.
+    fn actuate_until(
+        &mut self,
+        actuator: &mut AudioActuator,
+        t0: Instant,
+        span: Duration,
+        last: impl Fn(AudioAction) -> bool,
+    ) -> Vec<AudioAction> {
         let end = Instant::now() + span;
         let mut actions = Vec::new();
-        while Instant::now() < end {
+        while Instant::now() < end && !actions.last().copied().is_some_and(&last) {
             std::thread::sleep(TICK);
             let healthy = self.branch.observed_healthy(&self.registry);
             let now_ms = u64::try_from(t0.elapsed().as_millis()).expect("ms");
@@ -378,7 +404,10 @@ fn a_program_fails_over_from_a_stopped_source_and_takes_it_back() {
     // The source works again. Only a new capture of it carries its sound.
     sound.store(true, Ordering::Relaxed);
     let encoded = program.encoded.load(Ordering::Relaxed);
-    let recovered = program.actuate(&mut actuator, t0, Duration::from_secs(6));
+    let mut recovered = program.actuate_until(&mut actuator, t0, LIMIT, |action| {
+        action == AudioAction::SelectDevice
+    });
+    recovered.extend(program.actuate(&mut actuator, t0, Duration::from_secs(1)));
     assert_eq!(
         recovered,
         [AudioAction::RebuildDevice, AudioAction::SelectDevice]
@@ -405,4 +434,53 @@ fn a_program_leaves_a_healthy_silent_source_alone() {
     assert!(node.asked() > 0, "it was asked about");
     assert_eq!(program.opens.load(Ordering::Relaxed), 1);
     assert_eq!(program.branch.active_id(), "hdmi");
+}
+
+/// An HDMI input times its own PipeWire node, so that clock stands still while the
+/// signal is away. A capture on it would stamp everything after the gap as late as the
+/// gap was long. The program drops sound that old, so it would stay silent for good.
+#[test]
+fn sound_returns_by_itself_after_the_hdmi_signal_was_away() {
+    gst::init().expect("GStreamer");
+    let card = card::Card::new();
+    let source = card.clone();
+    let node = FakeNode::reading(Some(true));
+    let mut program = Program::with_source(&node, move || source.source());
+    let mut actuator = AudioActuator::new();
+    let t0 = Instant::now();
+    assert_eq!(
+        program.actuate(&mut actuator, t0, Duration::from_secs(1)),
+        []
+    );
+    assert!(program.heard.load(Ordering::Relaxed) > 0, "sound at first");
+
+    // Away for longer than the engine waits before it tries to reopen an input.
+    card.unplug();
+    let encoded = program.encoded.load(Ordering::Relaxed);
+    assert_eq!(
+        program.actuate_until(&mut actuator, t0, LIMIT, |action| action
+            == AudioAction::RebuildDevice),
+        [AudioAction::SelectSilence, AudioAction::RebuildDevice]
+    );
+    assert!(
+        program.encoded.load(Ordering::Relaxed) > encoded,
+        "the stream goes on without the input"
+    );
+
+    // One more attempt to reopen it may fall into the moment before its first sound.
+    card.plug_in();
+    let back = program.actuate_until(&mut actuator, t0, LIMIT, |action| {
+        action == AudioAction::SelectDevice
+    });
+    assert_eq!(back.last(), Some(&AudioAction::SelectDevice), "{back:?}");
+    let heard = program.heard.load(Ordering::Relaxed);
+    assert_eq!(
+        program.actuate(&mut actuator, t0, Duration::from_secs(1)),
+        []
+    );
+    assert!(
+        program.heard.load(Ordering::Relaxed) > heard,
+        "the sound is back in the program"
+    );
+    assert_eq!(program.opens.load(Ordering::Relaxed), 1, "never reopened");
 }
